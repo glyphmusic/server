@@ -247,12 +247,16 @@ day, D1 5 GB and 100,000 row writes a day, R2 10 GB.
 Stored per account: handle, password salt and key hash, passkey public keys,
 recovery-code hash, device name, platform, first and last seen, and the synced
 library items (liked songs, playlists, followed and hidden artists, saved
-albums, recent searches, the download list), app settings, and the user's API
+albums, recent searches, the download list), the taste profile while the
+server Taste engine is on (play, skip and like counts per song and artist,
+onboarding picks, taste feedback), app settings, and the user's API
 keys as an end-to-end encrypted blob (encrypted on the device with a key from
 the account password; the server cannot open it). Not stored: passwords, IP
 addresses, user agents, listening history, audio.
 
-Users can export their data (`GET /v1/sync/export`, API only for now) and
+Users can export their data (`GET /v1/sync/export`, API only for now; the
+taste profile is in it, and the app can import it again under Settings ->
+Playback -> Taste file) and
 delete their account (Settings -> Account), which removes all rows and their R2 folder
 at once.
 

@@ -33,6 +33,10 @@ const AUTHS: &str = "_mcp_auth";
 const CODES: &str = "_mcp_code";
 const TOKENS: &str = "_mcp_token";
 const REFRESH: &str = "_mcp_refresh";
+/// What assistants may do, per user (Settings › Integrations › AI assistants).
+const ACCESS: &str = "_mcp_access";
+/// Kept this long after the last change or use.
+const ACCESS_TTL: u64 = 365 * DAY;
 
 /// Paths this module serves.
 pub fn owns(path: &str) -> bool {
@@ -148,7 +152,7 @@ fn oauth_err(status: u16, code: &str, desc: &str) -> Response {
 fn cors(mut r: Response) -> Response {
     r.headers.push(("access-control-allow-origin".into(), "*".into()));
     r.headers.push(("access-control-allow-headers".into(), "authorization, content-type, mcp-protocol-version".into()));
-    r.headers.push(("access-control-allow-methods".into(), "GET, POST, PATCH, DELETE, OPTIONS".into()));
+    r.headers.push(("access-control-allow-methods".into(), "GET, POST, PUT, PATCH, DELETE, OPTIONS".into()));
     r
 }
 
@@ -541,6 +545,23 @@ impl Accounts {
                 self.store.mcp_put(TOKENS, &tok_hash, &tok_val, now + REFRESH_TTL_MCP).await.map_err(store_err)?;
                 Ok(Response::json(200, &glyph_protocol::mcp::TokenResponse { token, url: format!("{origin}/mcp"), session_id: Some(sid) }))
             }
+            ("/v1/mcp/access", Method::Get) => {
+                let a = self.auth(svc, req).await?;
+                let access = self.saved_access(&a.user.id, now).await?;
+                Ok(Response::json(200, &glyph_protocol::mcp::AccessState { access }))
+            }
+            ("/v1/mcp/access", Method::Put) => {
+                let a = self.auth(svc, req).await?;
+                let body: serde_json::Value = json_body(req, 4096)?;
+                if !body.is_object() {
+                    return Err(ApiErr::bad_request("expected an object of areas"));
+                }
+                // Only the areas the body names change.
+                let mut access = self.saved_access(&a.user.id, now).await?.unwrap_or_default();
+                access.merge_json(&body);
+                self.store.mcp_put(ACCESS, &a.user.id, &serde_json::to_string(&access).unwrap_or_default(), now + ACCESS_TTL).await.map_err(store_err)?;
+                Ok(Response::json(200, &glyph_protocol::mcp::AccessState { access: Some(access) }))
+            }
             ("/v1/mcp/sessions", Method::Get) => {
                 let a = self.auth(svc, req).await?;
                 let scope = session_scope(&a.user.id);
@@ -650,17 +671,32 @@ impl Accounts {
         }
     }
 
+    /// What the user allows assistants, as an app in server mode saved it.
+    async fn saved_access(&self, user_id: &str, now: u64) -> Result<Option<glyph_protocol::mcp::Permissions>, ApiErr> {
+        Ok(self.store.mcp_get(ACCESS, user_id, now).await.map_err(store_err)?.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
     /// One JSON-RPC message from an assistant (`None` for notifications).
     async fn mcp_answer(&self, svc: &Services, user_id: &str, m: &serde_json::Value) -> Result<Option<serde_json::Value>, ApiErr> {
         let Some(id) = m.get("id").cloned() else { return Ok(None) };
         let method = m["method"].as_str().unwrap_or("");
         let ok = |result: serde_json::Value| serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
         let err = |code: i64, message: String| serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
+        // The access the user saved here (Settings › Integrations › AI
+        // assistants, through the server) is checked before any app sees the
+        // call; the app checks its own copy too.
+        let saved = if matches!(method, "tools/list" | "tools/call") { self.saved_access(user_id, svc.rt.now_ms()).await? } else { None };
         // The user's app decides which tools its assistants may use
         // (Settings › AI assistants); list only those when it answers.
         if method == "tools/list" {
             let answer = self.relay(svc, user_id, glyph_protocol::mcp::LIST_TOOLS, serde_json::json!({}), LIST_TIMEOUT_MS).await?;
-            if let Some(tools) = answer.as_ref().and_then(glyph_protocol::mcp::listed_tools) {
+            let listed = answer.as_ref().and_then(glyph_protocol::mcp::listed_tools);
+            let tools = match (listed, saved) {
+                (Some(t), Some(p)) => Some(t.into_iter().filter(|x| x["name"].as_str().is_some_and(|n| p.allows(n))).collect()),
+                (None, Some(p)) => Some(p.tools()),
+                (t, None) => t,
+            };
+            if let Some(tools) = tools {
                 return Ok(Some(ok(serde_json::json!({ "tools": tools }))));
             }
         }
@@ -676,6 +712,12 @@ impl Accounts {
         let name = m["params"]["name"].as_str().unwrap_or("").to_string();
         if !glyph_protocol::mcp::tools().iter().any(|t| t["name"] == name.as_str()) {
             return Ok(Some(err(-32602, format!("unknown tool: {name}"))));
+        }
+        if saved.is_some_and(|p| !p.allows(&name)) {
+            return Ok(Some(ok(glyph_protocol::mcp::text_result(
+                &format!("The user does not allow AI assistants to use `{name}` (Glyph: Settings › Integrations › AI assistants).").into(),
+                true,
+            ))));
         }
         let arguments = m["params"].get("arguments").cloned().unwrap_or(serde_json::json!({}));
         Ok(Some(ok(match self.relay(svc, user_id, &name, arguments, glyph_protocol::mcp::CALL_TIMEOUT_MS).await? {

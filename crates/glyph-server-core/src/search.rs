@@ -81,13 +81,25 @@ pub fn search_stream(svc: Arc<Services>, q: String) -> BoxStream<SearchEvent> {
 /// providers that can page.
 pub fn search_stream_page(svc: Arc<Services>, q: String, page: usize) -> BoxStream<SearchEvent> {
     let futs = FuturesUnordered::new();
+    let alt = (page == 0)
+        .then(|| glyph_protocol::taste::split_artist_query(&q).map(|s| s.alt_query))
+        .flatten()
+        .filter(|a| !a.eq_ignore_ascii_case(&q));
     for id in svc.config.search_providers().into_iter().filter(|id| page == 0 || providers::pages(*id)) {
-        let svc = svc.clone();
-        let q = q.clone();
+        let svc_main = svc.clone();
+        let q_main = q.clone();
         futs.push(boxed_fut(async move {
-            let r = search_provider_page(&svc, id, &q, page).await;
+            let r = search_provider_page(&svc_main, id, &q_main, page).await;
             (id, r)
         }));
+        if let Some(alt_q) = &alt {
+            let svc_alt = svc.clone();
+            let q_alt = alt_q.clone();
+            futs.push(boxed_fut(async move {
+                let r = search_provider_page(&svc_alt, id, &q_alt, 0).await;
+                (id, r)
+            }));
+        }
     }
     let state = (futs, Merger::default(), false, false);
     let s = futures::stream::unfold(state, move |(mut futs, mut merger, rated, done)| {

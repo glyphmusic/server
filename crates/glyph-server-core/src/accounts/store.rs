@@ -163,6 +163,10 @@ pub struct Profile {
     pub banner: Option<String>,
     /// JSON array of the songs played last.
     pub recent: Option<String>,
+    /// Most played songs are shown.
+    pub show_top: bool,
+    /// JSON array of the most played songs.
+    pub top: Option<String>,
     pub updated_at: u64,
 }
 

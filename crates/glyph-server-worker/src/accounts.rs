@@ -734,10 +734,14 @@ impl AccountStore for D1Store {
             avatar: Option<String>,
             banner: Option<String>,
             recent: Option<String>,
+            #[serde(default)]
+            show_top: u8,
+            #[serde(default)]
+            top: Option<String>,
             updated_at: u64,
         }
         let r = self
-            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, updated_at FROM profiles WHERE user_id = ?1", &[s(user_id)])
+            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, updated_at FROM profiles WHERE user_id = ?1", &[s(user_id)])
             .await?;
         Ok(r.map(|r| Profile {
             public: r.public != 0,
@@ -746,6 +750,8 @@ impl AccountStore for D1Store {
             avatar: r.avatar,
             banner: r.banner,
             recent: r.recent,
+            show_top: r.show_top != 0,
+            top: r.top,
             updated_at: r.updated_at,
         }))
     }
@@ -753,9 +759,9 @@ impl AccountStore for D1Store {
     async fn put_profile(&self, user_id: &str, p: &Profile) -> StoreResult<()> {
         let playlists = serde_json::to_string(&p.playlists).unwrap_or_else(|_| "[]".into());
         self.run(
-            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.updated_at)],
+            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), n(p.updated_at)],
         )
         .await
         .map(|_| ())

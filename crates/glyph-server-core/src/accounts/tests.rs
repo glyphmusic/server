@@ -1058,6 +1058,19 @@ fn profiles_are_private_until_opened_and_show_only_what_was_picked() {
     let r = block_on(t.s.handle(Request::new(Method::Get, &format!("/v1/profiles/owner/images/{cover_sha}"), bearer(&viewer), vec![], None)));
     assert_eq!(r.status, 200);
 
+    // Most played songs: kept only while shown, and cleared when turned off.
+    let (s, v) = call(&t, Method::Put, "/v1/profile/top", serde_json::json!({"tracks": [track]}), Some(&owner.access_token));
+    assert_eq!((s, v["stored"].as_bool()), (200, Some(false)));
+    let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_top": true}), Some(&owner.access_token));
+    assert_eq!((s, v["show_top"].as_bool()), (200, Some(true)));
+    let (s, v) = call(&t, Method::Put, "/v1/profile/top", serde_json::json!({"tracks": [track]}), Some(&owner.access_token));
+    assert_eq!((s, v["stored"].as_bool()), (200, Some(true)));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(v["top"], serde_json::json!([track]));
+    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_top": false}), Some(&owner.access_token));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(v["top"].as_array().map(|a| a.len()), Some(0));
+
     // Recent songs off: cleared. Private again: nothing, except for the owner.
     call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_recent": false, "public": false}), Some(&owner.access_token));
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&owner.access_token));
@@ -1637,6 +1650,43 @@ fn mcp_sessions_claim_rename_and_revoke() {
     assert_eq!(st, 200);
     let (st, _) = call(&t, Method::Post, "/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}), Some(&manual_token));
     assert_eq!(st, 401);
+}
+
+#[test]
+fn mcp_access_is_saved_merged_and_checked() {
+    let t = setup();
+    let (s, _, _) = sign_up(&t, "mcpaccess");
+
+    // Nothing saved yet.
+    let (st, v) = call(&t, Method::Get, "/v1/mcp/access", serde_json::Value::Null, Some(&s.access_token));
+    assert_eq!((st, v["access"].is_null()), (200, true), "{v}");
+
+    // A full save, then one that names only one area keeps the others.
+    let (st, v) = call(&t, Method::Put, "/v1/mcp/access", serde_json::json!({"playback": "read", "library": "write", "plugins": "write"}), Some(&s.access_token));
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = call(&t, Method::Put, "/v1/mcp/access", serde_json::json!({"library": "none", "stats": "write"}), Some(&s.access_token));
+    assert_eq!(st, 200, "{v}");
+    let (_, v) = call(&t, Method::Get, "/v1/mcp/access", serde_json::Value::Null, Some(&s.access_token));
+    assert_eq!(v["access"]["library"], "none");
+    assert_eq!(v["access"]["plugins"], "write");
+    assert_eq!(v["access"]["playback"], "read");
+    // Stats has nothing to change: write counts as read.
+    assert_eq!(v["access"]["stats"], "read");
+    let (st, _) = call(&t, Method::Put, "/v1/mcp/access", serde_json::json!(["library"]), Some(&s.access_token));
+    assert_eq!(st, 400);
+
+    // The server refuses what the saved access does not allow, without asking an app.
+    let (_, tok) = call(&t, Method::Post, "/v1/mcp/token", serde_json::Value::Null, Some(&s.access_token));
+    let token = tok["token"].as_str().unwrap().to_string();
+    let call_tool = |name: &str| {
+        call(&t, Method::Post, "/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}}), Some(&token))
+    };
+    for tool in ["like", "pause"] {
+        let (st, v) = call_tool(tool);
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("does not allow"), "{v}");
+    }
 }
 
 #[test]

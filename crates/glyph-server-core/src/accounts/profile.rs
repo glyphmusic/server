@@ -8,6 +8,8 @@
 //! - `PUT|DELETE /v1/profile/avatar|banner`: the image as the raw body.
 //! - `PUT /v1/profile/recent`: the songs played last (`{"tracks": [...]}`),
 //!   kept only while `show_recent` is on.
+//! - `PUT /v1/profile/top`: the most played songs (same body), kept only
+//!   while `show_top` is on.
 //! - `GET /v1/profiles/{handle}`: [`PublicProfile`].
 //! - `GET /v1/profiles/{handle}/playlists/{id}`: one shown playlist with its songs.
 //! - `GET /v1/profiles/{handle}/images/{sha256}`: picture, banner or a shown
@@ -35,6 +37,8 @@ const MAX_RECENT_BYTES: usize = 48 * 1024;
 pub struct ProfileSettings {
     pub public: bool,
     pub show_recent: bool,
+    /// The most played songs are shown.
+    pub show_top: bool,
     /// Ids of the playlists shown on the profile.
     pub playlists: Vec<String>,
     /// sha256 of the picture / banner, if set.
@@ -46,6 +50,7 @@ pub struct ProfileSettings {
 pub struct ProfilePatch {
     pub public: Option<bool>,
     pub show_recent: Option<bool>,
+    pub show_top: Option<bool>,
     pub playlists: Option<Vec<String>>,
 }
 
@@ -75,10 +80,12 @@ pub struct PublicProfile {
     pub playlists: Vec<ProfilePlaylist>,
     /// Songs played last, newest first (`glyph_protocol::Track` objects).
     pub recent: Vec<serde_json::Value>,
+    /// Most played songs, most first.
+    pub top: Vec<serde_json::Value>,
 }
 
 fn settings_of(p: &Profile) -> ProfileSettings {
-    ProfileSettings { public: p.public, show_recent: p.show_recent, playlists: p.playlists.clone(), avatar: p.avatar.clone(), banner: p.banner.clone() }
+    ProfileSettings { public: p.public, show_recent: p.show_recent, show_top: p.show_top, playlists: p.playlists.clone(), avatar: p.avatar.clone(), banner: p.banner.clone() }
 }
 
 fn valid_playlist_id(id: &str) -> bool {
@@ -142,6 +149,12 @@ impl Accounts {
                         p.recent = None;
                     }
                 }
+                if let Some(v) = r.show_top {
+                    p.show_top = v;
+                    if !v {
+                        p.top = None;
+                    }
+                }
                 if let Some(ids) = r.playlists {
                     if ids.len() > MAX_SHOWN || !ids.iter().all(|i| valid_playlist_id(i)) {
                         return Err(ApiErr::bad_request(format!("at most {MAX_SHOWN} valid playlist ids")));
@@ -153,8 +166,9 @@ impl Accounts {
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                 Ok(Response::json(200, &settings_of(&p)))
             }
-            ("/v1/profile/recent", Method::Put) => {
-                self.limit(svc, &format!("prof-recent:{}", a.user.id), 30, 60).await?;
+            ("/v1/profile/recent" | "/v1/profile/top", Method::Put) => {
+                let top = path.ends_with("top");
+                self.limit(svc, &format!("prof-{}:{}", if top { "top" } else { "recent" }, a.user.id), 30, 60).await?;
                 #[derive(Deserialize)]
                 struct Recent {
                     tracks: Vec<serde_json::Value>,
@@ -163,11 +177,16 @@ impl Accounts {
                 if !r.tracks.iter().all(|t| t.is_object()) {
                     return Err(ApiErr::bad_request("tracks must be song objects"));
                 }
-                if !p.show_recent {
+                if !(if top { p.show_top } else { p.show_recent }) {
                     return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
                 }
                 let tracks: Vec<_> = r.tracks.into_iter().take(MAX_RECENT).collect();
-                p.recent = Some(serde_json::Value::Array(tracks).to_string());
+                let list = Some(serde_json::Value::Array(tracks).to_string());
+                if top {
+                    p.top = list;
+                } else {
+                    p.recent = list;
+                }
                 p.updated_at = now;
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                 Ok(Response::json(200, &serde_json::json!({ "stored": true })))
@@ -209,7 +228,7 @@ impl Accounts {
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                 Ok(Response::json(200, &settings_of(&p)))
             }
-            ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
+            ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
             _ => Err(ApiErr::not_found("unknown endpoint")),
         }
     }
@@ -245,9 +264,13 @@ impl Accounts {
                     (Some(r), true) => serde_json::from_str(r).unwrap_or_default(),
                     _ => vec![],
                 };
+                let top = match (&p.top, open && p.show_top) {
+                    (Some(r), true) => serde_json::from_str(r).unwrap_or_default(),
+                    _ => vec![],
+                };
                 Ok(Response::json(
                     200,
-                    &PublicProfile { handle: user.handle, created_at: user.created_at, avatar: p.avatar, banner: p.banner, private: !p.public, own, playlists, recent },
+                    &PublicProfile { handle: user.handle, created_at: user.created_at, avatar: p.avatar, banner: p.banner, private: !p.public, own, playlists, recent, top },
                 ))
             }
             (Some("playlists"), Some(id)) => {

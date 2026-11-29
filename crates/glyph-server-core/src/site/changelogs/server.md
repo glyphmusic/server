@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.7 - 2026-11-29
+
+### Added
+
+- **Top songs on profiles (`PUT /v1/profile/top`, `show_top`)**: the app sends a person's most played songs; a profile shows them while its owner turns `show_top` on (in `GET /v1/profiles/{handle}` as `top`). Needs migration `0018_profile_top.sql` (run `wrangler d1 migrations apply` before deploying).
+- **AI assistant access per account (`GET`/`PUT /v1/mcp/access`)**: apps in *Through the server* mode save what assistants may read or change (per area; a `PUT` changes only the areas it names). `/mcp` checks every `tools/list` and `tools/call` against it before the app sees the call. No migration needed.
+- **Taste profile in the account**: the apps now sync the taste profile as `taste`, `taste_track`, `taste_artist` and `taste_version` items while the server Taste engine is on, so it is part of `GET /v1/sync/export`. No server change needed.
+- **Theme mixes in search (`POST /v1/taste/theme`)**: returns shared cached songs for mood/genre queries (plus optional personalized theme mixes per user) and supports alternate artist query splitting in search.
+
+### Changed
+
+- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.3` and refreshed embedded desktop (`0.14.3`) and server (`0.12.7`) changelogs.
+
 ## 0.12.6 - 2026-11-26
 
 ### Fixed

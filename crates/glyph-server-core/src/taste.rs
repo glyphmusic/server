@@ -13,6 +13,8 @@
 //!   cached candidates, ranks with multi-objective scoring + MMR diversity
 //!   re-ranking, and builds deterministic Daily Mixes.
 //! - `GET /v1/taste/onboarding`: genre-diverse starter artists and songs.
+//! - `POST /v1/taste/theme`: songs for a searched theme ("hip hop", "chill"),
+//!   cached once for everyone, plus an optional personal theme mix cached per user.
 
 use crate::artist::ArtistResponse;
 use crate::cache::{self, DAY, HOUR};
@@ -26,7 +28,7 @@ use glyph_protocol::taste::{
     ListeningMode, OnboardingArtist, OnboardingCatalogResponse, RecommendedTrack,
     SessionEventContext, SessionEventOutcome, TasteCollabRequest, TasteCollabResponse,
     TastePurpose, TasteRecommendRequest, TasteRecommendResponse, TasteTagsRequest,
-    TasteTagsResponse,
+    TasteTagsResponse, MixTheme, TasteThemeRequest, TasteThemeResponse,
 };
 use glyph_protocol::{SimilarResponse, Track};
 use serde::{Deserialize, Serialize};
@@ -2564,6 +2566,244 @@ pub async fn onboarding_catalog(svc: &Services) -> Result<OnboardingCatalogRespo
     Ok(resp)
 }
 
+// ------------------------------------------------ theme songs for search (`/v1/taste/theme`)
+
+/// Shared theme songs stay this long for everyone.
+const THEME_POOL_TTL_S: u64 = 12 * HOUR;
+/// A theme nobody has songs for is asked again after this.
+const THEME_POOL_MISS_TTL_S: u64 = HOUR;
+/// A user's personal theme mix stays this long (and only the same day).
+const THEME_MIX_TTL_S: u64 = 6 * HOUR;
+const THEME_POOL_MAX: usize = 80;
+const THEME_TAGGED_ARTISTS: usize = 24;
+
+/// The cached songs of one theme, with the genres of their artists.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ThemePool {
+    #[serde(default)]
+    tracks: Vec<Track>,
+    #[serde(default)]
+    artist_tags: Vec<ArtistTags>,
+}
+
+#[derive(Deserialize)]
+struct DzPlaylistSearchResp {
+    #[serde(default)]
+    data: Vec<DzPlaylistEntry>,
+}
+#[derive(Deserialize)]
+struct DzPlaylistEntry {
+    #[serde(default, deserialize_with = "crate::providers::de_u64_lenient")]
+    id: Option<u64>,
+    #[serde(default)]
+    nb_tracks: Option<u32>,
+}
+
+/// Deezer's genre chart for a canonical genre (`/chart/{id}/tracks`).
+fn deezer_genre_id(genre: &str) -> Option<u64> {
+    let g = genre.to_ascii_lowercase();
+    Some(match g.as_str() {
+        "hip-hop" | "rap" | "trap" | "trap & cloud rap" | "drill" | "grime" | "phonk" => 116,
+        "pop" | "electropop" | "synthpop" | "art pop" | "indie pop" | "hyperpop" => 132,
+        "rock" | "indie rock" | "punk" | "grunge" | "post-punk" | "psychedelic" => 152,
+        "alternative" | "indie" | "emo" | "shoegaze" | "dream pop" | "post-rock" => 85,
+        "electronic" | "house" | "techno" | "trance" | "drum & bass" | "dubstep" | "uk garage"
+        | "idm" | "downtempo" | "synthwave" | "chillwave" | "ambient" | "lo-fi" | "breakcore" => 106,
+        "dance" | "disco" | "hardstyle" => 113,
+        "jazz" | "bossa nova" => 129,
+        "classical" | "instrumental" => 98,
+        "soundtrack" => 173,
+        "r&b" => 165,
+        "soul" | "funk" => 169,
+        "reggae" | "dancehall" => 144,
+        "metal" | "metalcore" => 464,
+        "latin" => 197,
+        "folk & acoustic" | "indie folk" => 466,
+        "country" => 84,
+        "blues" => 153,
+        "afrobeats" => 2,
+        _ => return None,
+    })
+}
+
+/// Songs for `theme`, the same for every user: Deezer's chart of its genre,
+/// the top playlist named like it, and starter artists of the genre. Cached
+/// for everyone, so only the first search for a theme asks Deezer.
+async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
+    let key = format!("tastetheme:v1:{}", theme.key());
+    if let Some(hit) = cache::get_json::<ThemePool>(&*svc.cache, &key).await {
+        return hit;
+    }
+    let timeout = svc.config.provider_timeout_ms.min(3_000);
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |list: Vec<Track>, tracks: &mut Vec<Track>| {
+        for t in list {
+            if tracks.len() < THEME_POOL_MAX && seen.insert(canonical_song_key(&t.title, &t.artist)) {
+                tracks.push(t);
+            }
+        }
+    };
+
+    // 1. The genre's chart.
+    if let Some(id) = theme.genres.iter().find_map(|g| deezer_genre_id(g)) {
+        let url = build_url(&format!("https://api.deezer.com/chart/{id}/tracks"), &[("limit", "40")]);
+        let chart: Vec<Track> = with_timeout(&*svc.rt, timeout, fetch_json::<DzTopTracksResp>(svc, HttpRequest::get(url)))
+            .await
+            .and_then(Result::ok)
+            .map(|r| r.data.into_iter().map(|t| deezer::to_candidate(t).track).collect())
+            .unwrap_or_default();
+        add(chart, &mut tracks);
+    }
+
+    // 2. The best playlist named like the theme ("Chill", "90s Hip-Hop").
+    let name = theme.name();
+    if !name.is_empty() {
+        let url = build_url("https://api.deezer.com/search/playlist", &[("q", name.as_str()), ("limit", "5")]);
+        let found = with_timeout(&*svc.rt, timeout, fetch_json::<DzPlaylistSearchResp>(svc, HttpRequest::get(url)))
+            .await
+            .and_then(Result::ok);
+        let pick = found.and_then(|r| r.data.into_iter().find(|p| p.nb_tracks.unwrap_or(0) >= 15).and_then(|p| p.id));
+        if let Some(id) = pick {
+            let url = build_url(&format!("https://api.deezer.com/playlist/{id}/tracks"), &[("limit", "60")]);
+            let list: Vec<Track> = with_timeout(&*svc.rt, timeout, fetch_json::<DzTopTracksResp>(svc, HttpRequest::get(url)))
+                .await
+                .and_then(Result::ok)
+                .map(|r| r.data.into_iter().map(|t| deezer::to_candidate(t).track).collect())
+                .unwrap_or_default();
+            add(list, &mut tracks);
+        }
+    }
+
+    // 3. Starter artists of the genre (their top songs are cached for a week).
+    let starters: Vec<&str> = STARTER_ARTISTS
+        .iter()
+        .filter(|(_, g)| theme.genres.iter().any(|q| genre_similarity(q, g) >= 0.8))
+        .map(|(a, _)| *a)
+        .take(2)
+        .collect();
+    for a in starters {
+        let top = fetch_artist_top_tracks(svc, a, 8).await;
+        add(top, &mut tracks);
+    }
+
+    // Genres of the songs' artists (cache and built-ins only, no lookups).
+    let mut artists: Vec<String> = Vec::new();
+    let mut seen_a: HashSet<String> = HashSet::new();
+    for t in &tracks {
+        let a = primary_artist_display(&t.artist);
+        if seen_a.insert(canonical_artist_key(&a)) {
+            artists.push(a);
+        }
+        if artists.len() >= THEME_TAGGED_ARTISTS {
+            break;
+        }
+    }
+    let tagged = futures::future::join_all(artists.iter().map(|a| cached_or_builtin_tags(svc, a))).await;
+    let artist_tags: Vec<ArtistTags> = tagged.into_iter().flatten().filter(|t| !t.genres.is_empty() || !t.moods.is_empty()).collect();
+
+    let pool = ThemePool { tracks, artist_tags };
+    let ttl = if pool.tracks.is_empty() { THEME_POOL_MISS_TTL_S } else { THEME_POOL_TTL_S };
+    cache::put_json(&*svc.cache, &key, &pool, ttl).await;
+    pool
+}
+
+/// The user's personal mix of `pool`, ranked by the taste in `taste`.
+fn personal_theme_mix(pool: &ThemePool, theme: &MixTheme, taste: &TasteRecommendRequest, hide_explicit: bool) -> Option<DailyMix> {
+    let mut artist_aff: HashMap<String, f32> = HashMap::new();
+    for sig in taste.positive_artists.iter().take(MAX_POSITIVE_SIGNALS) {
+        let k = canonical_artist_key(&sig.artist);
+        if !k.is_empty() && sig.weight.is_finite() {
+            artist_aff.insert(k, sig.weight.clamp(0.0, 1.0));
+        }
+    }
+    let negative: HashSet<String> = taste.negative_artists.iter().take(MAX_NEGATIVE_SIGNALS).map(|a| canonical_artist_key(a)).collect();
+    let disliked: HashSet<&String> = taste.disliked_track_keys.iter().collect();
+    let user_genres: HashMap<String, f32> =
+        taste.genre_scores.iter().filter(|s| s.score.is_finite()).map(|s| (s.tag.clone(), s.score.clamp(-1.0, 1.0))).collect();
+    let user_moods: HashMap<String, f32> =
+        taste.mood_scores.iter().filter(|s| s.score.is_finite()).map(|s| (s.tag.clone(), s.score.clamp(-1.0, 1.0))).collect();
+    let tags: HashMap<String, &ArtistTags> = pool.artist_tags.iter().map(|t| (canonical_artist_key(&t.artist), t)).collect();
+    let key = theme.key();
+
+    let mut scored: Vec<(Track, f32)> = Vec::new();
+    for t in &pool.tracks {
+        if hide_explicit && t.maybe_explicit() {
+            continue;
+        }
+        let ak = canonical_artist_key(&primary_artist_display(&t.artist));
+        if ak.is_empty() || negative.contains(&ak) || disliked.contains(&canonical_song_key(&t.title, &t.artist)) {
+            continue;
+        }
+        let tag_aff = tags
+            .get(&ak)
+            .map(|at| soft_tag_vector_affinity(&at.genres, &at.moods, &user_genres, &user_moods))
+            .unwrap_or(0.0);
+        let s = artist_aff.get(&ak).copied().unwrap_or(0.0) * 1.2 + tag_aff * 0.8 + daily_jitter(&taste.date_key, &key, &t.id);
+        if s.is_finite() && s > -0.3 {
+            scored.push((t.clone(), s));
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    let tracks = spread_mix_artists(scored.into_iter().map(|(t, _)| t).collect(), 3, 25);
+    if tracks.len() < 5 {
+        return None;
+    }
+    Some(DailyMix {
+        id: format!("search-{key}"),
+        kind: "theme".into(),
+        title: theme.title(),
+        subtitle: mix_subtitle(&tracks, None),
+        tags: theme.tags(),
+        accent_hue: (fnv1a(&key) % 360) as u16,
+        tracks,
+    })
+}
+
+/// `POST /v1/taste/theme`: songs for a searched theme ("hip hop", "chill"),
+/// shared by everyone and cached; with `taste`, also the user's personal
+/// theme mix, cached for this user (by hashed id) for the day.
+pub async fn theme(svc: &Services, voter: Option<&str>, req: TasteThemeRequest) -> Result<TasteThemeResponse, ApiErr> {
+    let theme = if req.theme.is_empty() {
+        req.query.as_deref().filter(|q| q.len() <= 120).and_then(MixTheme::from_query).unwrap_or_default()
+    } else {
+        req.theme.clone()
+    }
+    .cleaned();
+    // Not a theme ("Daft Punk"): nothing to look up.
+    if theme.is_empty() {
+        return Ok(TasteThemeResponse::default());
+    }
+    let pool = theme_pool(svc, &theme).await;
+    let mix = match (&req.taste, voter) {
+        (Some(taste), Some(v)) => {
+            let mix_key = format!(
+                "tastetheme:mix:v1:{}:{}:{}:{}",
+                voter_hash(v),
+                theme.key(),
+                plain_words(&taste.date_key),
+                u8::from(req.hide_explicit)
+            );
+            match cache::get_json::<Option<DailyMix>>(&*svc.cache, &mix_key).await {
+                Some(hit) => hit,
+                None => {
+                    let m = personal_theme_mix(&pool, &theme, taste, req.hide_explicit);
+                    cache::put_json(&*svc.cache, &mix_key, &m, THEME_MIX_TTL_S).await;
+                    m
+                }
+            }
+        }
+        (Some(taste), None) => personal_theme_mix(&pool, &theme, taste, req.hide_explicit),
+        _ => None,
+    };
+    let tracks: Vec<Track> = if req.hide_explicit {
+        pool.tracks.into_iter().filter(|t| !t.maybe_explicit()).collect()
+    } else {
+        pool.tracks
+    };
+    Ok(TasteThemeResponse { tracks, artist_tags: pool.artist_tags, mix })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2869,6 +3109,63 @@ mod tests {
         assert!(!resp.recommendations.iter().any(|r| r.track.title == "Show Me How"));
         // Server built Daily Mixes including an intent/pivot mix!
         assert!(resp.mixes.iter().any(|m| m.kind == "intent"));
+    }
+
+    #[test]
+    fn theme_songs_are_cached_for_everyone_and_mixes_per_user() {
+        let h = harness(Default::default());
+        h.http.on(
+            "api.deezer.com/chart/116",
+            200,
+            r#"{"data":[
+                {"id":1,"title":"DNA.","duration":185,"artist":{"name":"Kendrick Lamar"},"album":{"title":"DAMN."}},
+                {"id":2,"title":"HUMBLE.","duration":177,"artist":{"name":"Kendrick Lamar"},"album":{"title":"DAMN."}},
+                {"id":3,"title":"SICKO MODE","duration":312,"artist":{"name":"Travis Scott"},"album":{"title":"ASTROWORLD"}},
+                {"id":4,"title":"EARFQUAKE","duration":190,"artist":{"name":"Tyler, The Creator"},"album":{"title":"IGOR"}},
+                {"id":5,"title":"Feel Good Inc.","duration":221,"artist":{"name":"Gorillaz"},"album":{"title":"Demon Days"}},
+                {"id":6,"title":"Aruarian Dance","duration":200,"artist":{"name":"Nujabes"},"album":{"title":"Samurai Champloo"}}
+            ]}"#,
+        );
+        h.http.on("api.deezer.com/search/playlist", 200, r#"{"data":[]}"#);
+        h.http.on("api.deezer.com/search/artist", 200, r#"{"data":[]}"#);
+
+        let theme = MixTheme::from_query("hip hop").unwrap();
+        let shared = block_on(theme_req(&h, None, &theme, None)).unwrap();
+        assert_eq!(shared.tracks.len(), 6);
+        assert!(shared.mix.is_none());
+        assert!(shared.artist_tags.iter().any(|t| t.genres.iter().any(|g| g == "Hip-Hop")));
+
+        let taste = TasteRecommendRequest {
+            positive_artists: vec![sig("Kendrick Lamar", 1.0)],
+            negative_artists: vec!["Gorillaz".into()],
+            date_key: "2026-11-29".into(),
+            ..Default::default()
+        };
+        let mine = block_on(theme_req(&h, Some("acc:user_a"), &theme, Some(taste.clone()))).unwrap();
+        let mix = mine.mix.expect("personal mix");
+        assert_eq!(mix.kind, "theme");
+        assert_eq!(mix.title, "Hip-Hop Mix");
+        assert!(mix.tracks.iter().any(|t| t.artist == "Kendrick Lamar"));
+        assert!(!mix.tracks.iter().any(|t| t.artist == "Gorillaz"));
+        let again = block_on(theme_req(&h, Some("acc:user_a"), &theme, Some(taste))).unwrap();
+        assert_eq!(again.mix, Some(mix));
+        // Only the first search for the theme asked Deezer.
+        assert_eq!(h.http.call_count("api.deezer.com/chart/116"), 1);
+
+        // The web player sends the search text; an artist name is no theme.
+        let by_text = TasteThemeRequest { query: Some("Hip-Hop".into()), ..Default::default() };
+        assert_eq!(block_on(super::theme(&h.svc, None, by_text)).unwrap().tracks.len(), 6);
+        let artist = TasteThemeRequest { query: Some("Daft Punk".into()), ..Default::default() };
+        assert!(block_on(super::theme(&h.svc, None, artist)).unwrap().tracks.is_empty());
+    }
+
+    async fn theme_req(
+        h: &Harness,
+        voter: Option<&str>,
+        theme: &MixTheme,
+        taste: Option<TasteRecommendRequest>,
+    ) -> Result<TasteThemeResponse, ApiErr> {
+        super::theme(&h.svc, voter, TasteThemeRequest { theme: theme.clone(), hide_explicit: false, taste, query: None }).await
     }
 
     #[test]

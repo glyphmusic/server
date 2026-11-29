@@ -169,6 +169,7 @@ enum Route {
     TasteTags,
     TasteCollab,
     TasteRecommend,
+    TasteTheme,
     TasteOnboarding,
 }
 
@@ -193,6 +194,7 @@ fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/taste/tags" => (Route::TasteTags, Method::Post),
         "/v1/taste/collab" => (Route::TasteCollab, Method::Post),
         "/v1/taste/recommend" => (Route::TasteRecommend, Method::Post),
+        "/v1/taste/theme" => (Route::TasteTheme, Method::Post),
         "/v1/taste/onboarding" => (Route::TasteOnboarding, Method::Get),
         _ => return None,
     })
@@ -831,6 +833,7 @@ fn capabilities(svc: &Services, accounts: bool, covers: bool) -> Vec<String> {
         (youtube, VIDEO),
         (true, TASTE),
         (true, TASTE_ENGINE),
+        (true, TASTE_THEME),
         (true, ARTISTS_META),
     ]
     .into_iter()
@@ -1028,6 +1031,11 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 let r: glyph_protocol::TasteRecommendRequest = parse_body(&req)?;
                 let voter = taste_voter(server, svc, &req).await;
                 Ok(Response::json(200, &crate::taste::recommend(svc, voter.as_deref(), r).await?))
+            }
+            Route::TasteTheme => {
+                let r: glyph_protocol::TasteThemeRequest = parse_body(&req)?;
+                let voter = taste_voter(server, svc, &req).await;
+                Ok(Response::json(200, &crate::taste::theme(svc, voter.as_deref(), r).await?))
             }
             Route::TasteOnboarding => {
                 Ok(Response::json(200, &crate::taste::onboarding_catalog(svc).await?))
