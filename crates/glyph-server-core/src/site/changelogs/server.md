@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.8 - 2026-11-29
+
+### Fixed
+
+- **Artist pictures (`GET /v1/artist`, `POST /v1/artists/meta`)**: Deezer's picture is dropped when it is only a song or album cover (it shares the cover's image hash). Pictures now come from Spotify, Deezer, SoundCloud, Audius, Wikipedia, then the artist's own YouTube channel (picture and banner). Banners also come from SoundCloud, Audius and YouTube. Artist answers are cached again under new keys, so old ones refresh by themselves. The image proxy also allows `yt3.googleusercontent.com`. No migration needed.
+
+### Changed
+
+- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.4` and refreshed embedded desktop (`0.14.4`) and server (`0.12.8`) changelogs.
+
 ## 0.12.7 - 2026-11-29
 
 ### Added

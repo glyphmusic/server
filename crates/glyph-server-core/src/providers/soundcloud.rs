@@ -91,8 +91,15 @@ pub async fn search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
         .collect())
 }
 
-/// Checks whether SoundCloud's official API marks an exact-name artist profile as verified.
-pub async fn is_artist_verified(svc: &Services, name: &str) -> PResult<bool> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundCloudArtist {
+    pub verified: bool,
+    pub photo: Option<String>,
+    pub banner: Option<String>,
+}
+
+/// Looks up an exact-name artist profile on SoundCloud (verified badge, avatar, banner).
+pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<SoundCloudArtist>> {
     #[derive(Deserialize)]
     struct UserItem {
         #[serde(default)]
@@ -103,25 +110,70 @@ pub async fn is_artist_verified(svc: &Services, name: &str) -> PResult<bool> {
         verified: Option<bool>,
         #[serde(default)]
         badges: Option<Badges>,
+        #[serde(default)]
+        avatar_url: Option<String>,
+        #[serde(default)]
+        visuals: Option<Visuals>,
+        #[serde(default, deserialize_with = "de_u64_lenient")]
+        followers_count: Option<u64>,
     }
     #[derive(Deserialize)]
     struct Badges {
         #[serde(default)]
         verified: Option<bool>,
     }
+    #[derive(Deserialize)]
+    struct Visuals {
+        #[serde(default)]
+        visuals: Vec<VisualItem>,
+    }
+    #[derive(Deserialize)]
+    struct VisualItem {
+        #[serde(default)]
+        visual_url: Option<String>,
+    }
     let tok = token(svc).await?;
     let url = build_url("https://api.soundcloud.com/users", &[("q", name.trim()), ("limit", "5")]);
     let items: Vec<UserItem> = fetch_json(svc, HttpRequest::get(url).header("authorization", format!("OAuth {tok}"))).await?;
     let want = crate::merge::plain_words(name);
     if want.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(items.into_iter().any(|u| {
-        let name_ok = crate::merge::plain_words(&u.username) == want
-            || u.full_name.as_deref().is_some_and(|f| crate::merge::plain_words(f) == want);
-        let ver = u.verified == Some(true) || u.badges.as_ref().is_some_and(|b| b.verified == Some(true));
-        name_ok && ver
+    let matches: Vec<UserItem> = items
+        .into_iter()
+        .filter(|u| {
+            crate::merge::plain_words(&u.username) == want
+                || u.full_name.as_deref().is_some_and(|f| crate::merge::plain_words(f) == want)
+        })
+        .collect();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    let any_verified = matches
+        .iter()
+        .any(|u| u.verified == Some(true) || u.badges.as_ref().is_some_and(|b| b.verified == Some(true)));
+    let best = matches
+        .into_iter()
+        .max_by_key(|u| {
+            let ver = u.verified == Some(true) || u.badges.as_ref().is_some_and(|b| b.verified == Some(true));
+            (ver, u.followers_count.unwrap_or(0))
+        });
+    Ok(best.map(|u| {
+        let photo = u
+            .avatar_url
+            .filter(|a| a.starts_with("https://") && !a.contains("default_avatar"))
+            .map(|a| a.replace("-large.", "-t500x500."));
+        let banner = u
+            .visuals
+            .and_then(|v| v.visuals.into_iter().find_map(|i| i.visual_url))
+            .filter(|b| b.starts_with("https://"));
+        SoundCloudArtist { verified: any_verified, photo, banner }
     }))
+}
+
+/// Checks whether SoundCloud's official API marks an exact-name artist profile as verified.
+pub async fn is_artist_verified(svc: &Services, name: &str) -> PResult<bool> {
+    Ok(lookup_artist(svc, name).await?.is_some_and(|a| a.verified))
 }
 
 /// Import: a playable song keeps SoundCloud as its source (the embed plays

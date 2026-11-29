@@ -145,7 +145,167 @@ pub async fn video_info(svc: &Services, video_id: &str) -> PResult<Option<(Strin
 }
 
 const SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+const BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const WEB_CLIENT_VERSION: &str = "2.20260930.01.00";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct YouTubeArtist {
+    pub photo: Option<String>,
+    pub banner: Option<String>,
+}
+
+fn normalize_yt_image(raw: &str, avatar_size: Option<u32>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut url = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if !url.starts_with("https://") {
+        return None;
+    }
+    // `yt3.ggpht.com` serves the exact same channel assets as `yt3.googleusercontent.com`
+    // and is universally allowlisted across existing Worker deployments.
+    if let Some(rest) = url.strip_prefix("https://yt3.googleusercontent.com/") {
+        url = format!("https://yt3.ggpht.com/{rest}");
+    }
+    if let Some(sz) = avatar_size {
+        for small in ["=s176-", "=s160-", "=s88-"] {
+            if url.contains(small) {
+                url = url.replace(small, &format!("=s{sz}-"));
+                break;
+            }
+        }
+    }
+    Some(url)
+}
+
+fn channel_renderers<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            if let Some(r) = m.get("channelRenderer") {
+                out.push(r);
+                return;
+            }
+            m.values().for_each(|x| channel_renderers(x, out));
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| channel_renderers(x, out)),
+        _ => {}
+    }
+}
+
+fn strip_channel_suffix(title: &str) -> &str {
+    let t = title.trim();
+    for suffix in [" official", " music", "vevo"] {
+        if t.len() > suffix.len() && t[t.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            return t[..t.len() - suffix.len()].trim();
+        }
+    }
+    t
+}
+
+fn last_thumb_url(arr: Option<&Vec<serde_json::Value>>, avatar_size: Option<u32>) -> Option<String> {
+    arr?.iter()
+        .rev()
+        .find_map(|item| item["url"].as_str().and_then(|u| normalize_yt_image(u, avatar_size)))
+}
+
+fn parse_channel_hit(v: &serde_json::Value, name: &str) -> Option<(String, Option<String>)> {
+    let want = crate::merge::plain_words(name);
+    if want.is_empty() {
+        return None;
+    }
+    let mut found = Vec::new();
+    channel_renderers(v, &mut found);
+    let mut best: Option<((bool, bool, bool), String, Option<String>)> = None;
+    for r in found {
+        let Some(cid) = r["channelId"].as_str().filter(|id| !id.is_empty()) else { continue };
+        let Some(title) = text_of(&r["title"]) else { continue };
+        // Skip auto-generated Topic channels: their avatars are often album covers.
+        if title.trim_end().ends_with(" - Topic") {
+            continue;
+        }
+        let badges: Vec<&str> = r["ownerBadges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                b["metadataBadgeRenderer"]["icon"]["iconType"]
+                    .as_str()
+                    .or_else(|| b["metadataBadgeRenderer"]["style"].as_str())
+            })
+            .collect();
+        let has_audio = badges.iter().any(|b| *b == "AUDIO_BADGE" || *b == "BADGE_STYLE_TYPE_VERIFIED_ARTIST");
+        let has_verified = has_audio || badges.iter().any(|b| *b == "CHECK_CIRCLE_THICK" || *b == "BADGE_STYLE_TYPE_VERIFIED");
+        let exact = crate::merge::plain_words(&title) == want;
+        let suffix_match = has_audio && crate::merge::plain_words(strip_channel_suffix(&title)) == want;
+        if !exact && !suffix_match {
+            continue;
+        }
+        let photo = last_thumb_url(r["thumbnail"]["thumbnails"].as_array(), Some(800));
+        let score = (has_audio, exact, has_verified);
+        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+            best = Some((score, cid.to_string(), photo));
+        }
+    }
+    best.map(|(_, cid, photo)| (cid, photo))
+}
+
+fn parse_channel_browse(v: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let hdr = &v["header"]["pageHeaderRenderer"]["content"]["pageHeaderViewModel"];
+    let photo = last_thumb_url(v["metadata"]["channelMetadataRenderer"]["avatar"]["thumbnails"].as_array(), Some(800))
+        .or_else(|| last_thumb_url(hdr["image"]["decoratedAvatarViewModel"]["avatar"]["avatarViewModel"]["image"]["sources"].as_array(), Some(800)))
+        .or_else(|| last_thumb_url(v["header"]["c4TabbedHeaderRenderer"]["avatar"]["thumbnails"].as_array(), Some(800)));
+    let banner = last_thumb_url(hdr["banner"]["imageBannerViewModel"]["image"]["sources"].as_array(), None)
+        .or_else(|| last_thumb_url(v["header"]["c4TabbedHeaderRenderer"]["banner"]["thumbnails"].as_array(), None));
+    (photo, banner)
+}
+
+fn innertube_post(url: &str, body: serde_json::Value) -> crate::traits::HttpRequest {
+    crate::traits::HttpRequest {
+        method: crate::traits::Method::Post,
+        url: url.into(),
+        headers: vec![
+            ("content-type".into(), "application/json".into()),
+            ("x-youtube-client-name".into(), "1".into()),
+            ("x-youtube-client-version".into(), WEB_CLIENT_VERSION.into()),
+            ("origin".into(), "https://www.youtube.com".into()),
+        ],
+        body: Some(body.to_string().into_bytes()),
+    }
+}
+
+/// Looks up an artist's non-Topic YouTube channel for a real avatar and (when
+/// `need_banner` is true) wide channel banner.
+pub async fn lookup_artist(svc: &Services, name: &str, need_banner: bool) -> PResult<Option<YouTubeArtist>> {
+    let body = serde_json::json!({
+        "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
+        "query": name.trim(),
+        "params": "EgIQAg==",
+    });
+    let v: serde_json::Value = fetch_json(svc, innertube_post(SEARCH_URL, body)).await?;
+    let Some((cid, search_photo)) = parse_channel_hit(&v, name) else {
+        return Ok(None);
+    };
+    if !need_banner {
+        return Ok(Some(YouTubeArtist { photo: search_photo, banner: None }));
+    }
+    let browse_body = serde_json::json!({
+        "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
+        "browseId": cid,
+    });
+    let (browse_photo, banner) = match fetch_json::<serde_json::Value>(svc, innertube_post(BROWSE_URL, browse_body)).await {
+        Ok(b) => parse_channel_browse(&b),
+        Err(_) => (None, None),
+    };
+    Ok(Some(YouTubeArtist {
+        photo: browse_photo.or(search_photo),
+        banner,
+    }))
+}
 
 fn text_of(v: &serde_json::Value) -> Option<String> {
     if let Some(s) = v["simpleText"].as_str() {
@@ -596,5 +756,26 @@ mod tests {
         let hits = block_on(search(&h.svc, "RUA1D2622252")).unwrap();
         assert!(hits.is_empty());
         assert_eq!(h.cmds.call_count("ytsearch10:"), 0);
+    }
+
+    #[test]
+    fn lookup_artist_skips_topic_and_extracts_avatar_and_banner() {
+        let h = harness(Default::default());
+        h.http.on(
+            "youtubei/v1/search",
+            200,
+            r#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[
+                {"channelRenderer":{"channelId":"UC_TOPIC","title":{"simpleText":"NTLXSQ? - Topic"},"thumbnail":{"thumbnails":[{"url":"//yt3.ggpht.com/topic=s176-c"}]}}},
+                {"channelRenderer":{"channelId":"UC_REAL","title":{"simpleText":"NTLXSQ?"},"ownerBadges":[{"metadataBadgeRenderer":{"icon":{"iconType":"AUDIO_BADGE"}}}],"thumbnail":{"thumbnails":[{"url":"//yt3.ggpht.com/real=s176-c"}]}}}
+            ]}}]}}}}}"#,
+        );
+        h.http.on(
+            "youtubei/v1/browse",
+            200,
+            r#"{"metadata":{"channelMetadataRenderer":{"avatar":{"thumbnails":[{"url":"https://yt3.googleusercontent.com/real=s900-c"}]}}},"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"banner":{"imageBannerViewModel":{"image":{"sources":[{"url":"https://yt3.googleusercontent.com/banner=w2560"}]}}}}}}}}"#,
+        );
+        let a = block_on(lookup_artist(&h.svc, "NTLXSQ?", true)).unwrap().unwrap();
+        assert_eq!(a.photo.as_deref(), Some("https://yt3.ggpht.com/real=s900-c"));
+        assert_eq!(a.banner.as_deref(), Some("https://yt3.ggpht.com/banner=w2560"));
     }
 }

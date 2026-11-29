@@ -31,6 +31,8 @@ pub(crate) struct Album {
 #[derive(Deserialize)]
 pub(crate) struct Image {
     pub url: String,
+    #[serde(default)]
+    pub width: Option<u32>,
 }
 #[derive(Deserialize)]
 pub(crate) struct ExtIds {
@@ -74,8 +76,16 @@ pub(crate) fn to_track(t: SpTrack) -> Option<Track> {
     Some(out)
 }
 
-/// Checks whether Spotify's official artist catalog contains an exact-name match.
-pub async fn artist_exists(svc: &Services, name: &str) -> PResult<Option<(String, Vec<String>, Option<String>)>> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpotifyArtist {
+    pub name: String,
+    pub genres: Vec<String>,
+    pub url: Option<String>,
+    pub photo: Option<String>,
+}
+
+/// Looks up an exact-name artist in Spotify's official catalog (genres, URL, portrait).
+pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<SpotifyArtist>> {
     #[derive(Deserialize)]
     struct Resp {
         artists: Page,
@@ -91,6 +101,8 @@ pub async fn artist_exists(svc: &Services, name: &str) -> PResult<Option<(String
         name: String,
         #[serde(default)]
         genres: Vec<String>,
+        #[serde(default)]
+        images: Vec<Image>,
         external_urls: Option<ExtUrls>,
     }
     let tok = token(svc).await?;
@@ -103,7 +115,25 @@ pub async fn artist_exists(svc: &Services, name: &str) -> PResult<Option<(String
         .items
         .into_iter()
         .find(|a| !want.is_empty() && crate::merge::plain_words(&a.name) == want);
-    Ok(hit.map(|a| (a.name, a.genres, a.external_urls.and_then(|u| u.spotify))))
+    Ok(hit.map(|a| {
+        let photo = a
+            .images
+            .into_iter()
+            .filter(|i| i.url.starts_with("https://"))
+            .max_by_key(|i| i.width.unwrap_or(0))
+            .map(|i| i.url);
+        SpotifyArtist {
+            name: a.name,
+            genres: a.genres,
+            url: a.external_urls.and_then(|u| u.spotify),
+            photo,
+        }
+    }))
+}
+
+/// Checks whether Spotify's official artist catalog contains an exact-name match.
+pub async fn artist_exists(svc: &Services, name: &str) -> PResult<Option<(String, Vec<String>, Option<String>)>> {
+    Ok(lookup_artist(svc, name).await?.map(|a| (a.name, a.genres, a.url)))
 }
 
 pub(crate) fn auth(tok: &str) -> (&'static str, String) {

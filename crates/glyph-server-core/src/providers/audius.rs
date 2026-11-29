@@ -29,9 +29,18 @@ struct User {
 }
 #[derive(Deserialize)]
 struct Artwork {
+    #[serde(rename = "1000x1000")]
+    large: Option<String>,
     #[serde(rename = "480x480")]
     medium: Option<String>,
     #[serde(rename = "150x150")]
+    small: Option<String>,
+}
+#[derive(Deserialize)]
+struct CoverPhoto {
+    #[serde(rename = "2000x")]
+    large: Option<String>,
+    #[serde(rename = "640x")]
     small: Option<String>,
 }
 
@@ -77,6 +86,7 @@ pub struct AudiusArtist {
     pub name: String,
     pub is_verified: bool,
     pub photo: Option<String>,
+    pub banner: Option<String>,
     pub url: Option<String>,
 }
 
@@ -98,6 +108,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<AudiusA
         #[serde(default, deserialize_with = "de_u64_lenient")]
         follower_count: Option<u64>,
         profile_picture: Option<Artwork>,
+        cover_photo: Option<CoverPhoto>,
     }
     let url = build_url(
         &format!("{BASE}/users/search"),
@@ -119,7 +130,14 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<AudiusA
     Ok(best.map(|u| AudiusArtist {
         name: u.name,
         is_verified: u.is_verified,
-        photo: u.profile_picture.and_then(|p| p.medium.or(p.small)).filter(|p| p.starts_with("https://")),
+        photo: u
+            .profile_picture
+            .and_then(|p| p.large.or(p.medium).or(p.small))
+            .filter(|p| p.starts_with("https://")),
+        banner: u
+            .cover_photo
+            .and_then(|c| c.large.or(c.small))
+            .filter(|b| b.starts_with("https://")),
         url: u.handle.filter(|h| !h.trim().is_empty()).map(|h| format!("https://audius.co/{h}")),
     }))
 }

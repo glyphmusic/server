@@ -161,11 +161,41 @@ pub(crate) fn names_match(name: &str, title: &str) -> bool {
 }
 
 fn meta_key(name: &str) -> String {
-    format!("artist-meta:v1:{}", plain_words(name))
+    format!("artist-meta:v2:{}", plain_words(name))
 }
 
 fn artist_key(lang: &str, name: &str) -> String {
-    format!("artist:v3:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+    format!("artist:v4:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+}
+
+/// MD5 of empty input — Deezer serves its generic grey placeholder under this hash.
+const DEEZER_EMPTY_HASH: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+/// Extracts the 32-hex MD5 image hash from a Deezer CDN artist or cover URL.
+pub(crate) fn deezer_image_hash(url: &str) -> Option<&str> {
+    let rest = url
+        .split_once("/images/artist/")
+        .or_else(|| url.split_once("/images/cover/"))
+        .map(|(_, r)| r)?;
+    let hash = rest.split('/').next()?;
+    if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !hash.eq_ignore_ascii_case(DEEZER_EMPTY_HASH) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a Deezer artist picture URL is a blank placeholder or shares
+/// its MD5 hash with one of the artist's album/track covers (Deezer substitutes an
+/// album cover as `artist.picture_xl` whenever an artist has no uploaded portrait).
+pub(crate) fn is_deezer_fake_cover<'a>(dz_photo: &str, mut cover_urls: impl Iterator<Item = &'a str>) -> bool {
+    if !dz_photo.contains("/images/artist/") {
+        return false;
+    }
+    let Some(artist_hash) = deezer_image_hash(dz_photo) else {
+        return true;
+    };
+    cover_urls.any(|c| deezer_image_hash(c).is_some_and(|h| h.eq_ignore_ascii_case(artist_hash)))
 }
 
 /// Service-level verification signals (no fan-count threshold).
@@ -324,12 +354,17 @@ async fn fetch_deezer_albums(svc: &Services, id: u64, max_pages: usize) -> Vec<A
     raw
 }
 
-async fn fetch_deezer_top(svc: &Services, id: u64) -> Vec<Track> {
-    let url = build_url(&format!("https://api.deezer.com/artist/{id}/top"), &[("limit", "50")]);
+async fn fetch_deezer_top_limit(svc: &Services, id: u64, limit: usize) -> Vec<Track> {
+    let lim = limit.to_string();
+    let url = build_url(&format!("https://api.deezer.com/artist/{id}/top"), &[("limit", lim.as_str())]);
     fetch_json::<DzList<providers::deezer::DzTrack>>(svc, HttpRequest::get(url))
         .await
         .map(|l| l.data.into_iter().map(|t| providers::deezer::to_candidate(t).track).collect())
         .unwrap_or_default()
+}
+
+async fn fetch_deezer_top(svc: &Services, id: u64) -> Vec<Track> {
+    fetch_deezer_top_limit(svc, id, 50).await
 }
 
 async fn fetch_deezer_related(svc: &Services, id: u64) -> Vec<(String, Option<String>)> {
@@ -511,7 +546,7 @@ async fn hydrate_similar_meta(svc: &Arc<Services>, items: &mut [ArtistMetaItem])
     for (i, hit) in hits {
         if let Some(m) = hit {
             items[i].verified = Some(m.verified);
-            if items[i].photo.is_none() {
+            if m.photo.is_some() {
                 items[i].photo = m.photo;
             }
         }
@@ -670,7 +705,7 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
     let audius_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::audius::lookup_artist(svc, name));
     let sc_fut = async {
         if svc.config.provider_enabled(glyph_protocol::ProviderId::SoundCloud) {
-            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::soundcloud::is_artist_verified(svc, name))
+            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::soundcloud::lookup_artist(svc, name))
                 .await
                 .and_then(Result::ok)
         } else {
@@ -679,19 +714,21 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
     };
     let sp_fut = async {
         if svc.config.provider_enabled(glyph_protocol::ProviderId::Spotify) {
-            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::spotify::artist_exists(svc, name))
+            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::spotify::lookup_artist(svc, name))
                 .await
                 .and_then(Result::ok)
         } else {
             None
         }
     };
-    let (dz_res, wiki, itunes_res, audius_res, sc_ver, sp_res) =
+    let (dz_res, wiki, itunes_res, audius_res, sc_res, sp_res) =
         futures::join!(dz_fut, wiki_fut, itunes_fut, audius_fut, sc_fut, sp_fut);
 
     let dz = dz_res.as_ref().ok().and_then(|o| o.as_ref());
     let itunes = itunes_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let audius = audius_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
+    let sc = sc_res.as_ref().and_then(|o| o.as_ref());
+    let sp = sp_res.as_ref().and_then(|o| o.as_ref());
 
     // Fetch Deezer top songs, related artists, and complete release list in parallel.
     let (mut top, related_raw, mut releases) = match dz.and_then(|f| f.id) {
@@ -722,7 +759,7 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
             Some(Ok(None)) => Some(false),
             _ => None,
         },
-        soundcloud_verified: sc_ver,
+        soundcloud_verified: sc_res.as_ref().map(|o| o.as_ref().is_some_and(|s| s.verified)),
         deezer_official: match &dz_res {
             Ok(Some(d)) => Some(d.nb_album.unwrap_or(1) > 0 || !top.is_empty() || !releases.is_empty()),
             Ok(None) => Some(false),
@@ -743,12 +780,24 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
         .map(|d| d.name.as_str())
         .or_else(|| itunes.map(|a| a.name.as_str()))
         .or_else(|| audius.map(|a| a.name.as_str()))
+        .or_else(|| sp.map(|s| s.name.as_str()))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(name)
         .to_string();
 
-    let dz_photo = dz.and_then(|f| f.photo.clone());
+    // Reject Deezer artist pictures that are actually auto-substituted album/song covers.
+    let real_dz_photo = dz.and_then(|f| f.photo.as_deref()).and_then(|u| {
+        let covers = top
+            .iter()
+            .filter_map(|t| t.cover_url.as_deref())
+            .chain(releases.iter().filter_map(|r| r.cover_url.as_deref()));
+        (!is_deezer_fake_cover(u, covers)).then(|| u.to_string())
+    });
+    let sp_photo = sp.and_then(|s| s.photo.clone());
+    let sc_photo = sc.and_then(|s| s.photo.clone());
+    let sc_banner = sc.and_then(|s| s.banner.clone());
     let audius_photo = audius.and_then(|a| a.photo.clone());
+    let audius_banner = audius.and_then(|a| a.banner.clone());
     let fans = dz.and_then(|f| f.fans);
     let dz_link = dz.and_then(|f| f.link.clone());
 
@@ -756,14 +805,43 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
         Some(w) => (Some(w.bio), Some(w.url), w.original_img, w.thumb_img),
         None => (None, None, None, None),
     };
-    let wiki_img = wiki_orig.or(wiki_thumb);
-    let primary_photo = dz_photo.or(audius_photo);
-    let (photo, banner) = match (&primary_photo, &wiki_img) {
-        (Some(dp), Some(wp)) => (Some(dp.clone()), Some(wp.clone())),
-        (Some(dp), None) => (Some(dp.clone()), Some(dp.clone())),
-        (None, Some(wp)) => (Some(wp.clone()), Some(wp.clone())),
-        (None, None) => (None, None),
+    let wiki_img = wiki_orig.clone().or(wiki_thumb);
+
+    let pre_photo = sp_photo
+        .clone()
+        .or_else(|| real_dz_photo.clone())
+        .or_else(|| sc_photo.clone())
+        .or_else(|| audius_photo.clone())
+        .or_else(|| wiki_img.clone());
+    let pre_banner = sc_banner.clone().or_else(|| audius_banner.clone()).or_else(|| wiki_orig.clone());
+
+    // YouTube backup (pure HTTP InnerTube, no API key or yt-dlp needed): fetches
+    // real non-Topic artist channel avatar + 2560px banner whenever we are still
+    // missing a real portrait or a wide artist banner.
+    let yt_artist = if pre_photo.is_none() || pre_banner.is_none() {
+        with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_artist(svc, name, pre_banner.is_none()))
+            .await
+            .and_then(Result::ok)
+            .flatten()
+    } else {
+        None
     };
+    let yt_photo = yt_artist.as_ref().and_then(|y| y.photo.clone());
+    let yt_banner = yt_artist.as_ref().and_then(|y| y.banner.clone());
+
+    // Priority: Spotify -> real Deezer -> YouTube -> SoundCloud -> Audius -> Wikipedia.
+    // Song covers are never returned here; clients fall back to a song cover only as last resort.
+    let photo = sp_photo
+        .or(real_dz_photo)
+        .or(yt_photo)
+        .or(sc_photo)
+        .or(audius_photo)
+        .or_else(|| wiki_img.clone());
+    let banner = yt_banner
+        .or(sc_banner)
+        .or(audius_banner)
+        .or(wiki_img)
+        .or_else(|| photo.clone());
 
     let mut links = Vec::new();
     if let Some(u) = &wiki_url {
@@ -775,7 +853,7 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
     if let Some(u) = itunes.and_then(|a| a.url.as_ref()) {
         links.push(ArtistLink { label: "Apple Music".into(), url: u.clone() });
     }
-    if let Some(u) = sp_res.as_ref().and_then(|o| o.as_ref()).and_then(|(_, _, u)| u.as_ref()) {
+    if let Some(u) = sp.and_then(|s| s.url.as_ref()) {
         links.push(ArtistLink { label: "Spotify".into(), url: u.clone() });
     }
     if let Some(u) = audius.and_then(|a| a.url.as_ref()) {
@@ -793,8 +871,8 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
     if let Some(g) = itunes.and_then(|a| a.genre.as_deref()) {
         push_tag(g);
     }
-    if let Some((_, genres, _)) = sp_res.as_ref().and_then(|o| o.as_ref()) {
-        for g in genres.iter().take(4) {
+    if let Some(s) = sp {
+        for g in s.genres.iter().take(4) {
             push_tag(g);
         }
     }
@@ -857,7 +935,7 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
     let au_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::audius::lookup_artist(svc, name));
     let sc_fut = async {
         if svc.config.provider_enabled(glyph_protocol::ProviderId::SoundCloud) {
-            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::soundcloud::is_artist_verified(svc, name))
+            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::soundcloud::lookup_artist(svc, name))
                 .await
                 .and_then(Result::ok)
         } else {
@@ -866,18 +944,52 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
     };
     let sp_fut = async {
         if svc.config.provider_enabled(glyph_protocol::ProviderId::Spotify) {
-            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::spotify::artist_exists(svc, name))
+            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::spotify::lookup_artist(svc, name))
                 .await
                 .and_then(Result::ok)
         } else {
             None
         }
     };
-    let (dz_res, it_res, au_res, sc_ver, sp_res) = futures::join!(dz_fut, it_fut, au_fut, sc_fut, sp_fut);
+    let (dz_res, it_res, au_res, sc_res, sp_res) = futures::join!(dz_fut, it_fut, au_fut, sc_fut, sp_fut);
 
     let dz = dz_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let au = au_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
-    let photo = dz.and_then(|d| d.photo.clone()).or_else(|| au.and_then(|a| a.photo.clone()));
+    let sc = sc_res.as_ref().and_then(|o| o.as_ref());
+    let sp = sp_res.as_ref().and_then(|o| o.as_ref());
+
+    let sp_photo = sp.and_then(|s| s.photo.clone());
+    let sc_photo = sc.and_then(|s| s.photo.clone());
+    let au_photo = au.and_then(|a| a.photo.clone());
+
+    // Only validate Deezer's picture against its top track covers when Spotify didn't
+    // already supply a portrait.
+    let real_dz_photo = if sp_photo.is_some() {
+        None
+    } else if let Some(u) = dz.and_then(|d| d.photo.as_deref()) {
+        if is_deezer_fake_cover(u, std::iter::empty()) {
+            None
+        } else if let Some(id) = dz.and_then(|d| d.id) {
+            let top = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, fetch_deezer_top_limit(svc, id, 10))
+                .await
+                .unwrap_or_default();
+            let covers = top.iter().filter_map(|t| t.cover_url.as_deref());
+            (!is_deezer_fake_cover(u, covers)).then(|| u.to_string())
+        } else {
+            Some(u.to_string())
+        }
+    } else {
+        None
+    };
+
+    let mut photo = sp_photo.or(real_dz_photo).or(sc_photo).or(au_photo);
+    if photo.is_none() {
+        photo = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_artist(svc, name, false))
+            .await
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(|y| y.photo);
+    }
 
     let signals = VerifySignals {
         audius_verified: match &au_res {
@@ -885,7 +997,7 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
             Some(Ok(None)) => Some(false),
             _ => None,
         },
-        soundcloud_verified: sc_ver,
+        soundcloud_verified: sc_res.as_ref().map(|o| o.as_ref().is_some_and(|s| s.verified)),
         deezer_official: match &dz_res {
             Some(Ok(Some(d))) => Some(d.nb_album.unwrap_or(1) > 0),
             Some(Ok(None)) => Some(false),
@@ -1131,5 +1243,52 @@ mod tests {
         let resp2 = block_on(batch_meta(&h.svc, ArtistsMetaRequest { names: vec!["Indie Gem".into()] })).unwrap();
         assert_eq!(resp2, resp);
         assert_eq!(h.http.call_count("api.deezer.com/search/artist"), 1);
+    }
+
+    #[test]
+    fn rejects_deezer_album_cover_as_artist_photo_and_uses_youtube_backup() {
+        let fake_hash = "0da3f34185d230f98321abd9c2ef3575";
+        let artist_pic = format!("https://cdn-images.dzcdn.net/images/artist/{fake_hash}/1000x1000-000000-80-0-0.jpg");
+        let album_cov = format!("https://cdn-images.dzcdn.net/images/cover/{fake_hash}/1000x1000-000000-80-0-0.jpg");
+        assert!(is_deezer_fake_cover(&artist_pic, [album_cov.as_str()].into_iter()));
+        assert!(is_deezer_fake_cover(
+            "https://cdn-images.dzcdn.net/images/artist/d41d8cd98f00b204e9800998ecf8427e/1000x1000-000000-80-0-0.jpg",
+            std::iter::empty()
+        ));
+        assert!(!is_deezer_fake_cover(
+            "https://cdn-images.dzcdn.net/images/artist/4cb90aca66f43f7a8be53e2f40016920/1000x1000-000000-80-0-0.jpg",
+            [album_cov.as_str()].into_iter()
+        ));
+
+        let h = harness(Default::default());
+        h.http.on(
+            "api.deezer.com/search/artist",
+            200,
+            &format!(r#"{{"data":[{{"id":198,"name":"NTLXSQ?","picture_xl":"{artist_pic}","nb_fan":32,"nb_album":1}}]}}"#),
+        );
+        h.http.on(
+            "api.deezer.com/artist/198/top",
+            200,
+            &format!(r#"{{"data":[{{"id":1,"title":"MONTAGEM","duration":120,"artist":{{"name":"NTLXSQ?"}},"album":{{"title":"MONTAGEM","cover_xl":"{album_cov}"}}}}]}}"#),
+        );
+        h.http.on("api.deezer.com/artist/198/related", 200, r#"{"data":[]}"#);
+        h.http.on("api.deezer.com/artist/198/albums", 200, r#"{"data":[]}"#);
+        h.http.on("en.wikipedia.org/w/api.php", 200, r#"{"query":{"search":[]}}"#);
+        h.http.on("itunes.apple.com/search", 200, r#"{"results":[]}"#);
+        h.http.on("audius.co/v1/users/search", 200, r#"{"data":[]}"#);
+        h.http.on(
+            "youtubei/v1/search",
+            200,
+            r#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"channelRenderer":{"channelId":"UCM9e","title":{"simpleText":"NTLXSQ?"},"thumbnail":{"thumbnails":[{"url":"//yt3.ggpht.com/ntlxsq=s176-c"}]}}}]}}]}}}}}"#,
+        );
+        h.http.on(
+            "youtubei/v1/browse",
+            200,
+            r#"{"metadata":{"channelMetadataRenderer":{"avatar":{"thumbnails":[{"url":"https://yt3.googleusercontent.com/ntlxsq=s900-c"}]}}},"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"banner":{"imageBannerViewModel":{"image":{"sources":[{"url":"https://yt3.googleusercontent.com/ntlxsq-ban=w2560"}]}}}}}}}}"#,
+        );
+
+        let res = block_on(lookup(&h.svc, "NTLXSQ?", "en")).unwrap();
+        assert_eq!(res.photo.as_deref(), Some("https://yt3.ggpht.com/ntlxsq=s900-c"));
+        assert_eq!(res.banner.as_deref(), Some("https://yt3.ggpht.com/ntlxsq-ban=w2560"));
     }
 }

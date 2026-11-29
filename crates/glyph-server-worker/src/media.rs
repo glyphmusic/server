@@ -117,6 +117,7 @@ pub fn allowed_upstream(url: &worker::Url, audio: bool) -> bool {
             "scdn.co",
             "ytimg.com",
             "ggpht.com",
+            "yt3.googleusercontent.com",
             "sndcdn.com",
             "audius.co",
             "audiuscontent.net",
