@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.11 - 2026-11-30
+
+### Changed
+
+- **Web player & changelog snapshot**: refreshed embedded web player (`0.14.7` with playback help overlay and toast improvements) and changelogs.
+
 ## 0.12.10 - 2026-11-30
 
 ### Added

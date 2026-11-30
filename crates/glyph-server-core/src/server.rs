@@ -925,7 +925,7 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 let priority = r.get().priority.clone();
                 // `?direct=1`: the provider's own URL (YouTube as its embed),
                 // never a `/v1/audio/...` path. The web player asks for this:
-                // it plays in the browser and no audio goes through the server.
+                // it plays in the browser (YouTube falls back to /v1/audio/youtube/<id> only when the browser blocks its player).
                 let direct = matches!(req.query.get("direct"), Some("1" | "true"));
                 let mut resolved = resolver::resolve(svc, r).await;
                 if svc.config.proxy_audio && !direct { crate::media::proxy_playback(&mut resolved); }
