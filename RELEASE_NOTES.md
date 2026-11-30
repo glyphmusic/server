@@ -1,6 +1,6 @@
-# Glyph server 0.12.8 - 2026-11-29
+# Glyph server 0.12.9 - 2026-11-30
 
-- **Real artist pictures & banners (`GET /v1/artist`, `POST /v1/artists/meta`)**: drops Deezer artist images that match a song/album cover hash, fetches portraits and banners from Spotify, Deezer, SoundCloud, Audius, Wikipedia and the artist's YouTube channel, refreshes artist cache keys automatically, and allows `yt3.googleusercontent.com` in the image proxy.
-- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.4` and refreshed embedded changelogs.
+- **Wear OS device platform (`wearos`)**: accepts `wearos` as a device platform for signed-in watch sessions.
+- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.6` (`check_own_plugin`, `install_own_plugin` MCP tools) and refreshed embedded changelogs.
 
 See CHANGELOG.md for details.

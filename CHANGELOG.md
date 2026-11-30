@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.9 - 2026-11-30
+
+### Added
+
+- **Wear OS device platform (`wearos`)**: accepts `wearos` as a device platform in account sessions so Wear OS watches register distinctly from phones and computers. No migration needed.
+
+### Changed
+
+- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.6` (including `check_own_plugin` and `install_own_plugin` MCP tools) and refreshed embedded desktop (`0.14.6`) and server (`0.12.9`) changelogs.
+
 ## 0.12.8 - 2026-11-29
 
 ### Fixed

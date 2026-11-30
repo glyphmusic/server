@@ -156,7 +156,7 @@ fn clean_name(raw: &str) -> String {
 
 fn clean_platform(raw: &str) -> String {
     let p = raw.trim().to_ascii_lowercase();
-    if ["windows", "macos", "linux", "android", "ios"].contains(&p.as_str()) { p } else { "other".into() }
+    if ["windows", "macos", "linux", "android", "ios", "wearos"].contains(&p.as_str()) { p } else { "other".into() }
 }
 
 /// `K7PX-2QMD` from a typed code. Codes may carry four more characters that
