@@ -14,7 +14,7 @@
 use crate::cache::{self, DAY, HOUR};
 use crate::merge::{self, artists_match, durations_match, merge_into, normalize_title, plain_words, word_similarity};
 use crate::providers::{self, deezer, Candidate};
-use crate::search::{is_skipped, search_provider};
+use crate::search::{is_skipped, search_provider, search_provider_retry};
 use crate::traits::{with_timeout, Services};
 use crate::trust::{self, Claimed, Verified};
 use glyph_protocol::{PlaybackSource, ProviderId, ResolveRequest, ResolveResponse, Track};
@@ -24,6 +24,22 @@ pub const DEFAULT_PRIORITY: [ProviderId; 4] =
 
 /// Minimum score for a text-search hit to count as the same song.
 pub const ACCEPT_SCORE: f32 = 0.7;
+/// Number of repeated attempts the server makes for a song in a running queue
+/// when resolution fails before concluding the song cannot be obtained.
+pub const QUEUE_CHECK_ATTEMPTS: usize = 5;
+
+/// True when at least one provider that could satisfy a normal resolve is
+/// configured and not currently circuit-broken. Prevents transient global
+/// provider outages from marking tracks unavailable.
+pub async fn has_healthy_provider(svc: &Services, priority: &[ProviderId]) -> bool {
+    let prio = effective_priority(priority);
+    for p in prio {
+        if svc.config.provider_enabled(p) && !is_skipped(svc, p).await {
+            return true;
+        }
+    }
+    svc.config.provider_enabled(ProviderId::Deezer) && !is_skipped(svc, ProviderId::Deezer).await
+}
 
 /// 0.0..=1.0 similarity between the wanted track and a candidate.
 pub fn score(want: &Track, cand: &Candidate) -> f32 {
@@ -106,7 +122,7 @@ fn cache_key(want: &Track, prio: &[ProviderId]) -> String {
     format!("resolve:v4:{ident}:{}", p.join(""))
 }
 
-async fn try_provider(svc: &Services, p: ProviderId, want: &Track, extended: bool) -> Option<(Track, PlaybackSource, f32)> {
+async fn try_provider(svc: &Services, p: ProviderId, want: &Track, extended: bool, retry_empty: bool) -> Option<(Track, PlaybackSource, f32)> {
     if !svc.config.provider_enabled(p) || is_skipped(svc, p).await {
         return None;
     }
@@ -142,7 +158,11 @@ async fn try_provider(svc: &Services, p: ProviderId, want: &Track, extended: boo
     let mut seen = std::collections::HashSet::new();
     queries.retain(|q| seen.insert(q.clone()));
     for query in queries {
-        let cands = match search_provider(svc, p, query.trim()).await {
+        let cands = match if retry_empty {
+            search_provider_retry(svc, p, query.trim()).await
+        } else {
+            search_provider(svc, p, query.trim()).await
+        } {
             Ok(cands) => cands,
             Err(_) => continue,
         };
@@ -158,7 +178,7 @@ async fn try_provider(svc: &Services, p: ProviderId, want: &Track, extended: boo
     None
 }
 
-async fn try_preview(svc: &Services, want: &Track) -> Option<(Track, PlaybackSource, f32)> {
+async fn try_preview(svc: &Services, want: &Track, retry_empty: bool) -> Option<(Track, PlaybackSource, f32)> {
     if !svc.config.provider_enabled(ProviderId::Deezer) || is_skipped(svc, ProviderId::Deezer).await {
         return None;
     }
@@ -181,7 +201,11 @@ async fn try_preview(svc: &Services, want: &Track) -> Option<(Track, PlaybackSou
         }
     }
     let q = format!("{} {}", want.artist, want.title);
-    let cands = search_provider(svc, ProviderId::Deezer, q.trim()).await.ok()?;
+    let cands = if retry_empty {
+        search_provider_retry(svc, ProviderId::Deezer, q.trim()).await.ok()?
+    } else {
+        search_provider(svc, ProviderId::Deezer, q.trim()).await.ok()?
+    };
     let with_preview: Vec<Candidate> = cands.into_iter().filter(|c| c.playback.is_some()).collect();
     let (cand, s) = best(want, &with_preview)?;
     let mut m = cand.track.clone();
@@ -250,6 +274,7 @@ pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) ->
                     source: Some(pb),
                     confidence: 1.0,
                     youtube_hint: None,
+                    unavailable: false,
                 };
             }
         }
@@ -260,6 +285,7 @@ pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) ->
     // retry the higher-priority providers, including on the companion.
     if let Some(mut hit) = cache::get_json::<ResolveResponse>(&*svc.cache, &key).await {
         if hit.source.as_ref().is_some_and(|source| !matches!(source, PlaybackSource::Preview { .. })) {
+            hit.unavailable = false;
             personalize(&mut hit, want);
             return hit;
         }
@@ -267,46 +293,68 @@ pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) ->
 
     // One deadline includes companion, provider lookups and preview fallback.
     // A companion timeout must not start another full resolver budget.
-    let budget = if req.youtube_only { 50_000 } else { 23_000 };
+    let budget = if req.youtube_only || req.queue_check { 50_000 } else { 23_000 };
+    let attempts = if req.queue_check { QUEUE_CHECK_ATTEMPTS } else { 1 };
     let work = async {
         if let Some(mut remote) = svc.cmds.resolve(req).await {
             if req.youtube_only && !matches!(remote.source.as_ref(), Some(PlaybackSource::Stream { provider: ProviderId::YouTube, .. } | PlaybackSource::Embed { provider: ProviderId::YouTube, .. })) {
-                remote = ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None };
+                remote = ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false };
             }
             return remote;
         }
         // Poll providers together, but consume in priority order. Lower-priority
         // answers cannot displace a matching preferred provider. Each preferred
         // provider has a bounded wait; known IDs still bypass text search.
+        // For songs in an active queue (`queue_check`), retry up to 5 times on
+        // failure before concluding the song cannot be obtained.
         use futures::{stream::FuturesOrdered, StreamExt};
-        let mut pending = FuturesOrdered::new();
-        for p in &prio {
-            // Leave room for preview fallback inside the shared deadline.
-            let timeout = if *p == ProviderId::YouTube {
-                if req.youtube_only { 45_000 } else { 18_000 }
-            } else { svc.config.provider_timeout_ms.min(4_000) };
-            pending.push_back(with_timeout(&*svc.rt, timeout, try_provider(svc, *p, want, req.youtube_only)));
-        }
-        let mut found = None;
-        while let Some(answer) = pending.next().await {
-            if let Some(answer) = answer.flatten() {
-                found = Some(answer);
-                break;
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                svc.rt.sleep(400 * attempt as u64).await;
+            }
+            let retry_empty = attempt > 0;
+            let extended = req.youtube_only || attempt > 0;
+            let mut pending = FuturesOrdered::new();
+            for p in &prio {
+                // Leave room for preview fallback inside the shared deadline.
+                let timeout = if *p == ProviderId::YouTube {
+                    if req.youtube_only {
+                        45_000
+                    } else if req.queue_check {
+                        9_000
+                    } else {
+                        18_000
+                    }
+                } else {
+                    svc.config.provider_timeout_ms.min(4_000)
+                };
+                pending.push_back(with_timeout(&*svc.rt, timeout, try_provider(svc, *p, want, extended, retry_empty)));
+            }
+            let mut found = None;
+            while let Some(answer) = pending.next().await {
+                if let Some(answer) = answer.flatten() {
+                    found = Some(answer);
+                    break;
+                }
+            }
+            drop(pending);
+            if found.is_none() && !req.youtube_only {
+                found = with_timeout(&*svc.rt, svc.config.provider_timeout_ms.min(3_000), try_preview(svc, want, retry_empty)).await.flatten();
+            }
+            if let Some((matched, source, confidence)) = found {
+                return ResolveResponse {
+                    matched: Some(matched),
+                    source: Some(source),
+                    confidence,
+                    youtube_hint: None,
+                    unavailable: false,
+                };
             }
         }
-        drop(pending);
-        if found.is_none() && !req.youtube_only {
-            found = with_timeout(&*svc.rt, svc.config.provider_timeout_ms.min(3_000), try_preview(svc, want)).await.flatten();
-        }
-        match found {
-            Some((matched, source, confidence)) => ResolveResponse {
-                matched: Some(matched), source: Some(source), confidence, youtube_hint: None,
-            },
-            None => ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None },
-        }
+        ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false }
     };
     let resp = with_timeout(&*svc.rt, budget, work).await.unwrap_or(ResolveResponse {
-        matched: None, source: None, confidence: 0.0, youtube_hint: None,
+        matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false,
     });
     if let Some(shared) = shared_view(&resp, want) {
         trust::put_shared(&*svc.cache, &key, &shared, ttl(shared.get())).await;
@@ -342,8 +390,12 @@ mod tests {
         async fn resolve(&self, req: &ResolveRequest) -> Option<ResolveResponse> {
             *self.0.lock().unwrap() += 1;
             let m = track("yt1", YouTube, &req.track.title, &req.track.artist, 369);
-            Some(ResolveResponse { matched: Some(m), source: Some(providers::youtube::playback("yt1")), confidence: 0.9, youtube_hint: None })
+            Some(ResolveResponse { matched: Some(m), source: Some(providers::youtube::playback("yt1")), confidence: 0.9, youtube_hint: None, unavailable: false })
         }
+    }
+
+    fn req_default(track: Track, priority: Vec<ProviderId>, youtube_only: bool) -> ResolveRequest {
+        ResolveRequest { track, priority, youtube_only, queue_check: false }
     }
 
     #[test]
@@ -351,7 +403,7 @@ mod tests {
         let h = harness(all_secrets());
         let companion = std::sync::Arc::new(Companion(Default::default()));
         let svc = Services { http: h.svc.http.clone(), cache: h.svc.cache.clone(), limiter: h.svc.limiter.clone(), rt: h.svc.rt.clone(), cmds: companion.clone(), config: h.svc.config.clone() };
-        let req = || ResolveRequest { youtube_only: false, track: want(), priority: vec![] };
+        let req = || req_default(want(), vec![], false);
         let first = block_on(resolve(&svc, req()));
         assert_eq!(first.matched.unwrap().id, "yt1");
         // No provider was asked here; the second call is a cache hit.
@@ -367,9 +419,9 @@ mod tests {
         let svc = Services { http: h.svc.http.clone(), cache: h.svc.cache.clone(), limiter: h.svc.limiter.clone(), rt: h.svc.rt.clone(), cmds: companion.clone(), config: h.svc.config.clone() };
         let preview = ResolveResponse { matched: Some(want()), source: Some(PlaybackSource::Preview {
             provider: Deezer, url: "https://cdn/expired.mp3".into(),
-        }), confidence: 1.0, youtube_hint: None };
+        }), confidence: 1.0, youtube_hint: None, unavailable: false };
         block_on(cache::put_json(&*svc.cache, &cache_key(&want(), &[YouTube]), &preview, 30 * DAY));
-        let result = block_on(resolve(&svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![YouTube] }));
+        let result = block_on(resolve(&svc, req_default(want(), vec![YouTube], false)));
         assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
         assert_eq!(*companion.0.lock().unwrap(), 1);
     }
@@ -377,10 +429,10 @@ mod tests {
     #[test]
     fn cached_miss_does_not_hide_recovered_youtube() {
         let h = setup();
-        let miss = ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None };
+        let miss = ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false };
         block_on(cache::put_json(&*h.svc.cache, &cache_key(&want(), &[YouTube]), &miss, HOUR));
         h.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
-        let result = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![YouTube] }));
+        let result = block_on(resolve(&h.svc, req_default(want(), vec![YouTube], false)));
         assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
     }
 
@@ -389,7 +441,7 @@ mod tests {
         let h = setup();
         h.http.on("audius.co", 200, r#"{"data":[{"id":"a","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
         h.http.on("api.deezer.com", 200, r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/preview.mp3"}"#);
-        let result = block_on(resolve(&h.svc, ResolveRequest { youtube_only: true, track: want(), priority: vec![Audius] }));
+        let result = block_on(resolve(&h.svc, req_default(want(), vec![Audius], true)));
         assert!(result.source.is_none());
         // Only YouTube itself (native web search) may be asked.
         assert_eq!(h.http.call_count("http"), h.http.call_count("www.youtube.com/youtubei"));
@@ -399,7 +451,7 @@ mod tests {
     fn youtube_only_tries_additional_search_variants() {
         let h = setup();
         h.cmds.on("official audio", r#"{"id":"abcdefghijk","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
-        let result = block_on(resolve(&h.svc, ResolveRequest { youtube_only: true, track: want(), priority: vec![Audius] }));
+        let result = block_on(resolve(&h.svc, req_default(want(), vec![Audius], true)));
         assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
         assert_eq!(h.cmds.call_count("official audio"), 1);
         assert_eq!(h.http.call_count("http"), h.http.call_count("www.youtube.com/youtubei"));
@@ -452,7 +504,7 @@ mod tests {
         let mut svc = Services { http:h.svc.http.clone(),cache:h.svc.cache.clone(),limiter:h.svc.limiter.clone(),rt:h.svc.rt.clone(),cmds:h.svc.cmds.clone(),config:h.svc.config.clone() };
         svc.http = std::sync::Arc::new(Gated { inner:h.http.clone(), gate:std::sync::Mutex::new(Some(rx)) });
         block_on(async {
-            let request = resolve(&svc, ResolveRequest { youtube_only:false,track:want(),priority:vec![Audius,Jamendo] });
+            let request = resolve(&svc, req_default(want(), vec![Audius, Jamendo], false));
             futures::pin_mut!(request);
             assert!(futures::poll!(&mut request).is_pending());
             assert_eq!(h.http.call_count("jamendo.com"),1,"fallback should run while preferred lookup is waiting");
@@ -482,7 +534,7 @@ mod tests {
         let h = setup();
         let svc = Services { http:h.svc.http.clone(),cache:h.svc.cache.clone(),limiter:h.svc.limiter.clone(),
             rt:std::sync::Arc::new(Deadline),cmds:std::sync::Arc::new(Stalled),config:h.svc.config.clone() };
-        let response = block_on(resolve(&svc,ResolveRequest { youtube_only:false,track:want(),priority:vec![] }));
+        let response = block_on(resolve(&svc, req_default(want(), vec![], false)));
         assert!(response.source.is_none());
         assert_eq!(h.http.call_count("http"),0,"deadline must not start another provider pass");
     }
@@ -502,7 +554,7 @@ mod tests {
             r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#,
         );
         h.cmds.on("ytsearch", "{}");
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![] }));
+        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
         let m = r.matched.unwrap();
         assert_eq!((m.source, m.id.as_str()), (Audius, "au1"));
         assert_eq!(m.external_ids.get(&Spotify).unwrap(), "sp1");
@@ -527,13 +579,13 @@ mod tests {
                 r#"{"id":"topic","title":"Get Lucky","channel":"Daft Punk - Topic","duration":370.0}"#,
             ),
         );
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![] }));
+        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
         match r.source {
             Some(PlaybackSource::Embed { provider: YouTube, ref embed_id }) => assert_eq!(embed_id, "topic"),
             ref o => panic!("{o:?}"),
         }
         let calls = h.cmds.call_count("ytsearch");
-        let r2 = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![] }));
+        let r2 = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
         assert_eq!(r2, r);
         assert_eq!(h.cmds.call_count("ytsearch"), calls, "second resolve must hit the cache");
     }
@@ -543,7 +595,7 @@ mod tests {
         let h = setup();
         h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
         h.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk","duration":369.0}"#);
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![YouTube, Audius] }));
+        let r = block_on(resolve(&h.svc, req_default(want(), vec![YouTube, Audius], false)));
         assert_eq!(r.matched.unwrap().source, YouTube);
     }
 
@@ -552,7 +604,7 @@ mod tests {
         let h = setup();
         let mut w = want();
         w.external_ids.insert(Audius, "known".into());
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: w, priority: vec![] }));
+        let r = block_on(resolve(&h.svc, req_default(w, vec![], false)));
         let m = r.matched.unwrap();
         assert_eq!((m.source, m.id.as_str(), r.confidence), (Audius, "known", 1.0));
         assert!(h.http.calls.lock().unwrap().is_empty());
@@ -566,9 +618,9 @@ mod tests {
         evil.external_ids.insert(Audius, "attacker".into());
         evil.cover_url = Some("https://i.ytimg.com/vi/attacker/hqdefault.jpg".into());
         evil.permalink = Some("https://audius.co/attacker/track".into());
-        let own = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: evil, priority: vec![] }));
+        let own = block_on(resolve(&h.svc, req_default(evil, vec![], false)));
         assert_eq!(own.matched.unwrap().id, "attacker", "the claiming client still gets its own id");
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![] }));
+        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
         let m = r.matched.unwrap();
         assert_eq!((m.source, m.id.as_str()), (Audius, "au1"));
         assert_eq!(m.cover_url, None);
@@ -584,12 +636,12 @@ mod tests {
         first.album = Some("Fake Album".into());
         first.cover_url = Some("https://i.ytimg.com/vi/first/hqdefault.jpg".into());
         first.external_ids.insert(YouTube, "firstclient".into());
-        let r1 = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: first, priority: vec![] }));
+        let r1 = block_on(resolve(&h.svc, req_default(first, vec![], false)));
         let m1 = r1.matched.unwrap();
         assert_eq!(m1.album.as_deref(), Some("Fake Album"), "the requester sees its own fields");
         assert_eq!(m1.external_ids.get(&YouTube).map(String::as_str), Some("firstclient"));
         let calls = h.http.call_count("audius.co");
-        let r2 = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![] }));
+        let r2 = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
         assert_eq!(h.http.call_count("audius.co"), calls, "second resolve must hit the cache");
         let m2 = r2.matched.unwrap();
         assert_eq!(m2.id, "au1");
@@ -604,7 +656,7 @@ mod tests {
         h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
         let mut w = want();
         w.external_ids.insert(Audius, "../users/1".into());
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: w, priority: vec![] }));
+        let r = block_on(resolve(&h.svc, req_default(w, vec![], false)));
         assert_eq!(r.matched.unwrap().id, "au1");
     }
 
@@ -619,15 +671,16 @@ mod tests {
             source: Some(PlaybackSource::Preview { provider: Deezer, url: "https://cdn/expired.mp3".into() }),
             confidence: 1.0,
             youtube_hint: None,
+            unavailable: false,
         };
         block_on(cache::put_json(&*h.svc.cache, &cache_key(&track, &DEFAULT_PRIORITY), &stale, 30 * DAY));
         h.http.on("api.deezer.com/track/1", 200,
             r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/fresh.mp3"}"#);
-        let first = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: track.clone(), priority: vec![] }));
+        let first = block_on(resolve(&h.svc, req_default(track.clone(), vec![], false)));
         assert!(matches!(first.source, Some(PlaybackSource::Preview { url, .. }) if url == "https://cdn/fresh.mp3"));
         h.http.rules.lock().unwrap().iter_mut().find(|r| r.0 == "api.deezer.com/track/1").unwrap().2 =
             r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/newer.mp3"}"#.into();
-        let second = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track, priority: vec![] }));
+        let second = block_on(resolve(&h.svc, req_default(track, vec![], false)));
         assert!(matches!(second.source, Some(PlaybackSource::Preview { url, .. }) if url == "https://cdn/newer.mp3"));
         assert_eq!(h.http.calls.lock().unwrap().iter().filter(|url| url.contains("api.deezer.com/track/1")).count(), 2);
     }
@@ -638,10 +691,10 @@ mod tests {
         let track = want();
         let preview = ResolveResponse { matched: Some(track.clone()),
             source: Some(PlaybackSource::Preview { provider: Deezer, url: "https://cdn/preview.mp3".into() }),
-            confidence: 1.0, youtube_hint: None };
+            confidence: 1.0, youtube_hint: None, unavailable: false };
         block_on(cache::put_json(&*h.svc.cache, &cache_key(&track, &[YouTube]), &preview, 30 * DAY));
         h.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369.0}"#);
-        let result = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track, priority: vec![YouTube] }));
+        let result = block_on(resolve(&h.svc, req_default(track, vec![YouTube], false)));
         assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
         assert_eq!(h.cmds.call_count("ytsearch10:GBDUW1300001"), 1);
     }
@@ -653,7 +706,7 @@ mod tests {
         h.cmds.on("ytsearch10:Daft Punk Get Lucky", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
         let mut track = want();
         track.isrc = None;
-        let result = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track, priority: vec![YouTube] }));
+        let result = block_on(resolve(&h.svc, req_default(track, vec![YouTube], false)));
         assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
     }
 
@@ -663,7 +716,7 @@ mod tests {
         *h.cmds.failed.lock().unwrap() = Some("ytsearch10:GBDUW1300001".into());
         h.cmds.on("ytsearch10:Daft Punk Get Lucky audio",
             r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
-        let result = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![YouTube] }));
+        let result = block_on(resolve(&h.svc, req_default(want(), vec![YouTube], false)));
         assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
         assert_eq!(h.cmds.call_count("ytsearch10:Daft Punk Get Lucky audio"), 1);
     }
@@ -677,7 +730,7 @@ mod tests {
             r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/fresh.mp3"}"#);
         let mut track = want();
         track.isrc = None;
-        let result = block_on(try_preview(&h.svc, &track)).unwrap();
+        let result = block_on(try_preview(&h.svc, &track, false)).unwrap();
         assert!(matches!(result.1, PlaybackSource::Preview { url, .. } if url == "https://cdn/fresh.mp3"));
     }
 
@@ -690,13 +743,87 @@ mod tests {
         h.cmds.on("ytsearch", "{}");
         h.http.on("track/isrc:GBDUW1300001", 200,
             r#"{"id":1,"title":"Get Lucky","duration":369,"preview":"https://cdn/prev.mp3","artist":{"name":"Daft Punk"}}"#);
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![] }));
+        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
         assert!(matches!(r.source, Some(PlaybackSource::Preview { provider: Deezer, .. })));
 
         let h = setup();
         h.http.on("audius.co", 200, r#"{"data":[]}"#);
-        let r = block_on(resolve(&h.svc, ResolveRequest { youtube_only: false, track: want(), priority: vec![] }));
+        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
         assert!(r.matched.is_none() && r.source.is_none());
         assert_eq!(r.confidence, 0.0);
+    }
+
+    #[test]
+    fn queue_check_retries_five_times_on_failure_and_recovers() {
+        use crate::traits::{HttpClient, HttpError, HttpRequest, HttpResponse};
+        struct FlakyAudius {
+            attempts: std::sync::atomic::AtomicUsize,
+            succeed_on: usize,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl HttpClient for FlakyAudius {
+            async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+                if req.url.contains("audius.co/v1/tracks/search") {
+                    let n = self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let body = if n >= self.succeed_on {
+                        r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#
+                    } else {
+                        r#"{"data":[]}"#
+                    };
+                    return Ok(HttpResponse { status: 200, body: body.as_bytes().to_vec() });
+                }
+                Ok(HttpResponse { status: 200, body: b"{}".to_vec() })
+            }
+        }
+        struct FastRt;
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl crate::Runtime for FastRt {
+            fn now_ms(&self) -> u64 { 0 }
+            async fn sleep(&self, ms: u64) {
+                // Let retry backoffs complete immediately while keeping timeouts pending.
+                if ms >= 3_000 { futures::future::pending::<()>().await; }
+            }
+        }
+        // Succeeds on attempt 4 of 5.
+        let h = harness(Default::default());
+        let flaky = std::sync::Arc::new(FlakyAudius { attempts: Default::default(), succeed_on: 4 });
+        let svc = Services {
+            http: flaky.clone(),
+            cache: h.svc.cache.clone(),
+            limiter: h.svc.limiter.clone(),
+            rt: std::sync::Arc::new(FastRt),
+            cmds: h.svc.cmds.clone(),
+            config: h.svc.config.clone(),
+        };
+        let r = block_on(resolve(&svc, ResolveRequest {
+            track: want(),
+            priority: vec![Audius],
+            youtube_only: false,
+            queue_check: true,
+        }));
+        assert_eq!(r.matched.unwrap().id, "au1");
+        assert_eq!(flaky.attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // Exhausts all 5 attempts when every attempt returns empty.
+        let h2 = harness(Default::default());
+        let always_empty = std::sync::Arc::new(FlakyAudius { attempts: Default::default(), succeed_on: 99 });
+        let svc2 = Services {
+            http: always_empty.clone(),
+            cache: h2.svc.cache.clone(),
+            limiter: h2.svc.limiter.clone(),
+            rt: std::sync::Arc::new(FastRt),
+            cmds: h2.svc.cmds.clone(),
+            config: h2.svc.config.clone(),
+        };
+        let r2 = block_on(resolve(&svc2, ResolveRequest {
+            track: want(),
+            priority: vec![Audius],
+            youtube_only: false,
+            queue_check: true,
+        }));
+        assert!(r2.source.is_none());
+        assert_eq!(always_empty.attempts.load(std::sync::atomic::Ordering::SeqCst), QUEUE_CHECK_ATTEMPTS);
     }
 }

@@ -351,6 +351,7 @@ impl Accounts {
                     b.delete_prefix(&format!("users/{}/", user.id)).await.map_err(store_err)?;
                 }
                 self.store.delete_user(&user.id, now + HANDLE_HOLD).await.map_err(store_err)?;
+                let _ = self.store.delete_artist_follows_for_voter(&crate::artist::account_voter_hash(&user.id)).await;
                 self.store.delete_login(&login.id).await.map_err(store_err)?;
                 Ok(Response::json(200, &serde_json::json!({ "handle": user.handle, "deleted": true })))
             }
@@ -529,6 +530,7 @@ impl Accounts {
                     b.delete_prefix(&format!("users/{}/", a.user.id)).await.map_err(store_err)?;
                 }
                 self.store.delete_user(&a.user.id, now + HANDLE_HOLD).await.map_err(store_err)?;
+                let _ = self.store.delete_artist_follows_for_voter(&crate::artist::account_voter_hash(&a.user.id)).await;
                 Ok(Response::json(200, &serde_json::json!({})))
             }
             ("/v1/devices", Method::Get) => {

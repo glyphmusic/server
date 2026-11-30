@@ -1,5 +1,5 @@
 //! The public site on the share origin (`https://glyph.my`): the landing page
-//! at `/`, `/download`, `/changelog` (every release of every repository),
+//! at `/`, `/download`, `/privacy`, `/changelog` (every release of every repository),
 //! `/plugins` (the plugin catalog, loaded from GitHub in the browser), the
 //! docs (`docs.rs`, on `docs.*` hosts and `/docs`), and
 //! what crawlers and chat apps look for (robots.txt, sitemap.xml, llms.txt, icons, the link-card image). The `/p/` playlist page
@@ -28,14 +28,18 @@ const IC_BACK: &str = r#"<svg class="ic" viewBox="0 0 24 24" fill="none" stroke=
 
 /// Where the docs live, linked from the main site's pages.
 pub const DOCS_URL: &str = "https://docs.glyph.my";
+/// The status page (its own Worker, repo glyphmusic/status), up when the rest is down.
+pub const STATUS_URL: &str = "https://status.glyph.my";
 
-/// The site's pages: (key, label, path under the site or `None` for the docs).
+/// The site's pages: (key, label, path under the site, a full address, or
+/// `None` for the docs).
 const PAGES: &[(&str, &str, Option<&str>)] = &[
     ("home", "Home", Some("/")),
     ("download", "Download", Some("/download")),
     ("plugins", "Plugins", Some("/plugins")),
     ("changelog", "Changelog", Some("/changelog")),
     ("docs", "Docs", None),
+    ("status", "Status", Some(STATUS_URL)),
 ];
 
 /// Fills the shared parts of a panel page: `/*PANEL*/` (the stylesheet),
@@ -44,7 +48,11 @@ const PAGES: &[(&str, &str, Option<&str>)] = &[
 /// back arrow). `cur` is the page's key in [`PAGES`]; `site` the origin of
 /// the main site ("" on it), `docs` the docs' address. Both must be escaped.
 pub fn panel_page(html: &str, cur: &str, site: &str, docs: &str) -> String {
-    let href = |path: Option<&str>| path.map_or_else(|| docs.to_string(), |p| format!("{site}{p}"));
+    let href = |path: Option<&str>| match path {
+        None => docs.to_string(),
+        Some(p) if p.starts_with("https://") => p.to_string(),
+        Some(p) => format!("{site}{p}"),
+    };
     let current = |key: &str| if key == cur { r#" aria-current="page""# } else { "" };
     let mut bar = format!(r#"<header class="titlebar"><a class="logo" href="{site}/">glyph</a><nav class="tnav" aria-label="Site">"#);
     for (key, label, path) in PAGES.iter().filter(|p| !matches!(p.0, "home" | "download")) {
@@ -72,7 +80,7 @@ pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-s
 
 /// Paths owned by this module (`path` without its trailing `/`).
 pub fn owns(path: &str) -> bool {
-    path.is_empty() || path == "/download" || path == "/changelog" || plugins::owns(path) || shot(path).is_some() || file(path).is_some()
+    path.is_empty() || path == "/download" || path == "/changelog" || path == "/privacy" || plugins::owns(path) || shot(path).is_some() || file(path).is_some()
 }
 
 /// Files at fixed paths: (path, content type, cache seconds, bytes). Text
@@ -96,7 +104,7 @@ const FILES: &[(&str, &str, u32, &[u8])] = &[
 pub fn moved_page(req: &Request, share_origin: Option<&str>) -> Option<String> {
     let share = share_origin?.trim_end_matches('/');
     let path = req.path.trim_end_matches('/');
-    let page = path.is_empty() || path == "/download" || path == "/changelog" || plugins::owns(path) || web::owns(path);
+    let page = path.is_empty() || path == "/download" || path == "/changelog" || path == "/privacy" || plugins::owns(path) || web::owns(path);
     let host = req.header("host").unwrap_or("").to_ascii_lowercase();
     let same = share.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(&host));
     (page && req.method == Method::Get && !req.local && !host.is_empty() && !same).then(|| format!("{share}{}", if path.is_empty() { "/" } else { path }))
@@ -179,6 +187,10 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
     if plugins::owns(req.path.trim_end_matches('/')) {
         return Ok(plugins::handle(req));
     }
+    if req.path.trim_end_matches('/') == "/privacy" {
+        let html = panel_page(include_str!("site/privacy.html"), "privacy", "", DOCS_URL).replace("/*GLOW*/", crate::share::GLOW_JS);
+        return Ok(html_response(200, html, "public, max-age=3600"));
+    }
     if req.path.trim_end_matches('/') == "/download" {
         let html = panel_page(include_str!("site/download.html"), "download", "", DOCS_URL).replace("/*GLOW*/", crate::share::GLOW_JS);
         return Ok(html_response(200, html, "public, max-age=300"));
@@ -260,8 +272,12 @@ mod tests {
         let dl = block_on(s.handle(get("/download")));
         let dl_html = String::from_utf8_lossy(dl.bytes().unwrap()).to_string();
         assert_eq!(dl.status, 200);
-        assert!(dl_html.contains("releases/latest") && dl_html.contains("data-ch=\"latest\"") && !dl_html.contains("/*PANEL*/") && !dl_html.contains("<!--TITLEBAR-->") && dl_html.contains("class=\"menubtn\""));
+        assert!(dl_html.contains("releases/latest") && dl_html.contains("data-ch=\"latest\"") && !dl_html.contains("/*PANEL*/") && !dl_html.contains("<!--TITLEBAR-->") && dl_html.contains("class=\"menubtn\"") && dl_html.contains(r#"<a class="status" href="https://status.glyph.my">Status</a>"#));
         assert!(shot.bytes().unwrap().starts_with(&[0xff, 0xd8]));
+        let pv = block_on(s.handle(get("/privacy")));
+        let pv_html = String::from_utf8_lossy(pv.bytes().unwrap()).to_string();
+        assert_eq!(pv.status, 200);
+        assert!(pv_html.contains("support@glyph.my") && pv_html.contains("end-to-end encrypted") && !pv_html.contains("/*PANEL*/") && !pv_html.contains("<!--TITLEBAR-->") && !pv_html.contains("/*GLOW*/"));
     }
 
     #[test]

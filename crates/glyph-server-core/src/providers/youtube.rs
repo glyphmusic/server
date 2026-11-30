@@ -146,12 +146,81 @@ pub async fn video_info(svc: &Services, video_id: &str) -> PResult<Option<(Strin
 
 const SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const MUSIC_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const WEB_CLIENT_VERSION: &str = "2.20260930.01.00";
+const MUSIC_CLIENT_VERSION: &str = "1.20260930.01.00";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct YouTubeArtist {
     pub photo: Option<String>,
     pub banner: Option<String>,
+    pub subscribers: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct YouTubeMusicArtist {
+    pub name: String,
+    pub audience: Option<u64>,
+}
+
+/// Parses a single numeric token with optional commas or K/M/B suffix
+/// (e.g. `"28,309,941"`, `"2.5K"`, `"65.9M"`, `"1.2B"`, `"7K"`, `"41"`).
+pub(crate) fn parse_compact_count(raw: &str) -> Option<u64> {
+    let s = raw.trim().trim_end_matches('+');
+    if s.is_empty() {
+        return None;
+    }
+    let last = s.as_bytes()[s.len() - 1];
+    let (num_str, mult) = match last {
+        b'K' | b'k' => (&s[..s.len() - 1], 1_000.0),
+        b'M' | b'm' => (&s[..s.len() - 1], 1_000_000.0),
+        b'B' | b'b' => (&s[..s.len() - 1], 1_000_000_000.0),
+        _ => (s, 1.0),
+    };
+    let clean: String = num_str.chars().filter(|&c| c != ',' && c != ' ').collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let val: f64 = clean.parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    Some((val * mult).round() as u64)
+}
+
+/// Parses an English audience/subscriber phrase like `"65.9M monthly audience"`,
+/// `"7K subscribers"`, `"7 thousand subscribers"`, `"28,309,941 monthly listeners"`,
+/// or `"41 subscribers"`.
+pub(crate) fn parse_audience_phrase(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    if !(lower.contains("subscriber") || lower.contains("audience") || lower.contains("listener") || lower.contains("follower")) {
+        return None;
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let stripped = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != ',');
+        if stripped.is_empty() || !stripped.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        let next = tokens.get(i + 1).map(|w| w.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase());
+        if let Some(mult) = match next.as_deref() {
+            Some("thousand") => Some(1_000.0),
+            Some("million") => Some(1_000_000.0),
+            Some("billion") => Some(1_000_000_000.0),
+            _ => None,
+        } {
+            let clean: String = stripped.chars().filter(|&c| c != ',').collect();
+            if let Ok(v) = clean.parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    return Some((v * mult).round() as u64);
+                }
+            }
+        }
+        if let Some(n) = parse_compact_count(stripped) {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn normalize_yt_image(raw: &str, avatar_size: Option<u32>) -> Option<String> {
@@ -213,14 +282,31 @@ fn last_thumb_url(arr: Option<&Vec<serde_json::Value>>, avatar_size: Option<u32>
         .find_map(|item| item["url"].as_str().and_then(|u| normalize_yt_image(u, avatar_size)))
 }
 
-fn parse_channel_hit(v: &serde_json::Value, name: &str) -> Option<(String, Option<String>)> {
+fn channel_subscribers(r: &serde_json::Value) -> Option<u64> {
+    for key in ["videoCountText", "subscriberCountText"] {
+        let node = &r[key];
+        if let Some(s) = text_of(node) {
+            if let Some(n) = parse_audience_phrase(&s) {
+                return Some(n);
+            }
+        }
+        if let Some(label) = node["accessibility"]["accessibilityData"]["label"].as_str() {
+            if let Some(n) = parse_audience_phrase(label) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn parse_channel_hit(v: &serde_json::Value, name: &str) -> Option<(String, Option<String>, Option<u64>)> {
     let want = crate::merge::plain_words(name);
     if want.is_empty() {
         return None;
     }
     let mut found = Vec::new();
     channel_renderers(v, &mut found);
-    let mut best: Option<((bool, bool, bool), String, Option<String>)> = None;
+    let mut best: Option<((bool, bool, bool), String, Option<String>, Option<u64>)> = None;
     for r in found {
         let Some(cid) = r["channelId"].as_str().filter(|id| !id.is_empty()) else { continue };
         let Some(title) = text_of(&r["title"]) else { continue };
@@ -246,12 +332,13 @@ fn parse_channel_hit(v: &serde_json::Value, name: &str) -> Option<(String, Optio
             continue;
         }
         let photo = last_thumb_url(r["thumbnail"]["thumbnails"].as_array(), Some(800));
+        let subs = channel_subscribers(r);
         let score = (has_audio, exact, has_verified);
-        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
-            best = Some((score, cid.to_string(), photo));
+        if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
+            best = Some((score, cid.to_string(), photo, subs));
         }
     }
-    best.map(|(_, cid, photo)| (cid, photo))
+    best.map(|(_, cid, photo, subs)| (cid, photo, subs))
 }
 
 fn parse_channel_browse(v: &serde_json::Value) -> (Option<String>, Option<String>) {
@@ -278,8 +365,8 @@ fn innertube_post(url: &str, body: serde_json::Value) -> crate::traits::HttpRequ
     }
 }
 
-/// Looks up an artist's non-Topic YouTube channel for a real avatar and (when
-/// `need_banner` is true) wide channel banner.
+/// Looks up an artist's non-Topic YouTube channel for a real avatar, subscriber count,
+/// and (when `need_banner` is true) wide channel banner.
 pub async fn lookup_artist(svc: &Services, name: &str, need_banner: bool) -> PResult<Option<YouTubeArtist>> {
     let body = serde_json::json!({
         "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
@@ -287,11 +374,11 @@ pub async fn lookup_artist(svc: &Services, name: &str, need_banner: bool) -> PRe
         "params": "EgIQAg==",
     });
     let v: serde_json::Value = fetch_json(svc, innertube_post(SEARCH_URL, body)).await?;
-    let Some((cid, search_photo)) = parse_channel_hit(&v, name) else {
+    let Some((cid, search_photo, subscribers)) = parse_channel_hit(&v, name) else {
         return Ok(None);
     };
     if !need_banner {
-        return Ok(Some(YouTubeArtist { photo: search_photo, banner: None }));
+        return Ok(Some(YouTubeArtist { photo: search_photo, banner: None, subscribers }));
     }
     let browse_body = serde_json::json!({
         "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
@@ -304,7 +391,80 @@ pub async fn lookup_artist(svc: &Services, name: &str, need_banner: bool) -> PRe
     Ok(Some(YouTubeArtist {
         photo: browse_photo.or(search_photo),
         banner,
+        subscribers,
     }))
+}
+
+fn music_list_items<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            if let Some(r) = m.get("musicResponsiveListItemRenderer") {
+                out.push(r);
+                return;
+            }
+            m.values().for_each(|x| music_list_items(x, out));
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| music_list_items(x, out)),
+        _ => {}
+    }
+}
+
+fn parse_music_artist_hit(v: &serde_json::Value, name: &str) -> Option<YouTubeMusicArtist> {
+    let want = crate::merge::plain_words(name);
+    if want.is_empty() {
+        return None;
+    }
+    let mut items = Vec::new();
+    music_list_items(v, &mut items);
+    let mut best: Option<(u64, YouTubeMusicArtist)> = None;
+    for item in items {
+        let Some(cols) = item["flexColumns"].as_array() else { continue };
+        let Some(title) = cols.first().and_then(|c| text_of(&c["musicResponsiveListItemFlexColumnRenderer"]["text"])) else {
+            continue;
+        };
+        if crate::merge::plain_words(&title) != want {
+            continue;
+        }
+        let subtitle_node = cols.get(1).map(|c| &c["musicResponsiveListItemFlexColumnRenderer"]["text"]);
+        let subtitle = subtitle_node.and_then(text_of).unwrap_or_default();
+        let subtitle_lower = subtitle.to_ascii_lowercase();
+        if !subtitle_lower.is_empty() && !subtitle_lower.contains("artist") {
+            continue;
+        }
+        let audience = parse_audience_phrase(&subtitle).or_else(|| {
+            subtitle_node
+                .and_then(|n| n["accessibility"]["accessibilityData"]["label"].as_str())
+                .and_then(parse_audience_phrase)
+        });
+        let score = audience.unwrap_or(0);
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, YouTubeMusicArtist { name: title, audience }));
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+/// Keyless YouTube Music Artists search (`WEB_REMIX` InnerTube) returning monthly
+/// audience (or subscribers for smaller artists) in a single HTTP request.
+pub async fn lookup_music_artist(svc: &Services, name: &str) -> PResult<Option<YouTubeMusicArtist>> {
+    let body = serde_json::json!({
+        "context": {"client": {"clientName": "WEB_REMIX", "clientVersion": MUSIC_CLIENT_VERSION, "hl": "en", "gl": "US"}},
+        "query": name.trim(),
+        "params": "EgWKAQIgAWoKEAkQBRAKEAMQBA==",
+    });
+    let req = crate::traits::HttpRequest {
+        method: crate::traits::Method::Post,
+        url: MUSIC_SEARCH_URL.into(),
+        headers: vec![
+            ("content-type".into(), "application/json".into()),
+            ("x-youtube-client-name".into(), "67".into()),
+            ("x-youtube-client-version".into(), MUSIC_CLIENT_VERSION.into()),
+            ("origin".into(), "https://music.youtube.com".into()),
+        ],
+        body: Some(body.to_string().into_bytes()),
+    };
+    let v: serde_json::Value = fetch_json(svc, req).await?;
+    Ok(parse_music_artist_hit(&v, name))
 }
 
 fn text_of(v: &serde_json::Value) -> Option<String> {
@@ -777,5 +937,39 @@ mod tests {
         let a = block_on(lookup_artist(&h.svc, "NTLXSQ?", true)).unwrap().unwrap();
         assert_eq!(a.photo.as_deref(), Some("https://yt3.ggpht.com/real=s900-c"));
         assert_eq!(a.banner.as_deref(), Some("https://yt3.ggpht.com/banner=w2560"));
+    }
+
+    #[test]
+    fn parses_compact_counts_and_audience_phrases() {
+        assert_eq!(parse_compact_count("2.5K"), Some(2_500));
+        assert_eq!(parse_compact_count("65.9M"), Some(65_900_000));
+        assert_eq!(parse_compact_count("1.2B"), Some(1_200_000_000));
+        assert_eq!(parse_compact_count("28,309,941"), Some(28_309_941));
+        assert_eq!(parse_audience_phrase("Artist • 65.9M monthly audience"), Some(65_900_000));
+        assert_eq!(parse_audience_phrase("Artist • 7K subscribers"), Some(7_000));
+        assert_eq!(parse_audience_phrase("7 thousand subscribers"), Some(7_000));
+        assert_eq!(parse_audience_phrase("41 subscribers"), Some(41));
+        assert_eq!(parse_audience_phrase("28,309,941 monthly listeners"), Some(28_309_941));
+        assert_eq!(parse_audience_phrase("Artist • 3 albums"), None);
+    }
+
+    #[test]
+    fn lookup_music_artist_extracts_audience() {
+        let h = harness(Default::default());
+        h.http.on(
+            "music.youtube.com/youtubei/v1/search",
+            200,
+            r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+                {"musicShelfRenderer":{"contents":[
+                    {"musicResponsiveListItemRenderer":{"flexColumns":[
+                        {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Indie Gem"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist"},{"text":" • "},{"text":"2.5K monthly audience"}]}}}
+                    ]}}
+                ]}}
+            ]}}}}]}}}"#,
+        );
+        let a = block_on(lookup_music_artist(&h.svc, "Indie Gem")).unwrap().unwrap();
+        assert_eq!(a.name, "Indie Gem");
+        assert_eq!(a.audience, Some(2_500));
     }
 }

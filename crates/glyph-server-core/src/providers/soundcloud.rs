@@ -96,6 +96,7 @@ pub struct SoundCloudArtist {
     pub verified: bool,
     pub photo: Option<String>,
     pub banner: Option<String>,
+    pub followers: Option<u64>,
 }
 
 /// Looks up an exact-name artist profile on SoundCloud (verified badge, avatar, banner).
@@ -167,7 +168,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<SoundCl
             .visuals
             .and_then(|v| v.visuals.into_iter().find_map(|i| i.visual_url))
             .filter(|b| b.starts_with("https://"));
-        SoundCloudArtist { verified: any_verified, photo, banner }
+        SoundCloudArtist { verified: any_verified, photo, banner, followers: u.followers_count }
     }))
 }
 

@@ -3,6 +3,7 @@
   <url><loc>{ORIGIN}/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
   <url><loc>{ORIGIN}/download</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>
   <url><loc>{ORIGIN}/plugins</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
+  <url><loc>{ORIGIN}/privacy</loc><changefreq>yearly</changefreq><priority>0.3</priority></url>
   <url><loc>{ORIGIN}/changelog</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
   <url><loc>{ORIGIN}/llms.txt</loc><changefreq>monthly</changefreq><priority>0.3</priority></url>
 </urlset>

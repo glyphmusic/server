@@ -367,7 +367,7 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
             if resp.status_code() != 200 { return None; }
             serde_json::from_slice(&resp.bytes().await.ok()?).ok()
         };
-        glyph_server_core::traits::with_timeout(&WorkerRuntime, if req.youtube_only { 55_000 } else { 25_000 }, work).await.flatten()
+        glyph_server_core::traits::with_timeout(&WorkerRuntime, if req.youtube_only || req.queue_check { 55_000 } else { 25_000 }, work).await.flatten()
     }
 
     async fn import_page(&self, req: &glyph_server_core::import::PageRequest) -> Option<Result<glyph_server_core::import::PageResponse, glyph_server_core::ApiErr>> {

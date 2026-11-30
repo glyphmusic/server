@@ -13,6 +13,7 @@ mod admission;
 pub mod accounts;
 pub mod admin;
 pub mod artist;
+pub mod availability;
 pub mod bans;
 pub mod cache;
 pub mod chunks;

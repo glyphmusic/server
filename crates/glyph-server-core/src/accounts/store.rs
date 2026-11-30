@@ -284,6 +284,41 @@ pub trait AccountStore: MaybeSendSync {
     async fn mcp_delete(&self, _scope: &str, _key: &str) -> StoreResult<()> {
         Ok(())
     }
+
+    // ---- Aggregate Glyph artist follows (one row per (artist_key, voter_hash)).
+
+    /// Records or removes a Glyph follow for `artist_key` by `voter_hash` and
+    /// returns the updated Glyph follower count for `artist_key`.
+    async fn set_artist_follow(&self, _artist_key: &str, _voter_hash: &str, _on: bool, _now: u64) -> StoreResult<u64> {
+        Ok(0)
+    }
+    /// Replaces `voter_hash`'s followed artists with `artist_keys`.
+    async fn sync_artist_follows(&self, _voter_hash: &str, _artist_keys: &[String], _now: u64) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Number of distinct Glyph followers for `artist_key`.
+    async fn artist_follow_count(&self, _artist_key: &str) -> StoreResult<u64> {
+        Ok(0)
+    }
+    /// Removes all artist follows belonging to `voter_hash`.
+    async fn delete_artist_follows_for_voter(&self, _voter_hash: &str) -> StoreResult<()> {
+        Ok(())
+    }
+
+    // ---- Shared unavailable-track registry (visible to all clients).
+
+    /// Returns the subset of `song_keys` currently marked unavailable.
+    async fn unavailable_tracks_lookup(&self, _song_keys: &[String]) -> StoreResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Marks `song_key` as unavailable globally.
+    async fn set_track_unavailable(&self, _song_key: &str, _reason: Option<&str>, _now: u64) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Clears the unavailable mark for `song_key` (e.g. once it resolves again).
+    async fn clear_track_unavailable(&self, _song_key: &str) -> StoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Binary objects (cover images).
@@ -312,6 +347,8 @@ struct Mem {
     default_limit: Option<u8>,
     admins: Vec<String>,
     mailbox: BTreeMap<(String, String), (String, u64)>,
+    artist_follows: BTreeMap<(String, String), u64>,
+    unavailable_tracks: BTreeMap<String, (Option<String>, u64)>,
 }
 
 /// Device limit of accounts nobody configured.
@@ -658,6 +695,59 @@ impl AccountStore for MemStore {
 
     async fn mcp_delete(&self, scope: &str, key: &str) -> StoreResult<()> {
         self.m.lock().unwrap().mailbox.remove(&(scope.to_string(), key.to_string()));
+        Ok(())
+    }
+
+    async fn set_artist_follow(&self, artist_key: &str, voter_hash: &str, on: bool, now: u64) -> StoreResult<u64> {
+        let mut m = self.m.lock().unwrap();
+        let k = (artist_key.to_string(), voter_hash.to_string());
+        if on {
+            m.artist_follows.insert(k, now);
+        } else {
+            m.artist_follows.remove(&k);
+        }
+        Ok(m.artist_follows.keys().filter(|(a, _)| a == artist_key).count() as u64)
+    }
+
+    async fn sync_artist_follows(&self, voter_hash: &str, artist_keys: &[String], now: u64) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        m.artist_follows.retain(|(_, v), _| v != voter_hash);
+        for key in artist_keys {
+            m.artist_follows.insert((key.clone(), voter_hash.to_string()), now);
+        }
+        Ok(())
+    }
+
+    async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {
+        let m = self.m.lock().unwrap();
+        Ok(m.artist_follows.keys().filter(|(a, _)| a == artist_key).count() as u64)
+    }
+
+    async fn delete_artist_follows_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
+        self.m.lock().unwrap().artist_follows.retain(|(_, v), _| v != voter_hash);
+        Ok(())
+    }
+
+    async fn unavailable_tracks_lookup(&self, song_keys: &[String]) -> StoreResult<Vec<String>> {
+        let m = self.m.lock().unwrap();
+        Ok(song_keys
+            .iter()
+            .filter(|k| m.unavailable_tracks.contains_key(k.as_str()))
+            .cloned()
+            .collect())
+    }
+
+    async fn set_track_unavailable(&self, song_key: &str, reason: Option<&str>, now: u64) -> StoreResult<()> {
+        self.m
+            .lock()
+            .unwrap()
+            .unavailable_tracks
+            .insert(song_key.to_string(), (reason.map(str::to_string), now));
+        Ok(())
+    }
+
+    async fn clear_track_unavailable(&self, song_key: &str) -> StoreResult<()> {
+        self.m.lock().unwrap().unavailable_tracks.remove(song_key);
         Ok(())
     }
 }

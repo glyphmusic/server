@@ -88,6 +88,7 @@ pub struct AudiusArtist {
     pub photo: Option<String>,
     pub banner: Option<String>,
     pub url: Option<String>,
+    pub followers: Option<u64>,
 }
 
 /// Checks Audius's official artist directory (which exposes native `is_verified`).
@@ -139,6 +140,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<AudiusA
             .and_then(|c| c.large.or(c.small))
             .filter(|b| b.starts_with("https://")),
         url: u.handle.filter(|h| !h.trim().is_empty()).map(|h| format!("https://audius.co/{h}")),
+        followers: u.follower_count,
     }))
 }
 

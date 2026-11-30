@@ -162,7 +162,11 @@ enum Route {
     YouTubeHint,
     MatchAlternatives,
     MatchReport,
+    TracksAvailability,
+    TrackUnavailableReport,
     Artist,
+    ArtistFollow,
+    ArtistFollowsSync,
     ArtistsMeta,
     VideoSearch,
     VideoResolve,
@@ -187,7 +191,11 @@ fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/youtube/hint" => (Route::YouTubeHint, Method::Post),
         "/v1/match/alternatives" => (Route::MatchAlternatives, Method::Post),
         "/v1/match/report" => (Route::MatchReport, Method::Post),
+        "/v1/tracks/availability" => (Route::TracksAvailability, Method::Post),
+        "/v1/tracks/unavailable" => (Route::TrackUnavailableReport, Method::Post),
         "/v1/artist" => (Route::Artist, Method::Get),
+        "/v1/artist/follow" => (Route::ArtistFollow, Method::Post),
+        "/v1/artist/follows" => (Route::ArtistFollowsSync, Method::Post),
         "/v1/artists/meta" => (Route::ArtistsMeta, Method::Post),
         "/v1/video/search" => (Route::VideoSearch, Method::Get),
         "/v1/video/resolve" => (Route::VideoResolve, Method::Get),
@@ -835,6 +843,7 @@ fn capabilities(svc: &Services, accounts: bool, covers: bool) -> Vec<String> {
         (true, TASTE_ENGINE),
         (true, TASTE_THEME),
         (true, ARTISTS_META),
+        (true, TRACK_AVAILABILITY),
     ]
     .into_iter()
     .filter(|(on, _)| *on)
@@ -854,6 +863,25 @@ fn outdated_app(config: &crate::config::Config, req: &Request) -> Option<ApiErr>
     glyph_protocol::app_older_than(app, min).then(|| {
         ApiErr::new(426, glyph_protocol::APP_OUTDATED, format!("This Glyph version ({app}) is too old for this server. Update Glyph to {min} or newer."))
     })
+}
+
+/// Caller identity for Glyph artist follow counting: signed-in account id (so all
+/// devices of one account count as 1 follower), else anonymous install id, else IP.
+async fn resolve_follow_identity(server: &Server, svc: &Services, req: &Request) -> Result<String, ApiErr> {
+    if let Some(acc) = &server.accounts {
+        if req.header("authorization").is_some_and(|h| h.starts_with("Bearer ")) {
+            if let Some((uid, _)) = acc.abuse_identity(svc, req).await {
+                return Ok(format!("acc:{uid}"));
+            }
+        }
+    }
+    if let Some(id) = req.header(INSTALL_ID_HEADER).filter(|id| !id.is_empty() && id.len() <= 64) {
+        return Ok(format!("id:{id}"));
+    }
+    if let Some(ip) = req.limit_ip() {
+        return Ok(format!("ip:{ip}"));
+    }
+    Err(ApiErr::bad_request("missing follower identity"))
 }
 
 async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Request, (accounts, covers): (bool, bool), member: bool) -> Result<Response, ApiErr> {
@@ -893,6 +921,8 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                     return Err(ApiErr::bad_request("track.title and track.artist are required"));
                 }
                 let wanted = r.get().track.clone();
+                let youtube_only = r.get().youtube_only;
+                let priority = r.get().priority.clone();
                 // `?direct=1`: the provider's own URL (YouTube as its embed),
                 // never a `/v1/audio/...` path. The web player asks for this:
                 // it plays in the browser and no audio goes through the server.
@@ -901,18 +931,32 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 if svc.config.proxy_audio && !direct { crate::media::proxy_playback(&mut resolved); }
                 // Not part of the cached answer: hints change independently.
                 resolved.youtube_hint = crate::hints::lookup(svc, &wanted).await;
+                if resolved.source.is_some() {
+                    crate::availability::clear(server.accounts.as_deref(), svc, &wanted).await;
+                    resolved.unavailable = false;
+                } else if !youtube_only && resolver::has_healthy_provider(svc, &priority).await {
+                    crate::availability::mark(server.accounts.as_deref(), svc, &wanted, Some("no_source")).await;
+                    resolved.unavailable = true;
+                } else {
+                    resolved.unavailable = crate::availability::is_unavailable(server.accounts.as_deref(), svc, &wanted).await;
+                }
                 Ok(Response::json(200, &resolved))
             }
             Route::YouTubeHint => {
                 // A malformed video id fails here, before any lookup.
                 let r: glyph_protocol::YouTubeHintRequest = parse_body(&req)?;
+                let track = r.track.clone();
                 let voter = req
                     .header(INSTALL_ID_HEADER)
                     .filter(|id| !id.is_empty() && id.len() <= 64)
                     .map(|id| format!("id:{id}"))
                     .or_else(|| req.limit_ip().map(|ip| format!("ip:{ip}")))
                     .ok_or_else(|| ApiErr::bad_request("missing install id"))?;
-                Ok(Response::json(200, &crate::hints::report(svc, &voter, r).await?))
+                let resp = crate::hints::report(svc, &voter, r).await?;
+                if resp.confirmed {
+                    crate::availability::clear(server.accounts.as_deref(), svc, &track).await;
+                }
+                Ok(Response::json(200, &resp))
             }
             Route::MatchAlternatives => {
                 let r: glyph_protocol::MatchAlternativesRequest = parse_body(&req)?;
@@ -921,6 +965,7 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
             }
             Route::MatchReport => {
                 let r: glyph_protocol::WrongMatchReportRequest = parse_body(&req)?;
+                let track = r.track.clone();
                 // Prefer verified signed-in account id (strongest sybil resistance),
                 // else client IP (so rotating install_id from one host cannot stuff votes),
                 // else anonymous install id.
@@ -940,12 +985,39 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                             .map(|id| format!("id:{id}"))
                     })
                     .ok_or_else(|| ApiErr::bad_request("missing voter identity"))?;
-                Ok(Response::json(200, &crate::match_feedback::report(svc, &voter, r).await?))
+                let resp = crate::match_feedback::report(svc, &voter, r).await?;
+                if resp.promoted {
+                    crate::availability::clear(server.accounts.as_deref(), svc, &track).await;
+                }
+                Ok(Response::json(200, &resp))
+            }
+            Route::TracksAvailability => {
+                let r: glyph_protocol::TrackAvailabilityRequest = parse_body(&req)?;
+                Ok(Response::json(200, &crate::availability::check_batch(server.accounts.as_deref(), svc, r).await))
+            }
+            Route::TrackUnavailableReport => {
+                let r: glyph_protocol::TrackUnavailableReportRequest = parse_body(&req)?;
+                let voter = resolve_follow_identity(server, svc, &req)
+                    .await
+                    .unwrap_or_else(|_| "anon".into());
+                Ok(Response::json(200, &crate::availability::report(server.accounts.as_deref(), svc, &voter, r).await?))
             }
             Route::Artist => {
                 let name = req.query.required("name")?;
                 let lang = req.query.get("lang").unwrap_or("en");
-                let resp = crate::artist::lookup(svc, name, lang).await?;
+                let resp = crate::artist::lookup_with_follows(svc, server.accounts.as_deref(), name, lang).await?;
+                Ok(Response::json(200, &resp))
+            }
+            Route::ArtistFollow => {
+                let r: crate::artist::ArtistFollowRequest = parse_body(&req)?;
+                let voter = resolve_follow_identity(server, svc, &req).await?;
+                let resp = crate::artist::set_follow(svc, server.accounts.as_deref(), &voter, r).await?;
+                Ok(Response::json(200, &resp))
+            }
+            Route::ArtistFollowsSync => {
+                let r: crate::artist::ArtistFollowsSyncRequest = parse_body(&req)?;
+                let voter = resolve_follow_identity(server, svc, &req).await?;
+                let resp = crate::artist::sync_follows(svc, server.accounts.as_deref(), &voter, r).await?;
                 Ok(Response::json(200, &resp))
             }
             Route::ArtistsMeta => {
@@ -1051,7 +1123,7 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 enum Input { Resolve(ResolveRequest), Track(glyph_protocol::Track) }
                 let request = match parse_body::<Input>(&req)? {
                     Input::Resolve(r) => r,
-                    Input::Track(track) => ResolveRequest { youtube_only: false, track, priority: vec![] },
+                    Input::Track(track) => ResolveRequest { youtube_only: false, queue_check: false, track, priority: vec![] },
                 };
                 if request.track.title.trim().is_empty() || request.track.artist.trim().is_empty() {
                     return Err(ApiErr::bad_request("track.title and track.artist are required"));
@@ -1571,7 +1643,7 @@ mod tests {
         h.cmds.on("ytsearch", r#"{"id":"abcdefghijk","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
         let track = track("dz1", ProviderId::Deezer, "Get Lucky", "Daft Punk", 369);
         for body in [serde_json::to_vec(&track).unwrap(), serde_json::to_vec(&ResolveRequest {
-            youtube_only: true, track: track.clone(), priority: vec![ProviderId::YouTube],
+            youtube_only: true, queue_check: false, track: track.clone(), priority: vec![ProviderId::YouTube],
         }).unwrap()] {
             let response = block_on(server(&h).handle(Request::new(Method::Post, "/v1/download", vec![], body, None)));
             assert_eq!(response.status, 200);
@@ -1585,7 +1657,7 @@ mod tests {
     fn resolve_endpoint_roundtrip() {
         let h = harness(Default::default());
         h.http.on("audius.co", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
-        let body = serde_json::to_vec(&ResolveRequest { youtube_only: false,
+        let body = serde_json::to_vec(&ResolveRequest { youtube_only: false, queue_check: false,
             track: track("x", ProviderId::Deezer, "Get Lucky", "Daft Punk", 369),
             priority: vec![],
         })
@@ -1602,7 +1674,7 @@ mod tests {
         h.http.on("audius.co", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
         let s = server(&h);
         s.update_config(|c| c.proxy_audio = true);
-        let body = serde_json::to_vec(&ResolveRequest { youtube_only: false, track: track("x", ProviderId::Deezer, "Get Lucky", "Daft Punk", 369), priority: vec![] }).unwrap();
+        let body = serde_json::to_vec(&ResolveRequest { youtube_only: false, queue_check: false, track: track("x", ProviderId::Deezer, "Get Lucky", "Daft Punk", 369), priority: vec![] }).unwrap();
         let url = |target: &str| {
             let r = block_on(s.handle(Request::new(Method::Post, target, vec![], body.clone(), None)));
             assert_eq!(r.status, 200);
@@ -1659,6 +1731,84 @@ mod tests {
     }
 
     #[test]
+    fn artist_follow_endpoints_update_live_artist_fans() {
+        use crate::accounts::{store::MemStore, Accounts, Entropy};
+        struct DummyRng;
+        impl Entropy for DummyRng {
+            fn fill(&self, dst: &mut [u8]) {
+                dst.fill(3);
+            }
+        }
+        let h = harness(Default::default());
+        h.http.on(
+            "api.deezer.com/search/artist",
+            200,
+            r#"{"data":[{"id":2,"name":"Tiny Band","nb_fan":5,"nb_album":1}]}"#,
+        );
+        h.http.on(
+            "music.youtube.com/youtubei/v1/search",
+            200,
+            r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+                {"musicShelfRenderer":{"contents":[
+                    {"musicResponsiveListItemRenderer":{"flexColumns":[
+                        {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Tiny Band"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist • 2.5K monthly audience"}]}}}
+                    ]}}
+                ]}}
+            ]}}}}]}}}"#,
+        );
+        let acc = Accounts {
+            store: Arc::new(MemStore::default()),
+            blobs: None,
+            cache_blobs: None,
+            entropy: Arc::new(DummyRng),
+            origin: "https://glyph.test".into(),
+            extra_origins: Vec::new(),
+            rp_id: None,
+            push: None,
+        };
+        let s = server(&h).with_accounts(acc);
+
+        // Two distinct guests follow Tiny Band via POST /v1/artist/follow.
+        for install in ["inst-a", "inst-b"] {
+            let req = Request::new(
+                Method::Post,
+                "/v1/artist/follow",
+                vec![(INSTALL_ID_HEADER.into(), install.into())],
+                br#"{"name":"Tiny Band","on":true}"#.to_vec(),
+                None,
+            );
+            let resp = block_on(s.handle(req));
+            assert_eq!(resp.status, 200);
+        }
+
+        // GET /v1/artist combines 2,500 (YouTube Music, beating Deezer's 5) + 2 Glyph followers = 2,502.
+        let r = block_on(s.handle(get("/v1/artist?name=Tiny%20Band")));
+        assert_eq!(r.status, 200);
+        let v = json_of(&r);
+        assert_eq!(v["fans"], 2502);
+        assert_eq!(v["glyph_fans"], 2);
+
+        // Unfollow from inst-a drops live fans to 2,501 even on cached artist entry.
+        let unfollow = Request::new(
+            Method::Post,
+            "/v1/artist/follow",
+            vec![(INSTALL_ID_HEADER.into(), "inst-a".into())],
+            br#"{"name":"Tiny Band","on":false}"#.to_vec(),
+            None,
+        );
+        let uf_resp = block_on(s.handle(unfollow));
+        assert_eq!(uf_resp.status, 200);
+        assert_eq!(json_of(&uf_resp)["glyph_fans"], 1);
+
+        let r2 = block_on(s.handle(get("/v1/artist?name=Tiny%20Band")));
+        assert_eq!(r2.status, 200);
+        let v2 = json_of(&r2);
+        assert_eq!(v2["fans"], 2501);
+        assert_eq!(v2["glyph_fans"], 1);
+    }
+
+    #[test]
     fn multi_playlist_import_rate_limit_does_not_trigger_abuse_ban() {
         let h = harness(all_secrets());
         h.http.on("api/token", 200, r#"{"access_token":"T","expires_in":3600}"#);
@@ -1690,5 +1840,95 @@ mod tests {
         assert_eq!(limit_key_ip("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
         assert_eq!(limit_key_ip("2001:db8:1:2:bbbb::9"), "2001:db8:1:2::/64");
         assert_ne!(limit_key_ip("2001:db8:1:3::1"), "2001:db8:1:2::/64");
+    }
+
+    #[test]
+    fn resolve_marks_unavailable_and_clears_when_found_again() {
+        struct FastRt;
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl crate::Runtime for FastRt {
+            fn now_ms(&self) -> u64 { 0 }
+            async fn sleep(&self, ms: u64) {
+                if ms >= 3_000 { futures::future::pending::<()>().await; }
+            }
+        }
+        let h = harness(Default::default());
+        h.http.on("audius.co", 200, r#"{"data":[]}"#);
+        let s = Server::new(Services {
+            http: h.svc.http.clone(),
+            cache: h.svc.cache.clone(),
+            limiter: h.svc.limiter.clone(),
+            rt: std::sync::Arc::new(FastRt),
+            cmds: h.svc.cmds.clone(),
+            config: h.svc.config.clone(),
+        });
+        let t = track("dz1", ProviderId::Deezer, "Rare Track", "Hidden Artist", 200);
+
+        // 1. Resolve fails -> song is marked unavailable globally.
+        let body = serde_json::to_vec(&ResolveRequest {
+            track: t.clone(),
+            priority: vec![ProviderId::Audius],
+            youtube_only: false,
+            queue_check: false,
+        })
+        .unwrap();
+        let r = block_on(s.handle(Request::new(Method::Post, "/v1/resolve", vec![], body.clone(), None)));
+        assert_eq!(r.status, 200);
+        let rr: glyph_protocol::ResolveResponse = serde_json::from_slice(r.bytes().unwrap()).unwrap();
+        assert!(rr.source.is_none());
+        assert!(rr.unavailable);
+
+        // 2. Any client querying /v1/tracks/availability sees it as unavailable.
+        let q_body = serde_json::to_vec(&glyph_protocol::TrackAvailabilityRequest {
+            tracks: vec![
+                glyph_protocol::TrackAvailabilityQuery {
+                    key: "rare track|hidden artist".into(),
+                    title: "Rare Track".into(),
+                    artist: "Hidden Artist".into(),
+                },
+                glyph_protocol::TrackAvailabilityQuery {
+                    key: "other|artist".into(),
+                    title: "Other".into(),
+                    artist: "Artist".into(),
+                },
+            ],
+        })
+        .unwrap();
+        let qr = block_on(s.handle(Request::new(Method::Post, "/v1/tracks/availability", vec![], q_body.clone(), None)));
+        assert_eq!(qr.status, 200);
+        let qres: glyph_protocol::TrackAvailabilityResponse = serde_json::from_slice(qr.bytes().unwrap()).unwrap();
+        assert_eq!(qres.unavailable, vec!["rare track|hidden artist".to_string()]);
+
+        // 3. Song becomes available again -> resolve clears the global mark.
+        h.http.rules.lock().unwrap().clear();
+        h.http.on(
+            "audius.co",
+            200,
+            r#"{"data":[{"id":"au99","title":"Rare Track","duration":200,"user":{"name":"Hidden Artist"}}]}"#,
+        );
+        // Clear search cache so the fresh provider response is seen.
+        let r2 = block_on(s.handle(Request::new(
+            Method::Post,
+            "/v1/resolve",
+            vec![],
+            serde_json::to_vec(&ResolveRequest {
+                track: t.clone(),
+                priority: vec![ProviderId::Audius],
+                youtube_only: false,
+                queue_check: true,
+            })
+            .unwrap(),
+            None,
+        )));
+        assert_eq!(r2.status, 200);
+        let rr2: glyph_protocol::ResolveResponse = serde_json::from_slice(r2.bytes().unwrap()).unwrap();
+        assert!(rr2.source.is_some());
+        assert!(!rr2.unavailable);
+
+        let qr2 = block_on(s.handle(Request::new(Method::Post, "/v1/tracks/availability", vec![], q_body, None)));
+        assert_eq!(qr2.status, 200);
+        let qres2: glyph_protocol::TrackAvailabilityResponse = serde_json::from_slice(qr2.bytes().unwrap()).unwrap();
+        assert!(qres2.unavailable.is_empty());
     }
 }

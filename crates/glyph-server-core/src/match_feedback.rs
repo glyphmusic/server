@@ -697,6 +697,7 @@ mod tests {
                     track: wanted_song(),
                     priority: vec![ProviderId::YouTube],
                     youtube_only: false,
+                    queue_check: false,
                 },
             )
             .await;

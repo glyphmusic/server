@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.10 - 2026-11-30
+
+### Added
+
+- **Aggregate artist follower counts**: stores anonymous hashed caller follows per artist and returns aggregate Glyph follower counts on artist pages. Needs migration `0019_artist_follows.sql` (run `wrangler d1 migrations apply` before deploying).
+- **Shared unavailable-track registry**: records songs that cannot be resolved or played so clients can grey them out, and automatically clears the mark when they resolve or play again. Needs migration `0020_unavailable_tracks.sql` (run `wrangler d1 migrations apply` before deploying).
+
+### Changed
+
+- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.7` and refreshed embedded desktop (`0.14.7`) and server (`0.12.10`) changelogs.
+
 ## 0.12.9 - 2026-11-30
 
 ### Added

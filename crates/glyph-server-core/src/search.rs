@@ -39,11 +39,21 @@ pub fn query_key(q: &str) -> String {
 
 /// Search one provider with cache, cool-off and timeout.
 pub async fn search_provider(svc: &Services, id: ProviderId, q: &str) -> Result<Vec<Candidate>, ProviderError> {
-    search_provider_page(svc, id, q, 0).await
+    search_provider_page_opts(svc, id, q, 0, false).await
+}
+
+/// Same as [`search_provider`], but ignores cached empty results so retry
+/// attempts can recover from a transient empty upstream response.
+pub async fn search_provider_retry(svc: &Services, id: ProviderId, q: &str) -> Result<Vec<Candidate>, ProviderError> {
+    search_provider_page_opts(svc, id, q, 0, true).await
 }
 
 /// [`search_provider`] for result page `page` (0 = first).
 pub async fn search_provider_page(svc: &Services, id: ProviderId, q: &str, page: usize) -> Result<Vec<Candidate>, ProviderError> {
+    search_provider_page_opts(svc, id, q, page, false).await
+}
+
+async fn search_provider_page_opts(svc: &Services, id: ProviderId, q: &str, page: usize, retry_empty: bool) -> Result<Vec<Candidate>, ProviderError> {
     if !svc.config.provider_enabled(id) {
         return Err(ProviderError::NotConfigured);
     }
@@ -52,9 +62,9 @@ pub async fn search_provider_page(svc: &Services, id: ProviderId, q: &str, page:
     }
     let ckey = if page == 0 { format!("search:{}:{}", id.badge(), query_key(q)) } else { format!("search:{}:{}:p{page}", id.badge(), query_key(q)) };
     if let Some(hit) = cache::get_json::<Vec<Candidate>>(&*svc.cache, &ckey).await {
-        // An empty YouTube result may be a temporary extractor failure. It
-        // must not suppress another lookup when retrying a Deezer preview.
-        if id != ProviderId::YouTube || !hit.is_empty() { return Ok(hit); }
+        // An empty YouTube result (or any empty result on a queue retry) may be a
+        // temporary extractor failure. It must not suppress another lookup.
+        if (!retry_empty && id != ProviderId::YouTube) || !hit.is_empty() { return Ok(hit); }
     }
     let timeout = if id == ProviderId::YouTube { svc.config.provider_timeout_ms.max(22_000) } else { svc.config.provider_timeout_ms };
     let res = match with_timeout(&*svc.rt, timeout, providers::search(svc, id, q, page)).await {

@@ -1,6 +1,7 @@
-# Glyph server 0.12.9 - 2026-11-30
+# Glyph server 0.12.10 - 2026-11-30
 
-- **Wear OS device platform (`wearos`)**: accepts `wearos` as a device platform for signed-in watch sessions.
-- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.6` (`check_own_plugin`, `install_own_plugin` MCP tools) and refreshed embedded changelogs.
+- **Aggregate artist follower counts**: anonymous hashed Glyph follower counts per artist (requires D1 migration `0019_artist_follows.sql`).
+- **Shared unavailable-track registry**: globally tracks temporarily unresolvable/unplayable songs and clears them automatically on recovery (requires D1 migration `0020_unavailable_tracks.sql`).
+- **Protocol & changelog snapshots**: updated `release-protocol` to `0.14.7` and refreshed embedded changelogs.
 
 See CHANGELOG.md for details.

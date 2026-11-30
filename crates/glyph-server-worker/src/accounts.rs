@@ -837,6 +837,89 @@ impl AccountStore for D1Store {
     async fn mcp_delete(&self, scope: &str, key: &str) -> StoreResult<()> {
         self.run("DELETE FROM mcp_mailbox WHERE scope = ?1 AND key = ?2", &[s(scope), s(key)]).await.map(|_| ())
     }
+
+    async fn set_artist_follow(&self, artist_key: &str, voter_hash: &str, on: bool, now: u64) -> StoreResult<u64> {
+        if on {
+            self.run(
+                "INSERT INTO artist_follows (artist_key, voter_hash, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(artist_key, voter_hash) DO UPDATE SET updated_at = excluded.updated_at",
+                &[s(artist_key), s(voter_hash), n(now)],
+            )
+            .await?;
+        } else {
+            self.run(
+                "DELETE FROM artist_follows WHERE artist_key = ?1 AND voter_hash = ?2",
+                &[s(artist_key), s(voter_hash)],
+            )
+            .await?;
+        }
+        self.artist_follow_count(artist_key).await
+    }
+
+    async fn sync_artist_follows(&self, voter_hash: &str, artist_keys: &[String], now: u64) -> StoreResult<()> {
+        let mut stmts = vec![self.stmt("DELETE FROM artist_follows WHERE voter_hash = ?1", &[s(voter_hash)])?];
+        if !artist_keys.is_empty() {
+            let payload = serde_json::to_string(artist_keys).map_err(|_| StoreError("encode failed".into()))?;
+            stmts.push(self.stmt(
+                "INSERT OR REPLACE INTO artist_follows (artist_key, voter_hash, updated_at)
+                 SELECT value, ?2, ?3 FROM json_each(?1) WHERE value IS NOT NULL AND value != ''",
+                &[s(&payload), s(voter_hash), n(now)],
+            )?);
+        }
+        self.batch(stmts).await.map(|_| ())
+    }
+
+    async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {
+        #[derive(Deserialize)]
+        struct C {
+            c: u64,
+        }
+        Ok(self
+            .first::<C>("SELECT COUNT(*) AS c FROM artist_follows WHERE artist_key = ?1", &[s(artist_key)])
+            .await?
+            .map_or(0, |r| r.c))
+    }
+
+    async fn delete_artist_follows_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
+        self.run("DELETE FROM artist_follows WHERE voter_hash = ?1", &[s(voter_hash)]).await.map(|_| ())
+    }
+
+    async fn unavailable_tracks_lookup(&self, song_keys: &[String]) -> StoreResult<Vec<String>> {
+        if song_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[derive(Deserialize)]
+        struct R {
+            song_key: String,
+        }
+        let payload = serde_json::to_string(song_keys).map_err(|_| StoreError("encode failed".into()))?;
+        let rows = self
+            .all::<R>(
+                "SELECT song_key FROM unavailable_tracks WHERE song_key IN (SELECT value FROM json_each(?1))",
+                &[s(&payload)],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.song_key).collect())
+    }
+
+    async fn set_track_unavailable(&self, song_key: &str, reason: Option<&str>, now: u64) -> StoreResult<()> {
+        self.run(
+            "INSERT INTO unavailable_tracks (song_key, reason, fail_count, updated_at) VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(song_key) DO UPDATE SET
+               reason = COALESCE(excluded.reason, unavailable_tracks.reason),
+               fail_count = unavailable_tracks.fail_count + 1,
+               updated_at = excluded.updated_at",
+            &[s(song_key), reason.map(JsValue::from_str).unwrap_or(JsValue::NULL), n(now)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn clear_track_unavailable(&self, song_key: &str) -> StoreResult<()> {
+        self.run("DELETE FROM unavailable_tracks WHERE song_key = ?1", &[s(song_key)])
+            .await
+            .map(|_| ())
+    }
 }
 
 impl D1Store {

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Privacy · Glyph</title>
+<meta name="description" content="What data Glyph and its server keep, why, and how to delete it. No ads, no tracking.">
+<link rel="canonical" href="https://glyph.my/privacy">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Glyph">
+<meta property="og:title" content="Privacy · Glyph">
+<meta property="og:description" content="What data Glyph keeps, why, and how to delete it. No ads, no tracking.">
+<meta property="og:url" content="https://glyph.my/privacy">
+<meta property="og:image" content="https://glyph.my/og.png">
+<meta name="theme-color" content="#030303">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap">
+<style>
+/*PANEL*/
+/* Privacy: the Settings window with the sections as nav pages, one long page. */
+.notes { padding-top: 6px; max-width: 720px; }
+.notes p, .notes ul { margin: 0 0 10px; }
+.notes ul { padding-left: 18px; }
+.notes li { margin: 0 0 6px; }
+.notes a { text-decoration: underline; text-underline-offset: 2px; }
+.sl { scroll-margin-top: 16px; }
+</style>
+</head>
+<body>
+<canvas class="bgfx" id="glow" aria-hidden="true"></canvas><canvas class="bgfx" id="ascii" aria-hidden="true"></canvas>
+<!--TITLEBAR-->
+
+<div class="win">
+<aside class="nav" id="menu" aria-label="Sections">
+  <div class="mhead"><!--MBACK--><h2>Privacy</h2><span class="sp"></span></div>
+  <div class="list">
+    <div class="gl">Privacy</div>
+    <a class="pg" href="#short" data-close><span class="nm">In short</span></a>
+    <a class="pg" href="#account" data-close><span class="nm">Your account</span></a>
+    <a class="pg" href="#everyone" data-close><span class="nm">Without an account</span></a>
+    <a class="pg" href="#others" data-close><span class="nm">Other services</span></a>
+    <a class="pg" href="#delete" data-close><span class="nm">Keeping and deleting</span></a>
+    <a class="pg" href="#rights" data-close><span class="nm">Your rights</span></a>
+    <a class="pg" href="#contact" data-close><span class="nm">Contact</span></a>
+  </div>
+  <!--MSITE-->
+</aside>
+<main class="content">
+  <h1 class="title">Privacy</h1>
+  <p class="subt">For the Glyph apps (desktop, phone, watch, web player), the Glyph server and glyph.my. Last change: 30 November 2026.</p>
+
+  <div class="sl" id="short">In short</div>
+  <div class="prose notes">
+    <ul>
+      <li>No ads, no tracking, no analytics, no crash reports. We never sell or share your data for ads.</li>
+      <li>An account is optional. Without one, your library stays on your device.</li>
+      <li>With an account, the server keeps only what it needs to sync your devices and keep the service safe.</li>
+      <li>You can delete your account and its data in the app at any time.</li>
+    </ul>
+  </div>
+
+  <div class="sl" id="account">Your account</div>
+  <div class="prose notes">
+    <p>If you make an account, the Glyph server keeps:</p>
+    <ul>
+      <li><strong>Your handle</strong> (user name). We do not ask for your name, email or phone number.</li>
+      <li><strong>How you sign in:</strong> a salted hash of your password, or the public key of your passkey, and a hash of your recovery code. We never see the password itself.</li>
+      <li><strong>Your devices:</strong> the name and type you gave them, the app version, when they were last used and a rough place (region and country, from the network, never GPS). This shows up in Settings so you can spot devices you do not know.</li>
+      <li><strong>Abuse protection:</strong> a salted hash of the last internet address and of a device id per device. They are only used to block accounts that break the rules and cannot be turned back into the address.</li>
+      <li><strong>What you sync:</strong> liked songs, playlists, followed artists, albums, hidden songs, downloads lists and settings, so they are the same on all your devices. They are end-to-end encrypted on your device, so the server only stores data it cannot read. Two exceptions: playlists you show on your public profile must be readable, and while an account has no password, the server keeps a copy of the key so a lost device never loses your library. Set a password and that copy goes away.</li>
+      <li><strong>What you share:</strong> playlist links you create, jam sessions while they run, and your public profile (picture, banner, playlists, recent and top songs) only if you turn it on.</li>
+    </ul>
+  </div>
+
+  <div class="sl" id="everyone">Without an account</div>
+  <div class="prose notes">
+    <p>Search, song lookups, lyrics and recommendations go through the Glyph server. These requests are not tied to a person.</p>
+    <ul>
+      <li><strong>Recommendations</strong> use anonymous taste signals (like which songs you skip) to build mixes and radio. Switch to "Local only" in the app's taste settings and they stay on your device.</li>
+      <li><strong>"Not the right song" reports and artist follows</strong> are counted with a hashed id, so the same person counts once.</li>
+      <li><strong>Rate limits:</strong> to stop abuse, the server counts requests per internet address for a short time and then forgets them.</li>
+    </ul>
+  </div>
+
+  <div class="sl" id="others">Other services</div>
+  <div class="prose notes">
+    <p>Glyph talks to these services. Each of them sees your internet address when your device talks to it directly, and has its own privacy policy.</p>
+    <ul>
+      <li><strong>Cloudflare</strong> runs the Glyph server, glyph.my, docs.glyph.my and status.glyph.my.</li>
+      <li><strong>Music and info sources:</strong> YouTube, SoundCloud, Audius, Jamendo and the Internet Archive for music, Deezer, iTunes, Last.fm and Spotify for song info, LRCLIB for lyrics. Most lookups go through the Glyph server; playing a song may load the audio from the source directly.</li>
+      <li><strong>GitHub</strong> hosts app updates and plugins. The app loads them from GitHub directly, not through the Glyph server.</li>
+      <li><strong>Plugins and themes</strong> are made by other people. They can send data to their own services. Install only plugins you trust.</li>
+      <li><strong>Google Fonts</strong> loads the fonts of this website.</li>
+      <li><strong>Imports</strong> (for example from Last.fm) only run when you start them, with the account you enter.</li>
+    </ul>
+  </div>
+
+  <div class="sl" id="delete">Keeping and deleting</div>
+  <div class="prose notes">
+    <ul>
+      <li>Your account data stays until you delete it. Delete your account in the app under Settings &gt; Account. This removes your account, devices, synced data, profile and shared links from the server.</li>
+      <li>Removing a device signs it out and deletes its sign-in keys.</li>
+      <li>After you delete your account, your handle stays blocked for a short time so nobody can pretend to be you.</li>
+      <li>Cloudflare may keep short technical logs of requests for security.</li>
+    </ul>
+  </div>
+
+  <div class="sl" id="rights">Your rights</div>
+  <div class="prose notes">
+    <p>You can ask what we keep about you, have it corrected or deleted, or object to how it is used. Most of it you can see and delete yourself in the app. For anything else, write to us. If you live in the EU, you can also complain to your data protection authority.</p>
+    <p>Glyph is not made for children under 13, and we do not knowingly keep data about them.</p>
+    <p>If this page changes, the date at the top changes too.</p>
+  </div>
+
+  <div class="sl" id="contact">Contact</div>
+  <div class="prose notes">
+    <p>Glyph is an open source project. Questions about privacy: <a href="mailto:support@glyph.my">support@glyph.my</a>. Security problems: see <a href="/.well-known/security.txt">security.txt</a>.</p>
+  </div>
+<footer class="foot">
+  <span>Glyph · MIT / Apache-2.0</span>
+  <span><a href="/download">Download</a> · <a href="/changelog">What's new</a> · <a href="https://status.glyph.my">Status</a> · <a href="https://x.com/glyph_my" rel="me noopener">X</a></span>
+</footer>
+</main>
+</div>
+
+<script>/*GLOW*/
+/*MENU*/
+(() => {
+  const glow = glyphGlow(document.getElementById("glow"), document.getElementById("ascii"), 44);
+  glow.palette(0x6a2a5e, 0xd291c4, 0xf3d6ec);
+})();
+</script>
+</body>
+</html>

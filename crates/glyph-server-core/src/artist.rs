@@ -13,14 +13,16 @@
 //!   server performs a lightweight 1-request album-list check and incrementally
 //!   fetches tracks only for newly added releases.
 
+use crate::accounts::Accounts;
 use crate::cache::{self, DAY};
 use crate::merge::{normalize_title, plain_words};
 use crate::providers::{self, build_url, fetch_json};
-use crate::traits::{with_timeout, HttpRequest, Services};
+use crate::traits::{with_timeout, HttpRequest, RateDecision, Services};
 use futures::stream::{self, StreamExt};
 use glyph_protocol::{ArtistMetaItem, ArtistsMetaRequest, ArtistsMetaResponse, ExplicitRating, Track};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -68,6 +70,9 @@ pub struct ArtistResponse {
     pub banner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fans: Option<u64>,
+    /// Distinct Glyph listeners currently following this artist (included in `fans`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glyph_fans: Option<u64>,
     #[serde(default)]
     pub verified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -165,7 +170,131 @@ fn meta_key(name: &str) -> String {
 }
 
 fn artist_key(lang: &str, name: &str) -> String {
-    format!("artist:v4:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+    format!("artist:v5:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+}
+
+/// Request body for `POST /v1/artist/follow`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArtistFollowRequest {
+    pub name: String,
+    pub on: bool,
+}
+
+/// Response body for `POST /v1/artist/follow`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArtistFollowResponse {
+    pub glyph_fans: u64,
+}
+
+/// Request body for `POST /v1/artist/follows` (sync the caller's full followed list).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArtistFollowsSyncRequest {
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// Response body for `POST /v1/artist/follows`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArtistFollowsSyncResponse {
+    pub count: usize,
+}
+
+const MAX_FOLLOW_SYNC: usize = 500;
+const FOLLOW_TOGGLES_PER_MIN: u32 = 60;
+const FOLLOW_SYNCS_PER_HOUR: u32 = 12;
+
+/// Privacy-preserving fixed-length hash of a follower identity (`acc:<uid>`, `id:<install>`, `ip:<ip>`).
+pub fn follow_voter_hash(identity: &str) -> String {
+    Sha256::digest(identity.as_bytes())
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Follower hash for a signed-in Glyph account id (used when deleting an account).
+pub fn account_voter_hash(user_id: &str) -> String {
+    follow_voter_hash(&format!("acc:{user_id}"))
+}
+
+fn normalize_follow_artist(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return None;
+    }
+    let key = plain_words(trimmed);
+    (!key.is_empty() && key.len() <= 160).then_some(key)
+}
+
+/// Combines external audience numbers across providers without double-counting overlapping
+/// listeners, picking the strongest real signal (Spotify monthly listeners/followers,
+/// YouTube Music audience/subscribers, YouTube subscribers, SoundCloud/Audius followers,
+/// Last.fm listeners, Deezer fans).
+pub(crate) fn combine_external_fans(candidates: &[Option<u64>]) -> Option<u64> {
+    candidates.iter().copied().flatten().filter(|&n| n > 0).max()
+}
+
+fn apply_glyph_fans(resp: &mut ArtistResponse, glyph_fans: u64) {
+    let total = resp.fans.unwrap_or(0).saturating_add(glyph_fans);
+    resp.fans = (total > 0).then_some(total);
+    resp.glyph_fans = (glyph_fans > 0).then_some(glyph_fans);
+}
+
+async fn live_glyph_fans(accounts: Option<&Accounts>, name: &str) -> u64 {
+    let Some(acc) = accounts else { return 0 };
+    let Some(key) = normalize_follow_artist(name) else { return 0 };
+    acc.store.artist_follow_count(&key).await.unwrap_or(0)
+}
+
+/// `POST /v1/artist/follow`: record or remove a Glyph follow for one artist.
+pub async fn set_follow(
+    svc: &Services,
+    accounts: Option<&Accounts>,
+    voter_identity: &str,
+    req: ArtistFollowRequest,
+) -> Result<ArtistFollowResponse, crate::ApiErr> {
+    let Some(artist_key) = normalize_follow_artist(&req.name) else {
+        return Err(crate::ApiErr::bad_request("invalid artist name"));
+    };
+    let vh = follow_voter_hash(voter_identity);
+    if let RateDecision::Limited { retry_after_s } = svc.limiter.check(&format!("artist-follow:{vh}"), FOLLOW_TOGGLES_PER_MIN, 60).await {
+        return Err(crate::ApiErr::rate_limited(retry_after_s));
+    }
+    let glyph_fans = match accounts {
+        Some(acc) => acc
+            .store
+            .set_artist_follow(&artist_key, &vh, req.on, svc.rt.now_ms())
+            .await
+            .unwrap_or(0),
+        None => 0,
+    };
+    Ok(ArtistFollowResponse { glyph_fans })
+}
+
+/// `POST /v1/artist/follows`: replace the caller's counted Glyph followed artists.
+pub async fn sync_follows(
+    svc: &Services,
+    accounts: Option<&Accounts>,
+    voter_identity: &str,
+    req: ArtistFollowsSyncRequest,
+) -> Result<ArtistFollowsSyncResponse, crate::ApiErr> {
+    let vh = follow_voter_hash(voter_identity);
+    if let RateDecision::Limited { retry_after_s } = svc.limiter.check(&format!("artist-follows-sync:{vh}"), FOLLOW_SYNCS_PER_HOUR, 3600).await {
+        return Err(crate::ApiErr::rate_limited(retry_after_s));
+    }
+    let mut seen = HashSet::new();
+    let keys: Vec<String> = req
+        .names
+        .iter()
+        .filter_map(|n| normalize_follow_artist(n))
+        .filter(|k| seen.insert(k.clone()))
+        .take(MAX_FOLLOW_SYNC)
+        .collect();
+    let count = keys.len();
+    if let Some(acc) = accounts {
+        let _ = acc.store.sync_artist_follows(&vh, &keys, svc.rt.now_ms()).await;
+    }
+    Ok(ArtistFollowsSyncResponse { count })
 }
 
 /// MD5 of empty input — Deezer serves its generic grey placeholder under this hash.
@@ -613,9 +742,20 @@ async fn lookup_wikipedia_in(svc: &Services, name: &str, lang: &str) -> Option<W
     None
 }
 
-/// Lookup full artist metadata and catalog, checking `Services::cache` first and
-/// performing server-side incremental new-release updates automatically.
+/// Lookup full artist metadata and catalog (without Glyph follow overlay; tests/legacy callers).
 pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<ArtistResponse, crate::ApiErr> {
+    lookup_with_follows(svc, None, name, lang).await
+}
+
+/// Lookup full artist metadata and catalog, checking `Services::cache` first,
+/// performing server-side incremental new-release updates automatically, and
+/// overlaying live Glyph follower counts on top of cached external audience stats.
+pub async fn lookup_with_follows(
+    svc: &Arc<Services>,
+    accounts: Option<&Accounts>,
+    name: &str,
+    lang: &str,
+) -> Result<ArtistResponse, crate::ApiErr> {
     let name = name.trim();
     if name.is_empty() {
         return Err(crate::ApiErr::bad_request("name is required"));
@@ -695,14 +835,18 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
         if dirty {
             cache::put_json(&*svc.cache, &key, &cached, ARTIST_TTL).await;
         }
-        return Ok(cached.response);
+        let mut resp = cached.response;
+        let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
+        apply_glyph_fans(&mut resp, glyph_fans);
+        return Ok(resp);
     }
 
-    // Cold cache: fetch Deezer profile, Wikipedia bio, and service-level verification in parallel.
+    // Cold cache: fetch Deezer profile, Wikipedia bio, audience signals, and service-level verification in parallel.
     let dz_fut = lookup_deezer(svc, name);
     let wiki_fut = lookup_wikipedia(svc, name, lang);
     let itunes_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::itunes::lookup_artist(svc, name));
     let audius_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::audius::lookup_artist(svc, name));
+    let ytm_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_music_artist(svc, name));
     let sc_fut = async {
         if svc.config.provider_enabled(glyph_protocol::ProviderId::SoundCloud) {
             with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::soundcloud::lookup_artist(svc, name))
@@ -721,24 +865,49 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
             None
         }
     };
-    let (dz_res, wiki, itunes_res, audius_res, sc_res, sp_res) =
-        futures::join!(dz_fut, wiki_fut, itunes_fut, audius_fut, sc_fut, sp_fut);
+    let lfm_fut = async {
+        if svc.config.provider_enabled(glyph_protocol::ProviderId::LastFm) {
+            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::lastfm::artist_listeners(svc, name))
+                .await
+                .and_then(Result::ok)
+                .flatten()
+        } else {
+            None
+        }
+    };
+    let (dz_res, wiki, itunes_res, audius_res, ytm_res, sc_res, sp_res, lfm_listeners) =
+        futures::join!(dz_fut, wiki_fut, itunes_fut, audius_fut, ytm_fut, sc_fut, sp_fut, lfm_fut);
 
     let dz = dz_res.as_ref().ok().and_then(|o| o.as_ref());
     let itunes = itunes_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let audius = audius_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
+    let ytm = ytm_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let sc = sc_res.as_ref().and_then(|o| o.as_ref());
     let sp = sp_res.as_ref().and_then(|o| o.as_ref());
 
-    // Fetch Deezer top songs, related artists, and complete release list in parallel.
-    let (mut top, related_raw, mut releases) = match dz.and_then(|f| f.id) {
-        Some(id) => futures::join!(
-            fetch_deezer_top(svc, id),
-            fetch_deezer_related(svc, id),
-            fetch_deezer_albums(svc, id, MAX_ALBUM_PAGES),
-        ),
-        None => (Vec::new(), Vec::new(), Vec::new()),
+    // Fetch Deezer top songs, related artists, complete release list, and (when Spotify matched)
+    // Spotify monthly listeners in parallel.
+    let sp_monthly_fut = async {
+        match sp.and_then(|s| s.url.as_deref()) {
+            Some(url) => with_timeout(&*svc.rt, 2_500, providers::spotify::fetch_monthly_listeners(svc, url))
+                .await
+                .flatten(),
+            None => None,
+        }
     };
+    let ((mut top, related_raw, mut releases), sp_monthly) = futures::join!(
+        async {
+            match dz.and_then(|f| f.id) {
+                Some(id) => futures::join!(
+                    fetch_deezer_top(svc, id),
+                    fetch_deezer_related(svc, id),
+                    fetch_deezer_albums(svc, id, MAX_ALBUM_PAGES),
+                ),
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            }
+        },
+        sp_monthly_fut,
+    );
 
     // Index the artist's discography into `top` so we have real song counts & complete tracks.
     let known_release_ids: Vec<String> = releases.iter().map(|r| r.id.clone()).collect();
@@ -798,7 +967,7 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
     let sc_banner = sc.and_then(|s| s.banner.clone());
     let audius_photo = audius.and_then(|a| a.photo.clone());
     let audius_banner = audius.and_then(|a| a.banner.clone());
-    let fans = dz.and_then(|f| f.fans);
+    let dz_fans = dz.and_then(|f| f.fans);
     let dz_link = dz.and_then(|f| f.link.clone());
 
     let (bio, wiki_url, wiki_orig, wiki_thumb) = match wiki {
@@ -828,6 +997,20 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
     };
     let yt_photo = yt_artist.as_ref().and_then(|y| y.photo.clone());
     let yt_banner = yt_artist.as_ref().and_then(|y| y.banner.clone());
+    let yt_subscribers = yt_artist.as_ref().and_then(|y| y.subscribers);
+
+    // Combine external audience across all matched services (best/strongest count so a tiny
+    // Deezer count like 5 never hides thousands of Spotify / YouTube Music / SoundCloud fans).
+    let fans = combine_external_fans(&[
+        sp_monthly,
+        sp.and_then(|s| s.followers),
+        ytm.and_then(|y| y.audience),
+        yt_subscribers,
+        sc.and_then(|s| s.followers),
+        lfm_listeners,
+        dz_fans,
+        audius.and_then(|a| a.followers),
+    ]);
 
     // Priority: Spotify -> real Deezer -> YouTube -> SoundCloud -> Audius -> Wikipedia.
     // Song covers are never returned here; clients fall back to a song cover only as last resort.
@@ -889,13 +1072,14 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
     let is_empty = bio.is_none() && photo.is_none() && fans.is_none() && top.is_empty() && releases.is_empty();
     let ttl = if is_empty { NOT_FOUND_TTL } else { ARTIST_TTL };
 
-    let resp = ArtistResponse {
+    let mut resp = ArtistResponse {
         name: canonical_name.clone(),
         bio,
         url,
         photo: photo.clone(),
         banner,
         fans,
+        glyph_fans: None,
         verified,
         tags,
         similar,
@@ -924,6 +1108,8 @@ pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<Artis
         cache::put_json(&*svc.cache, &meta_key(name), &meta, ARTIST_META_TTL).await;
     }
 
+    let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
+    apply_glyph_fans(&mut resp, glyph_fans);
     Ok(resp)
 }
 
@@ -1290,5 +1476,82 @@ mod tests {
         let res = block_on(lookup(&h.svc, "NTLXSQ?", "en")).unwrap();
         assert_eq!(res.photo.as_deref(), Some("https://yt3.ggpht.com/ntlxsq=s900-c"));
         assert_eq!(res.banner.as_deref(), Some("https://yt3.ggpht.com/ntlxsq-ban=w2560"));
+    }
+
+    #[test]
+    fn prefers_stronger_external_audience_over_tiny_deezer_count_and_adds_glyph_follows() {
+        use crate::accounts::{store::MemStore, Accounts, Entropy};
+        struct DummyRng;
+        impl Entropy for DummyRng {
+            fn fill(&self, dst: &mut [u8]) {
+                dst.fill(7);
+            }
+        }
+        let h = harness(all_secrets());
+        let acc = Accounts {
+            store: Arc::new(MemStore::default()),
+            blobs: None,
+            cache_blobs: None,
+            entropy: Arc::new(DummyRng),
+            origin: "https://glyph.test".into(),
+            extra_origins: Vec::new(),
+            rp_id: None,
+            push: None,
+        };
+        h.http.on("accounts.spotify.com/api/token", 200, r#"{"access_token":"T","expires_in":3600}"#);
+        h.http.on("secure.soundcloud.com/oauth/token", 200, r#"{"access_token":"SC","expires_in":3600}"#);
+        h.http.on(
+            "api.deezer.com/search/artist",
+            200,
+            r#"{"data":[{"id":77,"name":"Small Star","picture_xl":"https://dz/ss.jpg","nb_fan":5,"nb_album":2}]}"#,
+        );
+        h.http.on("api.deezer.com/artist/77/top", 200, r#"{"data":[]}"#);
+        h.http.on("api.deezer.com/artist/77/related", 200, r#"{"data":[]}"#);
+        h.http.on("api.deezer.com/artist/77/albums", 200, r#"{"data":[]}"#);
+        h.http.on(
+            "api.spotify.com/v1/search",
+            200,
+            r#"{"artists":{"items":[{"name":"Small Star","genres":["indie"],"images":[{"url":"https://sp/ss.jpg","width":640}],"followers":{"total":620},"external_urls":{"spotify":"https://open.spotify.com/artist/abc123"}}]}}"#,
+        );
+        h.http.on(
+            "open.spotify.com/artist/abc123",
+            200,
+            r#"<meta name="description" content="Listen to Small Star on Spotify. Artist · 2.5K monthly listeners."/><div data-testid="monthly-listeners-label">2,540 monthly listeners</div>"#,
+        );
+        h.http.on("api.soundcloud.com/users", 200, r#"[{"username":"Small Star","followers_count":310}]"#);
+        h.http.on("en.wikipedia.org/w/api.php", 200, r#"{"query":{"search":[]}}"#);
+        h.http.on("itunes.apple.com/search", 200, r#"{"results":[]}"#);
+        h.http.on("audius.co/v1/users/search", 200, r#"{"data":[]}"#);
+        h.http.on("music.youtube.com/youtubei/v1/search", 200, r#"{"contents":{}}"#);
+        h.http.on("ws.audioscrobbler.com", 200, r#"{"artist":{"name":"Small Star","stats":{"listeners":"410"}}}"#);
+
+        // Cold lookup: Deezer has 5, Spotify has 2,540 monthly listeners -> returns 2,540.
+        let r1 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
+        assert_eq!(r1.fans, Some(2_540));
+        assert_eq!(r1.glyph_fans, None);
+
+        // Two distinct Glyph users follow Small Star (duplicate from user 1 stays 1).
+        let f1 = block_on(set_follow(&h.svc, Some(&acc), "acc:u1", ArtistFollowRequest { name: "Small Star".into(), on: true })).unwrap();
+        assert_eq!(f1.glyph_fans, 1);
+        let f1_dup = block_on(set_follow(&h.svc, Some(&acc), "acc:u1", ArtistFollowRequest { name: "Small Star".into(), on: true })).unwrap();
+        assert_eq!(f1_dup.glyph_fans, 1);
+        let f2 = block_on(set_follow(&h.svc, Some(&acc), "id:guest2", ArtistFollowRequest { name: "small star".into(), on: true })).unwrap();
+        assert_eq!(f2.glyph_fans, 2);
+
+        // Cached lookup immediately overlays +2 Glyph fans without refetching or double-counting.
+        let r2 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
+        assert_eq!(r2.fans, Some(2_542));
+        assert_eq!(r2.glyph_fans, Some(2));
+        let r3 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
+        assert_eq!(r3.fans, Some(2_542));
+        assert_eq!(r3.glyph_fans, Some(2));
+        assert_eq!(h.http.call_count("api.deezer.com/search/artist"), 1);
+
+        // Batch sync replaces user 1's list (removing Small Star) -> count drops to 1.
+        let sync = block_on(sync_follows(&h.svc, Some(&acc), "acc:u1", ArtistFollowsSyncRequest { names: vec!["Daft Punk".into()] })).unwrap();
+        assert_eq!(sync.count, 1);
+        let r4 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
+        assert_eq!(r4.fans, Some(2_541));
+        assert_eq!(r4.glyph_fans, Some(1));
     }
 }
