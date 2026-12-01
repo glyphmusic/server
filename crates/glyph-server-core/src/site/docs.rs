@@ -124,14 +124,16 @@ pub async fn handle(svc: &Services, req: &Request) -> Response {
         if let Some(body) = svc.cache.get(&key).await {
             return text_response(200, ctype, cache, body);
         }
-        let pages = all_pages(svc, &rev, rev_ok, &nav).await;
+        let (pages, complete) = all_pages(svc, &rev, rev_ok, &nav).await;
         let body = match slug {
             "search.json" => search_index(&pages, base, &rev),
             "llms.txt" => llms_txt(&pages, &nav, &origin),
             _ => llms_full(&pages, &origin),
         }
         .into_bytes();
-        svc.cache.put(&key, body.clone(), ttl).await;
+        if complete && !pages.is_empty() {
+            svc.cache.put(&key, body.clone(), ttl).await;
+        }
         return text_response(200, ctype, cache, body);
     }
     if raw.is_some() {
@@ -195,7 +197,7 @@ async fn head_commit(svc: &Services) -> Option<String> {
         return String::from_utf8(v).ok();
     }
     let url = format!("https://github.com/{REPO}.git/info/refs?service=git-upload-pack");
-    let r = svc.http.send(HttpRequest::get(url).header("user-agent", "glyph-server")).await.ok()?;
+    let r = crate::traits::with_timeout(&*svc.rt, 8_000, svc.http.send(HttpRequest::get(url).header("user-agent", "glyph-server"))).await?.ok()?;
     if r.status != 200 {
         return None;
     }
@@ -231,15 +233,15 @@ async fn fetch(svc: &Services, rev: &str, file: &str, pinned: bool) -> Fetched {
     }
     let url = format!("https://raw.githubusercontent.com/{REPO}/{rev}/{file}");
     let ttl = if pinned { FILE_TTL_S } else { REF_TTL_S };
-    match svc.http.send(HttpRequest::get(url).header("user-agent", "glyph-server")).await {
-        Ok(r) if r.status == 200 && r.body.len() <= MAX_FILE => {
+    match crate::traits::with_timeout(&*svc.rt, 8_000, svc.http.send(HttpRequest::get(url).header("user-agent", "glyph-server"))).await {
+        Some(Ok(r)) if r.status == 200 && r.body.len() <= MAX_FILE => {
             let mut v = Vec::with_capacity(r.body.len() + 1);
             v.push(b'1');
             v.extend_from_slice(&r.body);
             svc.cache.put(&key, v, ttl).await;
             Fetched::Found(r.body)
         }
-        Ok(r) if r.status == 404 => {
+        Some(Ok(r)) if r.status == 404 => {
             svc.cache.put(&key, b"0".to_vec(), ttl).await;
             Fetched::Missing
         }
@@ -610,8 +612,9 @@ impl Nav {
 
 // ------------------------------------------------------------------ search and LLMs
 
-/// Every page in the navigation, `(file, markdown)`, in navigation order.
-async fn all_pages(svc: &Services, rev: &str, pinned: bool, nav: &Nav) -> Vec<(String, String)> {
+/// Every page in the navigation, `(file, markdown)`, in navigation order,
+/// plus `true` when no page failed to fetch (safe to cache).
+async fn all_pages(svc: &Services, rev: &str, pinned: bool, nav: &Nav) -> (Vec<(String, String)>, bool) {
     let mut files: Vec<String> = Vec::new();
     for (_, _, f) in nav.items() {
         if !files.iter().any(|x| x == f) {
@@ -622,14 +625,16 @@ async fn all_pages(svc: &Services, rev: &str, pinned: bool, nav: &Nav) -> Vec<(S
         files.push("README.md".into());
     }
     let got = futures::future::join_all(files.iter().map(|f| fetch(svc, rev, f, pinned))).await;
-    files
-        .into_iter()
-        .zip(got)
-        .filter_map(|(f, r)| match r {
-            Fetched::Found(b) => Some((f, String::from_utf8_lossy(&b).replace("\r\n", "\n"))),
-            _ => None,
-        })
-        .collect()
+    let mut complete = true;
+    let mut pages = Vec::with_capacity(files.len());
+    for (f, r) in files.into_iter().zip(got) {
+        match r {
+            Fetched::Found(b) => pages.push((f, String::from_utf8_lossy(&b).replace("\r\n", "\n"))),
+            Fetched::Missing => {}
+            Fetched::Failed => complete = false,
+        }
+    }
+    (pages, complete)
 }
 
 /// The Markdown without GitBook syntax: hints become quotes, tabs bold
@@ -705,15 +710,39 @@ fn plain_text(md: &str) -> String {
         }
         s.push_str(rest);
         let mut clean = String::with_capacity(s.len());
-        let mut in_tag = false;
-        for c in s.chars() {
-            match c {
-                '<' => in_tag = true,
-                '>' if in_tag => in_tag = false,
-                _ if in_tag => {}
+        let bytes = s.as_bytes();
+        let mut idx = 0usize;
+        while idx < s.len() {
+            let rest_s = &s[idx..];
+            if bytes[idx] == b'<' {
+                // Only strip actual HTML tags (`<tag ...>` or `</tag>`), never placeholders like `<server>/mcp` or `a < b`.
+                if let Some(close) = rest_s[1..].find('>') {
+                    let inside = &rest_s[1..1 + close];
+                    let is_html_tag = close > 0
+                        && close <= 64
+                        && !inside.contains('<')
+                        && inside
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/' || *b == b'!')
+                        && inside
+                            .split_whitespace()
+                            .next()
+                            .map(|t| t.trim_start_matches('/'))
+                            .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "a" | "b" | "br" | "code" | "details" | "div" | "em" | "h1" | "h2" | "h3" | "h4" | "hr" | "i" | "img" | "kbd" | "li" | "mark" | "ol" | "p" | "pre" | "span" | "strong" | "sub" | "summary" | "sup" | "table" | "tbody" | "td" | "th" | "thead" | "tr" | "ul"));
+                    if is_html_tag {
+                        clean.push(' ');
+                        idx += close + 2;
+                        continue;
+                    }
+                }
+            }
+            let ch = rest_s.chars().next().unwrap();
+            match ch {
                 '#' | '*' | '>' | '|' | '`' | '[' | ']' => clean.push(' '),
                 c => clean.push(c),
             }
+            idx += ch.len_utf8();
         }
         for w in clean.split_whitespace() {
             if !w.chars().all(|c| c == '-') {

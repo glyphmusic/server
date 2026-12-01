@@ -9,6 +9,9 @@ impl Accounts {
         if mcp::owns(path) {
             return self.mcp_route(svc, req, path).await;
         }
+        if plugins::owns(path) {
+            return self.plugin_route(svc, req, path).await;
+        }
         if jam::owns(path) {
             return self.jam_route(svc, req, path).await;
         }

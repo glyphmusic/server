@@ -8,6 +8,7 @@
 
 pub mod jam;
 pub mod mcp;
+pub mod plugins;
 pub mod profile;
 pub mod playback;
 pub mod store;
@@ -83,7 +84,13 @@ pub struct Accounts {
 
 /// Largest request body a route accepts (hosts cap uploads with this).
 pub fn max_body_bytes(path: &str) -> Option<usize> {
-    if path.starts_with("/v1/devices/playback/") {
+    if path == "/mcp" {
+        Some(8 * 1024 * 1024)
+    } else if path == "/v1/mcp/result" {
+        Some(2 * 1024 * 1024)
+    } else if let Some(n) = plugins::max_body_bytes(path) {
+        Some(n)
+    } else if path.starts_with("/v1/devices/playback/") {
         Some(256 * 1024)
     } else if path == "/v1/sync/push" {
         Some(MAX_PUSH_BYTES)
@@ -103,6 +110,7 @@ pub fn max_body_bytes(path: &str) -> Option<usize> {
 /// Paths owned by this module.
 pub fn owns(path: &str) -> bool {
     mcp::owns(path)
+        || plugins::owns(path)
         || jam::owns(path)
         || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/"]
             .iter()

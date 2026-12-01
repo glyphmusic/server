@@ -82,7 +82,7 @@ pub async fn search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
                 i.user.as_ref().map(|u| u.username.as_str()).unwrap_or(""),
             );
             t.duration_ms = i.duration;
-            t.cover_url = i.artwork_url;
+            t.cover_url = i.artwork_url.map(|u| glyph_protocol::images::high_quality_url(&u));
             t.permalink = i.permalink_url;
             t.isrc = i.isrc.filter(|s| !s.is_empty());
             let pb = playback(&t.id);

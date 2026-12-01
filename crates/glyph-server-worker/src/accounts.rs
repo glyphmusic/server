@@ -330,6 +330,10 @@ impl AccountStore for D1Store {
 
     async fn delete_user(&self, user_id: &str, hold_until: u64) -> StoreResult<()> {
         let id = s(user_id);
+        let sess_scope = s(&format!("mcp_sess:{user_id}"));
+        let plugin_scope = s(&format!("plugins:{user_id}"));
+        let plugin_blob_scope = s(&format!("plugin_blob:{user_id}"));
+        let playback_scope = s(&format!("playback:{user_id}"));
         self.batch(vec![
             self.stmt("INSERT OR REPLACE INTO handle_holds (handle, until) SELECT handle, ?2 FROM users WHERE id = ?1", &[id.clone(), n(hold_until)])?,
             self.stmt("DELETE FROM passkeys WHERE user_id = ?1", &[id.clone()])?,
@@ -338,6 +342,8 @@ impl AccountStore for D1Store {
             self.stmt("DELETE FROM logins WHERE user_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM shares WHERE owner_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM profiles WHERE user_id = ?1", &[id.clone()])?,
+            self.stmt("DELETE FROM mcp_mailbox WHERE scope IN (?1, ?2, ?3, ?4, ?5)", &[id.clone(), sess_scope, plugin_scope, plugin_blob_scope, playback_scope])?,
+            self.stmt("DELETE FROM mcp_mailbox WHERE scope = '_mcp_access' AND key = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM users WHERE id = ?1", &[id])?,
         ])
         .await
@@ -812,18 +818,34 @@ impl AccountStore for D1Store {
             key: String,
             value: String,
         }
-        // Read and delete in one batch so two pulls never get the same call;
-        // expired rows of the scope go at the same time.
-        let like = format!("{}%", prefix.replace('%', "").replace('_', "\\_"));
+        // Exclusive upper bound for an indexed PRIMARY KEY (scope, key) range scan.
+        let upper = format!("{prefix}\u{10FFFF}");
+        // Read-first check: when empty (99% of long-poll ticks), return immediately
+        // with ZERO D1 writes and ZERO storage reservations!
+        let peek: Vec<Row> = self
+            .all::<Row>(
+                "SELECT key, value FROM mcp_mailbox WHERE scope = ?1 AND key >= ?2 AND key < ?3 AND expires > ?4 LIMIT 1",
+                &[s(scope), s(prefix), s(&upper), n(now)],
+            )
+            .await?;
+        if peek.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Atomic SELECT + DELETE batch (no storage::guarded since DELETE shrinks DB).
         let r = self
+            .db
             .batch(vec![
                 self.stmt(
-                    "SELECT key, value FROM mcp_mailbox WHERE scope = ?1 AND key LIKE ?2 ESCAPE '\\' AND expires > ?3",
-                    &[s(scope), s(&like), n(now)],
+                    "SELECT key, value FROM mcp_mailbox WHERE scope = ?1 AND key >= ?2 AND key < ?3 AND expires > ?4",
+                    &[s(scope), s(prefix), s(&upper), n(now)],
                 )?,
-                self.stmt("DELETE FROM mcp_mailbox WHERE scope = ?1 AND (key LIKE ?2 ESCAPE '\\' OR expires <= ?3)", &[s(scope), s(&like), n(now)])?,
+                self.stmt(
+                    "DELETE FROM mcp_mailbox WHERE scope = ?1 AND key >= ?2 AND key < ?3",
+                    &[s(scope), s(prefix), s(&upper)],
+                )?,
             ])
-            .await?;
+            .await
+            .map_err(err)?;
         let rows: Vec<Row> = r.first().map(|x| x.results::<Row>().unwrap_or_default()).unwrap_or_default();
         Ok(rows.into_iter().map(|r| (r.key, r.value)).collect())
     }
@@ -831,7 +853,16 @@ impl AccountStore for D1Store {
     async fn mcp_list(&self, scope: &str, prefix: &str, now: u64) -> StoreResult<Vec<(String, String)>> {
         #[derive(Deserialize)]
         struct Row { key: String, value: String }
-        Ok(self.all::<Row>("SELECT key, value FROM mcp_mailbox WHERE scope = ?1 AND substr(key, 1, length(?2)) = ?2 AND expires > ?3 ORDER BY key LIMIT 100", &[s(scope), s(prefix), n(now)]).await?.into_iter().map(|r| (r.key, r.value)).collect())
+        let upper = format!("{prefix}\u{10FFFF}");
+        Ok(self
+            .all::<Row>(
+                "SELECT key, value FROM mcp_mailbox WHERE scope = ?1 AND key >= ?2 AND key < ?3 AND expires > ?4 ORDER BY key LIMIT 250",
+                &[s(scope), s(prefix), s(&upper), n(now)],
+            )
+            .await?
+            .into_iter()
+            .map(|r| (r.key, r.value))
+            .collect())
     }
 
     async fn mcp_delete(&self, scope: &str, key: &str) -> StoreResult<()> {

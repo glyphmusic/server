@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.0 - 2026-12-01
+
+### Added
+
+- **Synced plugins & offline AI plugin delivery (`/v1/plugins/sync/*`, `/v1/sync/plugins/{sha256}`)**: syncs installed plugins and packed `.zip` blobs (in R2, counted toward the account storage quota) across all signed-in devices, and executes plugin MCP tools on the server so AI assistants can install plugins even when devices are offline. No migration needed.
+- **Progressive image variants**: uses the shared `images` protocol module for provider cover and artist image sizing.
+
+### Changed
+
+- **Docs MCP & protocol/changelog snapshots**: expanded docs MCP handling, updated `release-protocol` to `0.15.0` and refreshed embedded desktop (`0.15.0`) and server (`0.13.0`) changelogs.
+
 ## 0.12.11 - 2026-11-30
 
 ### Changed

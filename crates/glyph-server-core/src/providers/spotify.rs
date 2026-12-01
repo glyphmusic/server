@@ -62,7 +62,11 @@ pub(crate) fn to_track(t: SpTrack) -> Option<Track> {
     out.duration_ms = t.duration_ms;
     if let Some(a) = t.album {
         out.album = a.name;
-        out.cover_url = a.images.into_iter().next().map(|i| i.url);
+        out.cover_url = a
+            .images
+            .into_iter()
+            .max_by_key(|i| i.width.unwrap_or(0))
+            .map(|i| glyph_protocol::images::high_quality_url(&i.url));
     }
     out.isrc = t.external_ids.and_then(|e| e.isrc);
     out.permalink = t.external_urls.and_then(|u| u.spotify);

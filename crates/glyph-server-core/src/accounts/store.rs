@@ -450,6 +450,18 @@ impl AccountStore for MemStore {
         m.logins.retain(|_, l| l.user_id.as_deref() != Some(user_id));
         m.shares.retain(|_, s| s.owner_id != user_id);
         m.profiles.remove(user_id);
+        let sess_scope = format!("mcp_sess:{user_id}");
+        let plugin_scope = format!("plugins:{user_id}");
+        let blob_scope = format!("plugin_blob:{user_id}");
+        let playback_scope = format!("playback:{user_id}");
+        m.mailbox.retain(|(sc, k), _| {
+            sc != user_id
+                && sc != &sess_scope
+                && sc != &plugin_scope
+                && sc != &blob_scope
+                && sc != &playback_scope
+                && !(sc == "_mcp_access" && k == user_id)
+        });
         Ok(())
     }
     async fn passkey(&self, cred_id: &str) -> StoreResult<Option<Passkey>> {

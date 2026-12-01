@@ -72,7 +72,10 @@ pub async fn search_page(svc: &Services, q: &str, page: usize) -> PResult<Vec<Ca
         .map(|i| {
             let mut t = new_track(&i.id, ProviderId::Audius, &i.title, &i.user.name);
             t.duration_ms = i.duration.map(|s| s * 1000);
-            t.cover_url = i.artwork.and_then(|a| a.medium.or(a.small));
+            t.cover_url = i
+                .artwork
+                .and_then(|a| a.large.or(a.medium).or(a.small))
+                .map(|u| glyph_protocol::images::high_quality_url(&u));
             t.permalink = i.permalink.map(|p| format!("https://audius.co{p}"));
             t.isrc = i.isrc.filter(|s| !s.is_empty());
             let pb = playback(svc, &t.id);

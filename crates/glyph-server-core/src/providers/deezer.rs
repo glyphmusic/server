@@ -53,7 +53,11 @@ pub(crate) fn to_candidate(t: DzTrack) -> Candidate {
     }
     if let Some(a) = t.album {
         out.album = a.title;
-        out.cover_url = a.cover_big.or(a.cover_xl).or(a.cover_medium);
+        out.cover_url = a
+            .cover_xl
+            .or(a.cover_big)
+            .or(a.cover_medium)
+            .map(|u| glyph_protocol::images::high_quality_url(&u));
     }
     let pb = t
         .preview

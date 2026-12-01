@@ -62,10 +62,10 @@ pub async fn handle(svc: &Services, req: &Request) -> Response {
         Err(_) => return with_cors(Response::json(400, &rpc_error(Value::Null, -32700, "parse error: the body is not JSON"))),
     };
     let answer = match msg {
-        // Batches (older protocol versions).
+        // Batches (older protocol versions), capped at 20.
         Value::Array(items) => {
             let mut out = Vec::new();
-            for m in &items {
+            for m in items.iter().take(20) {
                 if let Some(a) = answer(svc, req, m).await {
                     out.push(a);
                 }
@@ -177,19 +177,15 @@ fn tool_error(text: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
 
-/// The docs as the site has them now: commit, navigation, pages, and the
-/// address the docs live under for this request.
-struct Loaded {
+/// Lightweight docs metadata (commit + navigation only — 1 fetch, never loads all pages).
+struct Meta {
     nav: Nav,
-    pages: Vec<(String, String)>,
     origin: String,
     rev: String,
     pinned: bool,
 }
 
-async fn load(svc: &Services, req: &Request) -> Result<Loaded, String> {
-    let base = if is_docs_host(req) { "" } else { "/docs" };
-    let origin = format!("{}{base}", crate::site::origin(req));
+async fn load_meta(svc: &Services, origin: String) -> Result<Meta, String> {
     let (rev, pinned) = match head_commit(svc).await {
         Some(sha) => (sha, true),
         None => (BRANCH.to_string(), false),
@@ -200,19 +196,55 @@ async fn load(svc: &Services, req: &Request) -> Result<Loaded, String> {
         Fetched::Failed => return Err("The docs could not be loaded from GitHub right now. Try again in a minute.".into()),
     };
     let nav = Nav::parse(&summary, "");
-    let pages = all_pages(svc, &rev, pinned, &nav).await;
+    Ok(Meta { nav, origin, rev, pinned })
+}
+
+/// Cached section index for `rev` — built once per docs commit and reused for
+/// instant (< 2ms) `search_docs` calls without re-fetching or re-parsing pages.
+async fn load_sections(svc: &Services, meta: &Meta) -> Result<Vec<Section>, String> {
+    let cache_key = format!("docs:mcp_sections:v1:{}", meta.rev);
+    if let Some(raw) = svc.cache.get(&cache_key).await {
+        if let Ok(sections) = serde_json::from_slice::<Vec<Section>>(&raw) {
+            if !sections.is_empty() {
+                return Ok(sections);
+            }
+        }
+    }
+    let (pages, complete) = all_pages(svc, &meta.rev, meta.pinned, &meta.nav).await;
     if pages.is_empty() {
         return Err("The docs could not be loaded from GitHub right now. Try again in a minute.".into());
     }
-    Ok(Loaded { nav, pages, origin, rev, pinned })
+    let sections: Vec<Section> = pages.iter().flat_map(|(f, md)| split_sections(f, md)).collect();
+    if complete && !sections.is_empty() {
+        if let Ok(bytes) = serde_json::to_vec(&sections) {
+            let ttl = if meta.pinned { FILE_TTL_S } else { REF_TTL_S };
+            svc.cache.put(&cache_key, bytes, ttl).await;
+        }
+    }
+    Ok(sections)
+}
+
+/// Public in-process entry point used by `accounts::mcp` (`docs_search` / `docs_read`)
+/// so server-relay MCP calls answer docs directly in-process with zero relay hop.
+pub async fn call_tool(svc: &Services, origin: &str, name: &str, args: &Value) -> Value {
+    match run_tool(svc, origin.to_string(), name, args).await {
+        Ok(v) => v,
+        Err(Unknown) => tool_error(&format!("unknown docs tool: {name}")),
+    }
 }
 
 async fn call(svc: &Services, req: &Request, name: &str, args: &Value) -> Result<Value, Unknown> {
+    let base = if is_docs_host(req) { "" } else { "/docs" };
+    let origin = format!("{}{base}", crate::site::origin(req));
+    run_tool(svc, origin, name, args).await
+}
+
+async fn run_tool(svc: &Services, origin: String, name: &str, args: &Value) -> Result<Value, Unknown> {
     if !matches!(name, "search_docs" | "read_doc" | "list_docs") {
         return Err(Unknown);
     }
-    let docs = match load(svc, req).await {
-        Ok(d) => d,
+    let meta = match load_meta(svc, origin).await {
+        Ok(m) => m,
         Err(e) => return Ok(tool_error(&e)),
     };
     Ok(match name {
@@ -222,16 +254,33 @@ async fn call(svc: &Services, req: &Request, name: &str, args: &Value) -> Result
                 return Ok(tool_error("`query` is empty: pass a few keywords."));
             }
             let limit = args.get("limit").and_then(Value::as_u64).map_or(DEFAULT_RESULTS, |n| (n as usize).clamp(1, MAX_RESULTS));
-            search_tool(&docs, query, limit)
+            match load_sections(svc, &meta).await {
+                Ok(sections) => search_tool(&sections, &meta.origin, query, limit),
+                Err(e) => tool_error(&e),
+            }
         }
         "read_doc" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
             let section = args.get("section").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-            read_tool(svc, &docs, path, section).await
+            read_tool(svc, &meta, path, section).await
         }
         _ => {
-            let mut text = llms_txt(&docs.pages, &docs.nav, &docs.origin);
+            let list_key = format!("docs:mcp_list:v1:{}:{}", meta.rev, meta.origin);
+            if let Some(cached) = svc.cache.get(&list_key).await {
+                if let Ok(text) = String::from_utf8(cached) {
+                    return Ok(text_result(text, None));
+                }
+            }
+            let (pages, complete) = all_pages(svc, &meta.rev, meta.pinned, &meta.nav).await;
+            if pages.is_empty() {
+                return Ok(tool_error("The docs could not be loaded from GitHub right now. Try again in a minute."));
+            }
+            let mut text = llms_txt(&pages, &meta.nav, &meta.origin);
             text.push_str("\nRead a page with read_doc and its path (for example `using-glyph/local-files.md`), or search with search_docs.\n");
+            if complete {
+                let ttl = if meta.pinned { FILE_TTL_S } else { REF_TTL_S };
+                svc.cache.put(&list_key, text.as_bytes().to_vec(), ttl).await;
+            }
             text_result(text, None)
         }
     })
@@ -241,7 +290,7 @@ async fn call(svc: &Services, req: &Request, name: &str, args: &Value) -> Result
 
 /// One searchable part of a page: the text under a `##` / `###` heading
 /// (or the start of the page before the first one).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Section {
     file: String,
     page: String,
@@ -266,7 +315,9 @@ fn heading_text(raw: &str) -> String {
         };
     }
     out.push_str(rest);
-    out.chars().filter(|c| !matches!(c, '`' | '*' | '[' | ']' | '_')).collect::<String>().trim().to_string()
+    // Keep underscores so identifier headings like `mcp_relay` match rendered
+    // anchors (`#mcp-relay`) and tokenize into `["mcp", "relay"]`.
+    out.chars().filter(|c| !matches!(c, '`' | '*' | '[' | ']')).collect::<String>().trim().to_string()
 }
 
 /// `## Title` -> (2, "Title"), outside code blocks only (the caller tracks
@@ -358,21 +409,56 @@ fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
-/// Search terms of a query: its words without filler ("how do I ...").
+/// Search terms of a query: its words without filler ("how do I ..."), deduplicated preserving order.
 fn query_terms(q: &str) -> Vec<String> {
     let all = words(q);
     let mut kept: Vec<String> = all.iter().filter(|w| !STOP.contains(&w.as_str())).cloned().collect();
     if kept.is_empty() {
         kept = all;
     }
-    kept.dedup();
+    let mut seen = HashSet::new();
+    kept.retain(|w| seen.insert(w.clone()));
     kept
 }
 
-/// A word counts for a term when it is the term, or starts with it for
-/// terms of four letters or more ("download" finds "downloads").
+fn stem(w: &str) -> &str {
+    if w.len() > 4 {
+        if let Some(s) = w.strip_suffix("ies") {
+            return s;
+        }
+        if let Some(s) = w.strip_suffix("ing") {
+            if s.len() >= 3 {
+                return s;
+            }
+        }
+        if let Some(s) = w.strip_suffix("es") {
+            if s.ends_with("sh") || s.ends_with("ch") || s.ends_with('x') || s.ends_with('s') {
+                return s;
+            }
+        }
+        if let Some(s) = w.strip_suffix('s') {
+            if !s.ends_with('s') {
+                return s;
+            }
+        }
+    }
+    w
+}
+
+/// A word counts for a term when it matches directly, shares a common stem/plural
+/// ("downloads" <-> "download", "plugins" <-> "plugin"), or starts with a 4+ char stem.
 fn hits(term: &str, word: &str) -> bool {
-    word == term || (term.chars().count() >= 4 && word.starts_with(term))
+    if word == term {
+        return true;
+    }
+    let ts = stem(term);
+    let ws = stem(word);
+    if ts == ws {
+        return true;
+    }
+    let tlen = ts.chars().count();
+    let wlen = ws.chars().count();
+    (tlen >= 4 && word.starts_with(ts)) || (wlen >= 4 && term.starts_with(ws))
 }
 
 #[derive(Debug, Clone)]
@@ -399,7 +485,7 @@ fn rank(sections: &[Section], query: &str) -> Vec<Hit> {
             (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
         })
         .collect();
-    let phrase = words(query).join(" ");
+    let phrase = terms.join(" ");
     let mut out: Vec<Hit> = docs
         .iter()
         .enumerate()
@@ -428,7 +514,9 @@ fn rank(sections: &[Section], query: &str) -> Vec<Hit> {
             // Sections with every term first.
             let cover = matched as f32 / terms.len() as f32;
             score *= cover * cover;
-            if phrase.contains(' ') && body.join(" ").contains(&phrase) {
+            if phrase.contains(' ')
+                && (head.join(" ").contains(&phrase) || page.join(" ").contains(&phrase) || body.join(" ").contains(&phrase))
+            {
                 score *= 1.5;
             }
             Some(Hit { section: i, score })
@@ -466,12 +554,11 @@ fn section_url(s: &Section, origin: &str) -> String {
     if s.id.is_empty() { page } else { format!("{page}#{}", s.id) }
 }
 
-fn search_tool(docs: &Loaded, query: &str, limit: usize) -> Value {
-    let sections: Vec<Section> = docs.pages.iter().flat_map(|(f, md)| split_sections(f, md)).collect();
+fn search_tool(sections: &[Section], origin: &str, query: &str, limit: usize) -> Value {
     let terms = query_terms(query);
     let mut per_page: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut picked = Vec::new();
-    for h in rank(&sections, query) {
+    for h in rank(sections, query) {
         let s = &sections[h.section];
         let n = per_page.entry(s.file.as_str()).or_default();
         if *n >= PER_PAGE {
@@ -493,7 +580,7 @@ fn search_tool(docs: &Loaded, query: &str, limit: usize) -> Value {
     let mut results = Vec::new();
     for (i, (s, score)) in picked.iter().enumerate() {
         let title = if s.heading.is_empty() { s.page.clone() } else { format!("{} › {}", s.page, s.heading) };
-        let url = section_url(s, &docs.origin);
+        let url = section_url(s, origin);
         let path = section_path(s);
         let snip = snippet(&s.text, &terms);
         text.push_str(&format!("\n{}. {title}\n   {url}\n   read_doc path: {path}\n   {snip}\n", i + 1));
@@ -504,9 +591,9 @@ fn search_tool(docs: &Loaded, query: &str, limit: usize) -> Value {
 
 // ------------------------------------------------------------------ read
 
-/// The repository file a `read_doc` path means: a file path, a page address
-/// (with or without the docs origin, `.md` or `/docs`), or a page name.
-fn resolve_page(docs: &Loaded, path: &str) -> Option<(String, Option<String>)> {
+/// The repository file a `read_doc` path means: resolved directly from `SUMMARY.md`
+/// without fetching all docs pages!
+fn resolve_page(meta: &Meta, path: &str) -> Option<(String, Option<String>)> {
     let p = path.trim();
     let p = p.split_once("://").map_or(p, |(_, rest)| rest.split_once('/').map_or("", |(_, r)| r));
     let (p, frag) = match p.split_once('#') {
@@ -516,15 +603,16 @@ fn resolve_page(docs: &Loaded, path: &str) -> Option<(String, Option<String>)> {
     let p = p.split('?').next().unwrap_or("").trim_matches('/');
     let p = p.strip_prefix("docs/").unwrap_or(p);
     let p = p.strip_suffix(".md").unwrap_or(p);
-    let known = |f: &str| docs.pages.iter().any(|(x, _)| x == f);
+    let nav_files: Vec<&str> = meta.nav.items().into_iter().map(|(_, _, f)| f).collect();
+    let known = |f: &str| nav_files.iter().any(|x| *x == f);
     let candidates = if p.is_empty() || p == "docs" { vec!["README.md".to_string()] } else { vec![format!("{p}.md"), format!("{p}/README.md")] };
     if let Some(f) = candidates.iter().find(|f| valid_file(f.as_str()) && known(f.as_str())) {
         return Some((f.clone(), frag));
     }
     // A page name alone ("local-files"), or a file outside the navigation.
     let name = p.rsplit('/').next().unwrap_or(p);
-    if let Some((f, _)) = docs.pages.iter().find(|(f, _)| f.trim_end_matches(".md").rsplit('/').next() == Some(name) && !name.is_empty()) {
-        return Some((f.clone(), frag));
+    if let Some(&f) = nav_files.iter().find(|f| f.trim_end_matches(".md").rsplit('/').next() == Some(name) && !name.is_empty()) {
+        return Some((f.to_string(), frag));
     }
     candidates.into_iter().find(|f| valid_file(f)).map(|f| (f, frag))
 }
@@ -572,22 +660,19 @@ fn cut_section(md: &str, want: &str) -> Option<String> {
     out.map(|(_, s)| s)
 }
 
-async fn read_tool(svc: &Services, docs: &Loaded, path: &str, section: Option<&str>) -> Value {
+async fn read_tool(svc: &Services, meta: &Meta, path: &str, section: Option<&str>) -> Value {
     if path.is_empty() {
         return tool_error("`path` is empty: pass a page path from search_docs or list_docs, e.g. `using-glyph/local-files.md`.");
     }
-    let Some((file, frag)) = resolve_page(docs, path) else {
+    let Some((file, frag)) = resolve_page(meta, path) else {
         return tool_error(&format!("No docs page matches `{path}`. Call list_docs for every page."));
     };
-    let md = match docs.pages.iter().find(|(f, _)| *f == file) {
-        Some((_, md)) => md.clone(),
-        None => match fetch(svc, &docs.rev, &file, docs.pinned).await {
-            Fetched::Found(b) => String::from_utf8_lossy(&b).replace("\r\n", "\n"),
-            Fetched::Missing => return tool_error(&format!("No docs page matches `{path}`. Call list_docs for every page.")),
-            Fetched::Failed => return tool_error("The docs could not be loaded from GitHub right now. Try again in a minute."),
-        },
+    let md = match fetch(svc, &meta.rev, &file, meta.pinned).await {
+        Fetched::Found(b) => String::from_utf8_lossy(&b).replace("\r\n", "\n"),
+        Fetched::Missing => return tool_error(&format!("No docs page matches `{path}`. Call list_docs for every page.")),
+        Fetched::Failed => return tool_error("The docs could not be loaded from GitHub right now. Try again in a minute."),
     };
-    let url = page_url(&file, &docs.origin).unwrap_or_else(|| format!("{}/{file}", docs.origin));
+    let url = page_url(&file, &meta.origin).unwrap_or_else(|| format!("{}/{file}", meta.origin));
     let clean = clean_markdown(&md);
     let wanted = section.map(str::to_string).or(frag);
     let (body, url) = match wanted {

@@ -402,6 +402,22 @@ impl Server {
         }
         let is_sync = !media && is_sync_route(&req.path);
         if self.accounts.is_some() && has_bearer {
+            if !media && req.path.trim_end_matches('/') == "/mcp" {
+                if let Some(a) = &self.accounts {
+                    if let Some(user) = a.abuse_mcp_user(&svc, req).await {
+                        let who = crate::bans::Subject { account: Some(user.as_str()), ..who };
+                        if let Some(ban) = svc.config.bans.find(&who, now) {
+                            return Err(banned(ban, now));
+                        }
+                        let u_key = format!("user:{user}");
+                        let lim = base.saturating_mul(4).max(120);
+                        self.admit_rules_or_track(&svc, req, "mcp", &[
+                            (format!("mcp:{u_key}"), u_key, lim),
+                        ], false, Some((&user, None))).await?;
+                        return self.check_account_access(req, true);
+                    }
+                }
+            }
             if is_sync {
                 if let Some(a) = &self.accounts {
                     if let Some((user, device)) = a.abuse_identity(&svc, req).await {
@@ -674,7 +690,11 @@ async fn youtube_quota(svc: &Services, req: &Request, who: &str) -> Result<(), A
 /// Sync routes for signed-in devices (`/v1/sync/*`).
 fn is_sync_route(path: &str) -> bool {
     let p = path.trim_end_matches('/');
-    p == "/v1/sync" || p.starts_with("/v1/sync/")
+    p == "/v1/sync"
+        || p.starts_with("/v1/sync/")
+        || p == "/v1/plugins/sync"
+        || p.starts_with("/v1/plugins/sync/")
+        || p.starts_with("/v1/mcp/")
 }
 
 /// Privacy-preserving `(kind, label)` for an automatic block: never exposes a raw IP.
@@ -718,7 +738,11 @@ const COVER_META_FOUND_TTL_S: u64 = 60 * crate::cache::DAY;
 const COVER_META_MISSING_TTL_S: u64 = 6 * crate::cache::HOUR;
 
 pub async fn find_cover_meta(svc: &Services, track: &glyph_protocol::Track) -> (Option<String>, Option<String>) {
-    let own = track.cover_url.clone().filter(|u| glyph_protocol::cover_cache_allowed(u));
+    let own = track
+        .cover_url
+        .clone()
+        .filter(|u| glyph_protocol::cover_cache_allowed(u))
+        .map(|u| glyph_protocol::images::high_quality_url(&u));
     let own_album = track.album.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if let Some(c) = own.as_ref().filter(|u| !crate::merge::is_youtube_cover(u)) {
         if own_album.is_some() {
@@ -749,7 +773,29 @@ pub async fn find_cover_meta(svc: &Services, track: &glyph_protocol::Track) -> (
             found
         }
     };
-    (found.0.or(own), found.1.or(own_album))
+    let resolved = found
+        .0
+        .or(own)
+        .map(|u| glyph_protocol::images::high_quality_url(&u));
+    (resolved, found.1.or(own_album))
+}
+
+fn is_data_saver(req: &Request) -> bool {
+    matches!(req.header(glyph_protocol::DATA_SAVER_HEADER), Some("1" | "true"))
+        || matches!(req.query.get("data_saver"), Some("1" | "true"))
+}
+
+fn apply_track_image_quality(tracks: &mut [glyph_protocol::Track], data_saver: bool) {
+    for tr in tracks {
+        if let Some(u) = tr.cover_url.as_deref() {
+            let high = glyph_protocol::images::high_quality_url(u);
+            tr.cover_url = Some(if data_saver {
+                glyph_protocol::images::low_quality_url(&high)
+            } else {
+                high
+            });
+        }
+    }
 }
 
 /// Cover and album from Deezer/Spotify for a song without its own album
@@ -906,9 +952,15 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
             )),
             Route::Search => {
                 let q = req.query.required("q")?.to_string();
+                let data_saver = is_data_saver(&req);
                 // `page` (0-based) loads further results while scrolling.
                 let page = req.query.get("page").and_then(|p| p.parse::<usize>().ok()).unwrap_or(0).min(20);
-                let stream = search_stream_page(svc.clone(), q, page).map(|e| encode_event(&e));
+                let stream = search_stream_page(svc.clone(), q, page).map(move |mut e| {
+                    if let glyph_protocol::SearchEvent::Results { tracks, .. } = &mut e {
+                        apply_track_image_quality(tracks, data_saver);
+                    }
+                    encode_event(&e)
+                });
                 Ok(Response {
                     status: 200,
                     headers: base_headers("application/x-ndjson; charset=utf-8"),
@@ -1005,7 +1057,9 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
             Route::Artist => {
                 let name = req.query.required("name")?;
                 let lang = req.query.get("lang").unwrap_or("en");
-                let resp = crate::artist::lookup_with_follows(svc, server.accounts.as_deref(), name, lang).await?;
+                let data_saver = is_data_saver(&req);
+                let mut resp = crate::artist::lookup_with_follows(svc, server.accounts.as_deref(), name, lang).await?;
+                crate::artist::apply_image_variants(&mut resp, data_saver);
                 Ok(Response::json(200, &resp))
             }
             Route::ArtistFollow => {
@@ -1022,7 +1076,9 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
             }
             Route::ArtistsMeta => {
                 let r: glyph_protocol::ArtistsMetaRequest = parse_body(&req)?;
-                let resp = crate::artist::batch_meta(svc, r).await?;
+                let data_saver = is_data_saver(&req);
+                let mut resp = crate::artist::batch_meta(svc, r).await?;
+                crate::artist::apply_meta_variants(&mut resp.items, data_saver);
                 Ok(Response::json(200, &resp))
             }
             Route::VideoSearch => {
@@ -1101,21 +1157,54 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
             }
             Route::TasteRecommend => {
                 let r: glyph_protocol::TasteRecommendRequest = parse_body(&req)?;
+                let data_saver = is_data_saver(&req);
                 let voter = taste_voter(server, svc, &req).await;
-                Ok(Response::json(200, &crate::taste::recommend(svc, voter.as_deref(), r).await?))
+                let mut resp = crate::taste::recommend(svc, voter.as_deref(), r).await?;
+                for rec in &mut resp.recommendations {
+                    apply_track_image_quality(std::slice::from_mut(&mut rec.track), data_saver);
+                }
+                for mix in &mut resp.mixes {
+                    apply_track_image_quality(&mut mix.tracks, data_saver);
+                }
+                Ok(Response::json(200, &resp))
             }
             Route::TasteTheme => {
                 let r: glyph_protocol::TasteThemeRequest = parse_body(&req)?;
+                let data_saver = is_data_saver(&req);
                 let voter = taste_voter(server, svc, &req).await;
-                Ok(Response::json(200, &crate::taste::theme(svc, voter.as_deref(), r).await?))
+                let mut resp = crate::taste::theme(svc, voter.as_deref(), r).await?;
+                apply_track_image_quality(&mut resp.tracks, data_saver);
+                if let Some(mix) = &mut resp.mix {
+                    apply_track_image_quality(&mut mix.tracks, data_saver);
+                }
+                Ok(Response::json(200, &resp))
             }
             Route::TasteOnboarding => {
-                Ok(Response::json(200, &crate::taste::onboarding_catalog(svc).await?))
+                let data_saver = is_data_saver(&req);
+                let mut resp = crate::taste::onboarding_catalog(svc).await?;
+                apply_track_image_quality(&mut resp.tracks, data_saver);
+                for a in &mut resp.artists {
+                    if let Some(u) = a.photo.as_deref() {
+                        let high = glyph_protocol::images::high_quality_url(u);
+                        a.photo = Some(if data_saver {
+                            glyph_protocol::images::low_quality_url(&high)
+                        } else {
+                            high
+                        });
+                    }
+                    if let Some(t) = &mut a.sample_track {
+                        apply_track_image_quality(std::slice::from_mut(t), data_saver);
+                    }
+                }
+                Ok(Response::json(200, &resp))
             }
             Route::Cover => {
+                let data_saver = is_data_saver(&req);
                 let track: crate::trust::Claimed<glyph_protocol::Track> = parse_body::<glyph_protocol::Track>(&req)?.into();
                 let (cover, album) = find_cover_meta(svc, track.get()).await;
-                Ok(Response::json(200, &serde_json::json!({ "url": cover, "album": album })))
+                let low = cover.as_deref().map(glyph_protocol::images::low_quality_url);
+                let url = if data_saver { low.clone() } else { cover };
+                Ok(Response::json(200, &serde_json::json!({ "url": url, "low_url": low, "album": album })))
             }
             Route::Download => {
                 #[derive(serde::Deserialize)]
@@ -1156,11 +1245,13 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
             }
             Route::Lyrics => lyrics(svc, &req).await,
             Route::Similar => {
+                let data_saver = is_data_saver(&req);
                 let artist = req.query.required("artist")?;
                 let title = req.query.required("title")?;
                 let key = format!("similar:{}:{}", plain_words(artist), plain_words(title));
                 if let Some(mut hit) = cache::get_json::<SimilarResponse>(&*svc.cache, &key).await {
                     crate::rating::apply_cached_ratings(svc, &mut hit.tracks).await;
+                    apply_track_image_quality(&mut hit.tracks, data_saver);
                     return Ok(Response::json(200, &hit));
                 }
                 // Radio is a bonus feature: a missing Last.fm key or a short
@@ -1171,17 +1262,20 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                     Err(_) => (Vec::new(), SIMILAR_TROUBLE_TTL),
                 };
                 crate::rating::apply_cached_ratings(svc, &mut tracks).await;
-                let resp = SimilarResponse { tracks };
+                let mut resp = SimilarResponse { tracks };
                 cache::put_json(&*svc.cache, &key, &resp, ttl).await;
+                apply_track_image_quality(&mut resp.tracks, data_saver);
                 Ok(Response::json(200, &resp))
             }
             Route::Chart => {
                 // Songs popular right now (Deezer's public chart): the web
                 // player's home page. Cached for an hour; a provider problem
                 // answers with an empty list, like radio.
+                let data_saver = is_data_saver(&req);
                 let key = "chart:v1:deezer";
                 if let Some(mut hit) = cache::get_json::<SimilarResponse>(&*svc.cache, key).await {
                     crate::rating::apply_cached_ratings(svc, &mut hit.tracks).await;
+                    apply_track_image_quality(&mut hit.tracks, data_saver);
                     return Ok(Response::json(200, &hit));
                 }
                 let (mut tracks, ttl) = match providers::deezer::chart(svc).await {
@@ -1189,8 +1283,9 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                     Err(_) => (Vec::new(), SIMILAR_TROUBLE_TTL),
                 };
                 crate::rating::apply_cached_ratings(svc, &mut tracks).await;
-                let resp = SimilarResponse { tracks };
+                let mut resp = SimilarResponse { tracks };
                 cache::put_json(&*svc.cache, key, &resp, ttl).await;
+                apply_track_image_quality(&mut resp.tracks, data_saver);
                 Ok(Response::json(200, &resp))
             }
             Route::Import => {
@@ -1345,11 +1440,11 @@ mod tests {
         let mut t = track("1", ProviderId::Audius, "Song", "Artist", 200);
         t.cover_url = Some("https://evil.example/landing".into());
         let (cover, album) = block_on(find_cover_meta(&h.svc, &t));
-        assert_eq!(cover.as_deref(), Some("https://e-cdns-images.dzcdn.net/images/cover/x/500x500.jpg"));
+        assert_eq!(cover.as_deref(), Some("https://e-cdns-images.dzcdn.net/images/cover/x/1000x1000.jpg"));
         assert_eq!(album.as_deref(), Some("A"));
         // YouTube thumbnails are skipped when Deezer has a real cover.
         t.cover_url = Some("https://i.ytimg.com/vi/x/hqdefault.jpg".into());
-        assert_eq!(block_on(find_cover(&h.svc, &t)).as_deref(), Some("https://e-cdns-images.dzcdn.net/images/cover/x/500x500.jpg"));
+        assert_eq!(block_on(find_cover(&h.svc, &t)).as_deref(), Some("https://e-cdns-images.dzcdn.net/images/cover/x/1000x1000.jpg"));
         // When no metadata cover exists, YouTube stays the last-resort fallback.
         let mut yt_only = track("2", ProviderId::YouTube, "Unlisted Mix", "Unknown Creator", 200);
         yt_only.cover_url = Some("https://i.ytimg.com/vi/y/hqdefault.jpg".into());
@@ -1370,8 +1465,38 @@ mod tests {
         other.cover_url = Some("https://i.ytimg.com/vi/b/hqdefault.jpg".into());
         let (cover, album) = block_on(find_cover_meta(&h.svc, &other));
         assert_eq!(album.as_deref(), Some("A"));
-        assert_eq!(cover.as_deref(), Some("https://e-cdns-images.dzcdn.net/images/cover/x/500x500.jpg"));
+        assert_eq!(cover.as_deref(), Some("https://e-cdns-images.dzcdn.net/images/cover/x/1000x1000.jpg"));
         assert_eq!(h.http.call_count("api.deezer.com"), asked);
+    }
+
+    #[test]
+    fn cover_returns_high_and_low_and_respects_data_saver() {
+        let h = harness(Default::default());
+        h.http.on("api.deezer.com/search", 200, r#"{"data":[{"id":1,"title":"Song","duration":200,"artist":{"name":"Artist"},"album":{"title":"A","cover_big":"https://e-cdns-images.dzcdn.net/images/cover/x/500x500.jpg"}}]}"#);
+        let t = track("1", ProviderId::YouTube, "Song", "Artist", 200);
+        let body = serde_json::to_vec(&t).unwrap();
+        let srv = server(&h);
+
+        let normal_req = Request::new(Method::Post, "/v1/cover", vec![("content-type".into(), "application/json".into())], body.clone(), Some("1.2.3.4".into()));
+        let normal_resp = block_on(srv.handle(normal_req));
+        let normal_v: serde_json::Value = serde_json::from_slice(normal_resp.bytes().unwrap()).unwrap();
+        assert_eq!(normal_v["url"], "https://e-cdns-images.dzcdn.net/images/cover/x/1000x1000.jpg");
+        assert_eq!(normal_v["low_url"], "https://e-cdns-images.dzcdn.net/images/cover/x/250x250.jpg");
+
+        let ds_req = Request::new(
+            Method::Post,
+            "/v1/cover",
+            vec![
+                ("content-type".into(), "application/json".into()),
+                (glyph_protocol::DATA_SAVER_HEADER.into(), "1".into()),
+            ],
+            body,
+            Some("1.2.3.4".into()),
+        );
+        let ds_resp = block_on(srv.handle(ds_req));
+        let ds_v: serde_json::Value = serde_json::from_slice(ds_resp.bytes().unwrap()).unwrap();
+        assert_eq!(ds_v["url"], "https://e-cdns-images.dzcdn.net/images/cover/x/250x250.jpg");
+        assert_eq!(ds_v["low_url"], "https://e-cdns-images.dzcdn.net/images/cover/x/250x250.jpg");
     }
 
     #[test]

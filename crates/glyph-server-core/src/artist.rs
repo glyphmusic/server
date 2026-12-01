@@ -66,8 +66,14 @@ pub struct ArtistResponse {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo: Option<String>,
+    /// Fast low-resolution portrait URL (~160-250 px) for instant preview & data saver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_low: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
+    /// Fast low-resolution banner URL (~480 px) for instant preview & data saver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_low: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fans: Option<u64>,
     /// Distinct Glyph listeners currently following this artist (included in `fans`).
@@ -108,6 +114,8 @@ pub struct ArtistRelease {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_low_url: Option<String>,
     /// `YYYY-MM-DD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released: Option<String>,
@@ -144,7 +152,71 @@ struct CachedArtistMeta {
     name: String,
     #[serde(default)]
     photo: Option<String>,
+    #[serde(default)]
+    photo_low: Option<String>,
     verified: bool,
+}
+
+/// Normalizes all image URLs on an [`ArtistResponse`] so high-resolution URLs are
+/// always present alongside fast low-resolution previews. When `data_saver` is
+/// `true`, primary image fields are replaced with their low-resolution versions so
+/// data-saver clients only ever download low-resolution images.
+pub fn apply_image_variants(resp: &mut ArtistResponse, data_saver: bool) {
+    if let Some(u) = resp.photo.as_deref() {
+        let high = glyph_protocol::images::high_quality_url(u);
+        let low = resp
+            .photo_low
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| glyph_protocol::images::low_quality_url(&high));
+        resp.photo_low = Some(low.clone());
+        resp.photo = Some(if data_saver { low } else { high });
+    }
+    if let Some(u) = resp.banner.as_deref() {
+        let high = glyph_protocol::images::high_quality_url(u);
+        let low = resp
+            .banner_low
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| glyph_protocol::images::low_banner_url(&high));
+        resp.banner_low = Some(low.clone());
+        resp.banner = Some(if data_saver { low } else { high });
+    }
+    for rel in &mut resp.releases {
+        if let Some(u) = rel.cover_url.as_deref() {
+            let high = glyph_protocol::images::high_quality_url(u);
+            let low = glyph_protocol::images::low_quality_url(&high);
+            rel.cover_low_url = Some(low.clone());
+            rel.cover_url = Some(if data_saver { low } else { high });
+        }
+    }
+    for tr in &mut resp.top {
+        if let Some(u) = tr.cover_url.as_deref() {
+            let high = glyph_protocol::images::high_quality_url(u);
+            tr.cover_url = Some(if data_saver {
+                glyph_protocol::images::low_quality_url(&high)
+            } else {
+                high
+            });
+        }
+    }
+    apply_meta_variants(&mut resp.similar_artists, data_saver);
+}
+
+/// Normalizes portrait URLs on a batch of [`ArtistMetaItem`]s into high + low pairs.
+pub fn apply_meta_variants(items: &mut [ArtistMetaItem], data_saver: bool) {
+    for item in items {
+        if let Some(u) = item.photo.as_deref() {
+            let high = glyph_protocol::images::high_quality_url(u);
+            let low = item
+                .photo_low
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| glyph_protocol::images::low_quality_url(&high));
+            item.photo_low = Some(low.clone());
+            item.photo = Some(if data_saver { low } else { high });
+        }
+    }
 }
 
 const MUSIC_WORDS: &[&str] = &[
@@ -464,10 +536,13 @@ async fn fetch_deezer_albums(svc: &Services, id: u64, max_pages: usize) -> Vec<A
             if title.is_empty() || !seen_ids.insert(rid.clone()) {
                 continue;
             }
+            let cover_url = r.cover_xl.or(r.cover_big).map(|u| glyph_protocol::images::high_quality_url(&u));
+            let cover_low_url = cover_url.as_deref().map(glyph_protocol::images::low_quality_url);
             raw.push(ArtistRelease {
                 id: rid,
                 title,
-                cover_url: r.cover_xl.or(r.cover_big),
+                cover_url,
+                cover_low_url,
                 released: r.release_date.filter(|d| d.len() == 10 && !d.starts_with("0000")),
                 record_type: r.record_type,
                 tracks: None,
@@ -677,6 +752,9 @@ async fn hydrate_similar_meta(svc: &Arc<Services>, items: &mut [ArtistMetaItem])
             items[i].verified = Some(m.verified);
             if m.photo.is_some() {
                 items[i].photo = m.photo;
+                items[i].photo_low = m.photo_low.or_else(|| {
+                    items[i].photo.as_deref().map(glyph_protocol::images::low_quality_url)
+                });
             }
         }
     }
@@ -836,6 +914,7 @@ pub async fn lookup_with_follows(
             cache::put_json(&*svc.cache, &key, &cached, ARTIST_TTL).await;
         }
         let mut resp = cached.response;
+        apply_image_variants(&mut resp, false);
         let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
         apply_glyph_fans(&mut resp, glyph_fans);
         return Ok(resp);
@@ -974,7 +1053,7 @@ pub async fn lookup_with_follows(
         Some(w) => (Some(w.bio), Some(w.url), w.original_img, w.thumb_img),
         None => (None, None, None, None),
     };
-    let wiki_img = wiki_orig.clone().or(wiki_thumb);
+    let wiki_img = wiki_orig.clone().or_else(|| wiki_thumb.clone());
 
     let pre_photo = sp_photo
         .clone()
@@ -1019,12 +1098,30 @@ pub async fn lookup_with_follows(
         .or(yt_photo)
         .or(sc_photo)
         .or(audius_photo)
-        .or_else(|| wiki_img.clone());
+        .or_else(|| wiki_img.clone())
+        .map(|u| glyph_protocol::images::high_quality_url(&u));
+    let photo_low = photo.as_deref().map(|u| {
+        if wiki_img.as_deref() == Some(u) {
+            wiki_thumb.clone().unwrap_or_else(|| glyph_protocol::images::low_quality_url(u))
+        } else {
+            glyph_protocol::images::low_quality_url(u)
+        }
+    });
     let banner = yt_banner
         .or(sc_banner)
         .or(audius_banner)
-        .or(wiki_img)
-        .or_else(|| photo.clone());
+        .or_else(|| wiki_img.clone())
+        .or_else(|| photo.clone())
+        .map(|u| glyph_protocol::images::high_quality_url(&u));
+    let banner_low = banner.as_deref().map(|u| {
+        if wiki_img.as_deref() == Some(u) {
+            wiki_thumb.clone().unwrap_or_else(|| glyph_protocol::images::low_banner_url(u))
+        } else if photo.as_deref() == Some(u) {
+            photo_low.clone().unwrap_or_else(|| glyph_protocol::images::low_banner_url(u))
+        } else {
+            glyph_protocol::images::low_banner_url(u)
+        }
+    });
 
     let mut links = Vec::new();
     if let Some(u) = &wiki_url {
@@ -1063,7 +1160,11 @@ pub async fn lookup_with_follows(
     let similar: Vec<String> = related_raw.iter().map(|(n, _)| n.clone()).collect();
     let mut similar_artists: Vec<ArtistMetaItem> = related_raw
         .into_iter()
-        .map(|(n, p)| ArtistMetaItem { name: n, photo: p, verified: None })
+        .map(|(n, p)| {
+            let high = p.map(|u| glyph_protocol::images::high_quality_url(&u));
+            let low = high.as_deref().map(glyph_protocol::images::low_quality_url);
+            ArtistMetaItem { name: n, photo: high, photo_low: low, verified: None }
+        })
         .collect();
     hydrate_similar_meta(svc, &mut similar_artists).await;
 
@@ -1077,7 +1178,9 @@ pub async fn lookup_with_follows(
         bio,
         url,
         photo: photo.clone(),
+        photo_low: photo_low.clone(),
         banner,
+        banner_low,
         fans,
         glyph_fans: None,
         verified,
@@ -1104,7 +1207,7 @@ pub async fn lookup_with_follows(
 
     // Also update the lightweight artist-meta cache whenever verification was definitive.
     if let Some(v) = verified_opt {
-        let meta = CachedArtistMeta { name: canonical_name, photo, verified: v };
+        let meta = CachedArtistMeta { name: canonical_name, photo, photo_low, verified: v };
         cache::put_json(&*svc.cache, &meta_key(name), &meta, ARTIST_META_TTL).await;
     }
 
@@ -1197,12 +1300,14 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
         spotify_official: sp_res.as_ref().map(|o| o.is_some()),
         wiki_musical: false,
     };
+    let photo = photo.map(|u| glyph_protocol::images::high_quality_url(&u));
+    let photo_low = photo.as_deref().map(glyph_protocol::images::low_quality_url);
     let verified = evaluate_verified(&signals);
     if let Some(v) = verified {
-        let meta = CachedArtistMeta { name: name.to_string(), photo: photo.clone(), verified: v };
+        let meta = CachedArtistMeta { name: name.to_string(), photo: photo.clone(), photo_low: photo_low.clone(), verified: v };
         cache::put_json(&*svc.cache, &meta_key(name), &meta, ARTIST_META_TTL).await;
     }
-    ArtistMetaItem { name: name.to_string(), photo, verified }
+    ArtistMetaItem { name: name.to_string(), photo, photo_low, verified }
 }
 
 /// `POST /v1/artists/meta`: batch service-based verification and portrait lookup.
@@ -1234,11 +1339,13 @@ pub async fn batch_meta(svc: &Arc<Services>, req: ArtistsMetaRequest) -> Result<
     let mut todo: Vec<(usize, String)> = Vec::new();
     for (i, (name, hit)) in checked.into_iter().enumerate() {
         if let Some(m) = hit {
-            out[i] = Some(ArtistMetaItem { name, photo: m.photo, verified: Some(m.verified) });
+            let photo = m.photo.map(|u| glyph_protocol::images::high_quality_url(&u));
+            let photo_low = m.photo_low.or_else(|| photo.as_deref().map(glyph_protocol::images::low_quality_url));
+            out[i] = Some(ArtistMetaItem { name, photo, photo_low, verified: Some(m.verified) });
         } else if todo.len() < MAX_META_UNCACHED {
             todo.push((i, name));
         } else {
-            out[i] = Some(ArtistMetaItem { name, photo: None, verified: None });
+            out[i] = Some(ArtistMetaItem { name, photo: None, photo_low: None, verified: None });
         }
     }
 

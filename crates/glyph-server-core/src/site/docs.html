@@ -190,12 +190,15 @@
   const items = [...list.children].filter(el => el !== found);
   const subsShut = new Map([...list.querySelectorAll(".subs")].map(s => [s, s.hidden]));
   let index = null, loading = null, sel = -1;
+  const STOP = new Set(["a","an","and","are","be","can","do","does","for","from","glyph","how","i","in","is","it","me","my","of","on","or","the","there","this","to","what","when","where","which","with","you","your"]);
   const esc = s => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-  const load = () => loading ||= fetch("{{BASE}}/search.json").then(r => r.json()).then(j => { index = j.pages; run(); }).catch(() => { found.innerHTML = '<div class="none-found">Search is unavailable right now.</div>'; });
+  const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const load = () => loading ||= fetch("{{BASE}}/search.json").then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(j => { index = j.pages; run(); }).catch(() => { loading = null; found.innerHTML = '<div class="none-found">Search is unavailable right now.</div>'; });
   const mark = (text, words) => {
-    let html = esc(text);
-    for (const w of words) html = html.replace(new RegExp(esc(w).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), m => `<mark>${m}</mark>`);
-    return html;
+    const html = esc(text);
+    const pats = [...new Set(words.filter(Boolean))].sort((a, b) => b.length - a.length).map(w => escRe(esc(w)));
+    if (!pats.length) return html;
+    return html.replace(new RegExp(pats.join("|"), "gi"), m => `<mark>${m}</mark>`);
   };
   const snippet = (text, words) => {
     const low = text.toLowerCase(), whole = low.indexOf(words.join(" "));
@@ -225,7 +228,9 @@
     return shown;
   }
   function run() {
-    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const rawWords = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const filtered = rawWords.filter(w => !STOP.has(w));
+    const words = filtered.length ? filtered : rawWords;
     const shown = filterNav(words);
     sel = -1;
     if (!words.length) { found.innerHTML = ""; return; }

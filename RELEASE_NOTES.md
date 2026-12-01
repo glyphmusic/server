@@ -1,5 +1,7 @@
-# Glyph server 0.12.11 - 2026-11-30
+# Glyph server 0.13.0 - 2026-12-01
 
-- **Web player & changelog snapshot**: refreshed embedded web player (`0.14.7` with playback help overlay and toast improvements) and changelogs.
+- **Synced plugins & offline AI plugin delivery**: `/v1/plugins/sync/*` and `/v1/sync/plugins/{sha256}` (R2-backed `.zip` blobs) plus server-side MCP execution for plugin tools when devices are offline.
+- **Progressive image variants & Docs MCP**: shared `images` protocol support for provider image sizing and expanded Docs MCP handling.
+- **Protocol & changelog snapshots**: updated `release-protocol` to `0.15.0` and refreshed embedded changelogs.
 
 See CHANGELOG.md for details.

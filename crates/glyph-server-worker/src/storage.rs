@@ -52,6 +52,7 @@ pub async fn maintain(db: &D1Database) -> worker::Result<()> {
         "DELETE FROM abuse_limits WHERE key IN (SELECT key FROM abuse_limits WHERE expires<=?1 LIMIT 1000)",
         "DELETE FROM logins WHERE id IN (SELECT id FROM logins WHERE expires<=?1 LIMIT 1000)",
         "DELETE FROM handle_holds WHERE handle IN (SELECT handle FROM handle_holds WHERE until<=?1 LIMIT 1000)",
+        "DELETE FROM mcp_mailbox WHERE rowid IN (SELECT rowid FROM mcp_mailbox WHERE expires<=?1 LIMIT 1000)",
         "DELETE FROM audio_variants WHERE rowid IN (SELECT rowid FROM audio_variants WHERE created<=?1-COALESCE((SELECT json_extract(value,'$.audio_cache_days')*86400000 FROM server_settings WHERE key='limits'),1296000000) LIMIT 1000)",
     ];
     let stmts = queries.iter().map(|q| db.prepare(*q).bind(&[now.clone()])).collect::<worker::Result<Vec<_>>>()?;

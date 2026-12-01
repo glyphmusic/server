@@ -249,6 +249,7 @@ fn normalize_yt_image(raw: &str, avatar_size: Option<u32>) -> Option<String> {
             }
         }
     }
+    url = glyph_protocol::images::high_quality_url(&url);
     Some(url)
 }
 
