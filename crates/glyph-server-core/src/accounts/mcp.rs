@@ -185,7 +185,8 @@ fn form(body: &[u8]) -> std::collections::HashMap<String, String> {
 }
 
 fn oauth_err(status: u16, code: &str, desc: &str) -> Response {
-    let mut r = Response::json(status, &serde_json::json!({ "error": code, "error_description": desc }));
+    let gx = glyph_errors::from_api_error(status, code, None);
+    let mut r = Response::json(status, &serde_json::json!({ "error": code, "error_description": desc, "code": gx.as_ref() }));
     r.headers.push(("access-control-allow-origin".into(), "*".into()));
     r
 }
@@ -311,7 +312,7 @@ impl Accounts {
     }
 
     fn unauth_mcp(&self) -> Response {
-        let mut r = Response::json(401, &serde_json::json!({ "error": "invalid_token", "error_description": "sign in with the Glyph server" }));
+        let mut r = Response::json(401, &serde_json::json!({ "error": "invalid_token", "error_description": "sign in with the Glyph server", "code": glyph_errors::codes::GX_MCP_002 }));
         r.headers.push((
             "www-authenticate".into(),
             format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"", self.origin.trim_end_matches('/')),
@@ -997,7 +998,13 @@ impl Accounts {
 
         let arguments = params.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
 
-        // 1) Docs tools: answer directly in-process (10x faster, zero relay hop, works offline).
+        // 1) Docs & error-code tools: answer directly in-process (10x faster, zero relay hop, works offline).
+        if matches!(name.as_str(), "error_lookup" | "error_search") {
+            let errors_origin = crate::site::errors::ERRORS_ORIGIN;
+            if let Some(res) = crate::site::errors::mcp_call_tool(errors_origin, &name, &arguments) {
+                return Ok(Some(ok(res)));
+            }
+        }
         if matches!(name.as_str(), "docs_search" | "docs_read") {
             let docs_tool = if name == "docs_search" { "search_docs" } else { "read_doc" };
             let docs_origin = svc

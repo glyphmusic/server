@@ -69,11 +69,17 @@ pub struct ArtistResponse {
     /// Fast low-resolution portrait URL (~160-250 px) for instant preview & data saver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo_low: Option<String>,
+    /// Medium-resolution portrait URL (~480-544 px) loaded between low and high.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_medium: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
     /// Fast low-resolution banner URL (~480 px) for instant preview & data saver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner_low: Option<String>,
+    /// Medium-resolution banner URL (~1060 px) loaded between low and high.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_medium: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fans: Option<u64>,
     /// Distinct Glyph listeners currently following this artist (included in `fans`).
@@ -116,6 +122,8 @@ pub struct ArtistRelease {
     pub cover_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_low_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_medium_url: Option<String>,
     /// `YYYY-MM-DD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released: Option<String>,
@@ -154,13 +162,15 @@ struct CachedArtistMeta {
     photo: Option<String>,
     #[serde(default)]
     photo_low: Option<String>,
+    #[serde(default)]
+    photo_medium: Option<String>,
     verified: bool,
 }
 
-/// Normalizes all image URLs on an [`ArtistResponse`] so high-resolution URLs are
-/// always present alongside fast low-resolution previews. When `data_saver` is
-/// `true`, primary image fields are replaced with their low-resolution versions so
-/// data-saver clients only ever download low-resolution images.
+/// Normalizes all image URLs on an [`ArtistResponse`] into 3 quality tiers
+/// (`low`, `medium`, `high`). When `data_saver` is `true`, every image field is
+/// replaced with its low-resolution version so data-saver clients only ever
+/// download low-resolution images.
 pub fn apply_image_variants(resp: &mut ArtistResponse, data_saver: bool) {
     if let Some(u) = resp.photo.as_deref() {
         let high = glyph_protocol::images::high_quality_url(u);
@@ -169,7 +179,13 @@ pub fn apply_image_variants(resp: &mut ArtistResponse, data_saver: bool) {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| glyph_protocol::images::low_quality_url(&high));
+        let medium = resp
+            .photo_medium
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| glyph_protocol::images::medium_quality_url(&high));
         resp.photo_low = Some(low.clone());
+        resp.photo_medium = Some(if data_saver { low.clone() } else { medium });
         resp.photo = Some(if data_saver { low } else { high });
     }
     if let Some(u) = resp.banner.as_deref() {
@@ -179,14 +195,22 @@ pub fn apply_image_variants(resp: &mut ArtistResponse, data_saver: bool) {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| glyph_protocol::images::low_banner_url(&high));
+        let medium = resp
+            .banner_medium
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| glyph_protocol::images::medium_banner_url(&high));
         resp.banner_low = Some(low.clone());
+        resp.banner_medium = Some(if data_saver { low.clone() } else { medium });
         resp.banner = Some(if data_saver { low } else { high });
     }
     for rel in &mut resp.releases {
         if let Some(u) = rel.cover_url.as_deref() {
             let high = glyph_protocol::images::high_quality_url(u);
             let low = glyph_protocol::images::low_quality_url(&high);
+            let medium = glyph_protocol::images::medium_quality_url(&high);
             rel.cover_low_url = Some(low.clone());
+            rel.cover_medium_url = Some(if data_saver { low.clone() } else { medium });
             rel.cover_url = Some(if data_saver { low } else { high });
         }
     }
@@ -203,7 +227,7 @@ pub fn apply_image_variants(resp: &mut ArtistResponse, data_saver: bool) {
     apply_meta_variants(&mut resp.similar_artists, data_saver);
 }
 
-/// Normalizes portrait URLs on a batch of [`ArtistMetaItem`]s into high + low pairs.
+/// Normalizes portrait URLs on a batch of [`ArtistMetaItem`]s into 3 quality tiers.
 pub fn apply_meta_variants(items: &mut [ArtistMetaItem], data_saver: bool) {
     for item in items {
         if let Some(u) = item.photo.as_deref() {
@@ -213,7 +237,13 @@ pub fn apply_meta_variants(items: &mut [ArtistMetaItem], data_saver: bool) {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| glyph_protocol::images::low_quality_url(&high));
+            let medium = item
+                .photo_medium
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| glyph_protocol::images::medium_quality_url(&high));
             item.photo_low = Some(low.clone());
+            item.photo_medium = Some(if data_saver { low.clone() } else { medium });
             item.photo = Some(if data_saver { low } else { high });
         }
     }
@@ -232,17 +262,16 @@ pub(crate) fn is_musical(desc: &str) -> bool {
 }
 
 pub(crate) fn names_match(name: &str, title: &str) -> bool {
-    let n = plain_words(name);
-    let t = plain_words(title.split(" (").next().unwrap_or(title));
-    !n.is_empty() && n == t
+    let base = title.split(" (").next().unwrap_or(title);
+    crate::merge::artist_names_match(name, base)
 }
 
 fn meta_key(name: &str) -> String {
-    format!("artist-meta:v2:{}", plain_words(name))
+    format!("artist-meta:v3:{}", plain_words(name))
 }
 
 fn artist_key(lang: &str, name: &str) -> String {
-    format!("artist:v5:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+    format!("artist:v6:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
 }
 
 /// Request body for `POST /v1/artist/follow`.
@@ -471,11 +500,10 @@ struct DzFound {
 async fn lookup_deezer(svc: &Services, name: &str) -> Result<Option<DzFound>, crate::providers::ProviderError> {
     let url = build_url("https://api.deezer.com/search/artist", &[("q", name), ("limit", "10")]);
     let resp: DzSearchResp = fetch_json(svc, HttpRequest::get(url)).await?;
-    let want = plain_words(name);
     let best = resp
         .data
         .into_iter()
-        .filter(|a| plain_words(&a.name) == want)
+        .filter(|a| crate::merge::artist_names_match(&a.name, name))
         .max_by_key(|a| (a.nb_album.unwrap_or(0) > 0, a.nb_fan.unwrap_or(0)));
     Ok(best.map(|best| {
         let photo = best.picture_xl.or(best.picture_big).or(best.picture_medium).or(best.picture);
@@ -536,13 +564,19 @@ async fn fetch_deezer_albums(svc: &Services, id: u64, max_pages: usize) -> Vec<A
             if title.is_empty() || !seen_ids.insert(rid.clone()) {
                 continue;
             }
-            let cover_url = r.cover_xl.or(r.cover_big).map(|u| glyph_protocol::images::high_quality_url(&u));
+            let cover_url = [r.cover_xl, r.cover_big]
+                .into_iter()
+                .flatten()
+                .find(|u| providers::deezer::is_valid_deezer_cover(u))
+                .map(|u| glyph_protocol::images::high_quality_url(&u));
             let cover_low_url = cover_url.as_deref().map(glyph_protocol::images::low_quality_url);
+            let cover_medium_url = cover_url.as_deref().map(glyph_protocol::images::medium_quality_url);
             raw.push(ArtistRelease {
                 id: rid,
                 title,
                 cover_url,
                 cover_low_url,
+                cover_medium_url,
                 released: r.release_date.filter(|d| d.len() == 10 && !d.starts_with("0000")),
                 record_type: r.record_type,
                 tracks: None,
@@ -754,6 +788,9 @@ async fn hydrate_similar_meta(svc: &Arc<Services>, items: &mut [ArtistMetaItem])
                 items[i].photo = m.photo;
                 items[i].photo_low = m.photo_low.or_else(|| {
                     items[i].photo.as_deref().map(glyph_protocol::images::low_quality_url)
+                });
+                items[i].photo_medium = m.photo_medium.or_else(|| {
+                    items[i].photo.as_deref().map(glyph_protocol::images::medium_quality_url)
                 });
             }
         }
@@ -1033,8 +1070,13 @@ pub async fn lookup_with_follows(
         .unwrap_or(name)
         .to_string();
 
-    // Reject Deezer artist pictures that are actually auto-substituted album/song covers.
-    let real_dz_photo = dz.and_then(|f| f.photo.as_deref()).and_then(|u| {
+    // Reject Deezer artist pictures that are actually auto-substituted album/song covers
+    // when looking for a real portrait, keeping a non-blank fallback only as last resort.
+    let non_blank_dz_photo = dz
+        .and_then(|f| f.photo.as_deref())
+        .filter(|u| !u.contains("/images/artist/") || deezer_image_hash(u).is_some())
+        .map(str::to_string);
+    let real_dz_photo = non_blank_dz_photo.as_deref().and_then(|u| {
         let covers = top
             .iter()
             .filter_map(|t| t.cover_url.as_deref())
@@ -1042,6 +1084,7 @@ pub async fn lookup_with_follows(
         (!is_deezer_fake_cover(u, covers)).then(|| u.to_string())
     });
     let sp_photo = sp.and_then(|s| s.photo.clone());
+    let ytm_photo = ytm.and_then(|y| y.photo.clone());
     let sc_photo = sc.and_then(|s| s.photo.clone());
     let sc_banner = sc.and_then(|s| s.banner.clone());
     let audius_photo = audius.and_then(|a| a.photo.clone());
@@ -1058,6 +1101,7 @@ pub async fn lookup_with_follows(
     let pre_photo = sp_photo
         .clone()
         .or_else(|| real_dz_photo.clone())
+        .or_else(|| ytm_photo.clone())
         .or_else(|| sc_photo.clone())
         .or_else(|| audius_photo.clone())
         .or_else(|| wiki_img.clone());
@@ -1091,20 +1135,43 @@ pub async fn lookup_with_follows(
         audius.and_then(|a| a.followers),
     ]);
 
-    // Priority: Spotify -> real Deezer -> YouTube -> SoundCloud -> Audius -> Wikipedia.
-    // Song covers are never returned here; clients fall back to a song cover only as last resort.
-    let photo = sp_photo
+    // Priority: Spotify -> real Deezer -> YouTube Music -> YouTube channel -> SoundCloud -> Audius -> Wikipedia.
+    // Only when none of those has a real portrait, fall back to the artist's non-blank
+    // release/song artwork so the artist never renders as an empty silhouette.
+    let mut raw_photo = sp_photo
         .or(real_dz_photo)
+        .or(ytm_photo)
         .or(yt_photo)
         .or(sc_photo)
         .or(audius_photo)
-        .or_else(|| wiki_img.clone())
-        .map(|u| glyph_protocol::images::high_quality_url(&u));
+        .or_else(|| wiki_img.clone());
+    if raw_photo.is_none() {
+        raw_photo = non_blank_dz_photo
+            .or_else(|| top.iter().find_map(|t| t.cover_url.clone()))
+            .or_else(|| releases.iter().find_map(|r| r.cover_url.clone()));
+    }
+    if raw_photo.is_none() {
+        raw_photo = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::itunes::lookup_artist_cover(svc, name))
+            .await
+            .and_then(Result::ok)
+            .flatten();
+    }
+    let photo = raw_photo.map(|u| glyph_protocol::images::high_quality_url(&u));
     let photo_low = photo.as_deref().map(|u| {
         if wiki_img.as_deref() == Some(u) {
             wiki_thumb.clone().unwrap_or_else(|| glyph_protocol::images::low_quality_url(u))
         } else {
             glyph_protocol::images::low_quality_url(u)
+        }
+    });
+    let photo_medium = photo.as_deref().map(|u| {
+        if wiki_img.as_deref() == Some(u) {
+            wiki_thumb
+                .as_deref()
+                .map(glyph_protocol::images::medium_quality_url)
+                .unwrap_or_else(|| glyph_protocol::images::medium_quality_url(u))
+        } else {
+            glyph_protocol::images::medium_quality_url(u)
         }
     });
     let banner = yt_banner
@@ -1120,6 +1187,18 @@ pub async fn lookup_with_follows(
             photo_low.clone().unwrap_or_else(|| glyph_protocol::images::low_banner_url(u))
         } else {
             glyph_protocol::images::low_banner_url(u)
+        }
+    });
+    let banner_medium = banner.as_deref().map(|u| {
+        if wiki_img.as_deref() == Some(u) {
+            wiki_thumb
+                .as_deref()
+                .map(glyph_protocol::images::medium_banner_url)
+                .unwrap_or_else(|| glyph_protocol::images::medium_banner_url(u))
+        } else if photo.as_deref() == Some(u) {
+            photo_medium.clone().unwrap_or_else(|| glyph_protocol::images::medium_banner_url(u))
+        } else {
+            glyph_protocol::images::medium_banner_url(u)
         }
     });
 
@@ -1163,7 +1242,8 @@ pub async fn lookup_with_follows(
         .map(|(n, p)| {
             let high = p.map(|u| glyph_protocol::images::high_quality_url(&u));
             let low = high.as_deref().map(glyph_protocol::images::low_quality_url);
-            ArtistMetaItem { name: n, photo: high, photo_low: low, verified: None }
+            let medium = high.as_deref().map(glyph_protocol::images::medium_quality_url);
+            ArtistMetaItem { name: n, photo: high, photo_low: low, photo_medium: medium, verified: None }
         })
         .collect();
     hydrate_similar_meta(svc, &mut similar_artists).await;
@@ -1179,8 +1259,10 @@ pub async fn lookup_with_follows(
         url,
         photo: photo.clone(),
         photo_low: photo_low.clone(),
+        photo_medium: photo_medium.clone(),
         banner,
         banner_low,
+        banner_medium,
         fans,
         glyph_fans: None,
         verified,
@@ -1207,8 +1289,9 @@ pub async fn lookup_with_follows(
 
     // Also update the lightweight artist-meta cache whenever verification was definitive.
     if let Some(v) = verified_opt {
-        let meta = CachedArtistMeta { name: canonical_name, photo, photo_low, verified: v };
-        cache::put_json(&*svc.cache, &meta_key(name), &meta, ARTIST_META_TTL).await;
+        let meta_ttl = if photo.is_some() { ARTIST_META_TTL } else { 6 * crate::cache::HOUR };
+        let meta = CachedArtistMeta { name: canonical_name, photo, photo_low, photo_medium, verified: v };
+        cache::put_json(&*svc.cache, &meta_key(name), &meta, meta_ttl).await;
     }
 
     let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
@@ -1222,6 +1305,7 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
     let dz_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, lookup_deezer(svc, name));
     let it_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::itunes::lookup_artist(svc, name));
     let au_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::audius::lookup_artist(svc, name));
+    let ytm_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_music_artist(svc, name));
     let sc_fut = async {
         if svc.config.provider_enabled(glyph_protocol::ProviderId::SoundCloud) {
             with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::soundcloud::lookup_artist(svc, name))
@@ -1240,28 +1324,36 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
             None
         }
     };
-    let (dz_res, it_res, au_res, sc_res, sp_res) = futures::join!(dz_fut, it_fut, au_fut, sc_fut, sp_fut);
+    let (dz_res, it_res, au_res, ytm_res, sc_res, sp_res) =
+        futures::join!(dz_fut, it_fut, au_fut, ytm_fut, sc_fut, sp_fut);
 
     let dz = dz_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let au = au_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
+    let ytm = ytm_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let sc = sc_res.as_ref().and_then(|o| o.as_ref());
     let sp = sp_res.as_ref().and_then(|o| o.as_ref());
 
     let sp_photo = sp.and_then(|s| s.photo.clone());
+    let ytm_photo = ytm.and_then(|y| y.photo.clone());
     let sc_photo = sc.and_then(|s| s.photo.clone());
     let au_photo = au.and_then(|a| a.photo.clone());
 
+    let non_blank_dz_photo = dz
+        .and_then(|d| d.photo.as_deref())
+        .filter(|u| !u.contains("/images/artist/") || deezer_image_hash(u).is_some())
+        .map(str::to_string);
+
     // Only validate Deezer's picture against its top track covers when Spotify didn't
     // already supply a portrait.
+    let mut dz_top_cover: Option<String> = None;
     let real_dz_photo = if sp_photo.is_some() {
         None
-    } else if let Some(u) = dz.and_then(|d| d.photo.as_deref()) {
-        if is_deezer_fake_cover(u, std::iter::empty()) {
-            None
-        } else if let Some(id) = dz.and_then(|d| d.id) {
+    } else if let Some(u) = non_blank_dz_photo.as_deref() {
+        if let Some(id) = dz.and_then(|d| d.id) {
             let top = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, fetch_deezer_top_limit(svc, id, 10))
                 .await
                 .unwrap_or_default();
+            dz_top_cover = top.iter().find_map(|t| t.cover_url.clone());
             let covers = top.iter().filter_map(|t| t.cover_url.as_deref());
             (!is_deezer_fake_cover(u, covers)).then(|| u.to_string())
         } else {
@@ -1271,13 +1363,28 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
         None
     };
 
-    let mut photo = sp_photo.or(real_dz_photo).or(sc_photo).or(au_photo);
+    let mut photo = sp_photo.or(real_dz_photo).or(ytm_photo).or(sc_photo).or(au_photo);
+    let mut wiki_musical = false;
     if photo.is_none() {
-        photo = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_artist(svc, name, false))
+        let yt_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_artist(svc, name, false));
+        let wiki_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, lookup_wikipedia(svc, name, "en"));
+        let (yt_res, wiki_res) = futures::join!(yt_fut, wiki_fut);
+        let yt_photo = yt_res.and_then(Result::ok).flatten().and_then(|y| y.photo);
+        let wiki_artist = wiki_res.flatten();
+        wiki_musical = wiki_artist.is_some();
+        let wiki_photo = wiki_artist.and_then(|w| w.original_img.or(w.thumb_img));
+        photo = yt_photo.or(wiki_photo);
+    }
+    // Last-resort fallback only when every real portrait source failed:
+    // use non-blank Deezer picture, Deezer top track cover, or Apple Music artwork.
+    if photo.is_none() {
+        photo = non_blank_dz_photo.or(dz_top_cover);
+    }
+    if photo.is_none() {
+        photo = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::itunes::lookup_artist_cover(svc, name))
             .await
             .and_then(Result::ok)
-            .flatten()
-            .and_then(|y| y.photo);
+            .flatten();
     }
 
     let signals = VerifySignals {
@@ -1298,16 +1405,24 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
             _ => None,
         },
         spotify_official: sp_res.as_ref().map(|o| o.is_some()),
-        wiki_musical: false,
+        wiki_musical,
     };
     let photo = photo.map(|u| glyph_protocol::images::high_quality_url(&u));
     let photo_low = photo.as_deref().map(glyph_protocol::images::low_quality_url);
+    let photo_medium = photo.as_deref().map(glyph_protocol::images::medium_quality_url);
     let verified = evaluate_verified(&signals);
     if let Some(v) = verified {
-        let meta = CachedArtistMeta { name: name.to_string(), photo: photo.clone(), photo_low: photo_low.clone(), verified: v };
-        cache::put_json(&*svc.cache, &meta_key(name), &meta, ARTIST_META_TTL).await;
+        let ttl = if photo.is_some() { ARTIST_META_TTL } else { 6 * crate::cache::HOUR };
+        let meta = CachedArtistMeta {
+            name: name.to_string(),
+            photo: photo.clone(),
+            photo_low: photo_low.clone(),
+            photo_medium: photo_medium.clone(),
+            verified: v,
+        };
+        cache::put_json(&*svc.cache, &meta_key(name), &meta, ttl).await;
     }
-    ArtistMetaItem { name: name.to_string(), photo, photo_low, verified }
+    ArtistMetaItem { name: name.to_string(), photo, photo_low, photo_medium, verified }
 }
 
 /// `POST /v1/artists/meta`: batch service-based verification and portrait lookup.
@@ -1341,11 +1456,12 @@ pub async fn batch_meta(svc: &Arc<Services>, req: ArtistsMetaRequest) -> Result<
         if let Some(m) = hit {
             let photo = m.photo.map(|u| glyph_protocol::images::high_quality_url(&u));
             let photo_low = m.photo_low.or_else(|| photo.as_deref().map(glyph_protocol::images::low_quality_url));
-            out[i] = Some(ArtistMetaItem { name, photo, photo_low, verified: Some(m.verified) });
+            let photo_medium = m.photo_medium.or_else(|| photo.as_deref().map(glyph_protocol::images::medium_quality_url));
+            out[i] = Some(ArtistMetaItem { name, photo, photo_low, photo_medium, verified: Some(m.verified) });
         } else if todo.len() < MAX_META_UNCACHED {
             todo.push((i, name));
         } else {
-            out[i] = Some(ArtistMetaItem { name, photo: None, photo_low: None, verified: None });
+            out[i] = Some(ArtistMetaItem { name, photo: None, photo_low: None, photo_medium: None, verified: None });
         }
     }
 
@@ -1660,5 +1776,43 @@ mod tests {
         let r4 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
         assert_eq!(r4.fans, Some(2_541));
         assert_eq!(r4.glyph_fans, Some(1));
+    }
+
+    #[test]
+    fn batch_meta_uses_youtube_music_portrait_and_falls_back_to_cover_when_no_portrait_exists() {
+        let h = harness(Default::default());
+        h.http.on("api.deezer.com/search/artist", 200, r#"{"data":[]}"#);
+        h.http.on("itunes.apple.com/search", 200, r#"{"results":[]}"#);
+        h.http.on("audius.co/v1/users/search", 200, r#"{"data":[]}"#);
+        h.http.on(
+            "music.youtube.com/youtubei/v1/search",
+            200,
+            r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"musicShelfRenderer":{"contents":[{"musicResponsiveListItemRenderer":{"thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[{"url":"https://lh3.googleusercontent.com/ytm-rp=w120-h120-p-l90-rj"}]}}},"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"RomancePlanet"}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist • 3.2M monthly audience"}]}}}]}}]}}]}}}}]}}}"#,
+        );
+
+        let resp = block_on(batch_meta(&h.svc, ArtistsMetaRequest { names: vec!["RomancePlanet".into()] })).unwrap();
+        assert_eq!(resp.items.len(), 1);
+        assert_eq!(
+            resp.items[0].photo.as_deref(),
+            Some("https://lh3.googleusercontent.com/ytm-rp=w1000-h1000-p-l90-rj")
+        );
+
+        // When every portrait source fails, fall back to Apple Music song artwork so the artist is not blank.
+        let h2 = harness(Default::default());
+        h2.http.on("api.deezer.com/search/artist", 200, r#"{"data":[]}"#);
+        h2.http.on("audius.co/v1/users/search", 200, r#"{"data":[]}"#);
+        h2.http.on("music.youtube.com/youtubei/v1/search", 200, r#"{"contents":{}}"#);
+        h2.http.on("www.youtube.com/youtubei/v1/search", 200, r#"{"contents":{}}"#);
+        h2.http.on("en.wikipedia.org/w/api.php", 200, r#"{"query":{"search":[]}}"#);
+        h2.http.on(
+            "itunes.apple.com/search",
+            200,
+            r#"{"results":[{"artistName":"7racks","trackName":"Night","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg"}]}"#,
+        );
+        let resp2 = block_on(batch_meta(&h2.svc, ArtistsMetaRequest { names: vec!["7racks".into()] })).unwrap();
+        assert_eq!(
+            resp2.items[0].photo.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/x/1000x1000bb.jpg")
+        );
     }
 }

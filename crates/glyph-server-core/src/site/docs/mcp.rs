@@ -22,7 +22,7 @@ const MAX_RESULTS: usize = 10;
 const PER_PAGE: usize = 3;
 const SNIPPET: usize = 260;
 
-const INSTRUCTIONS: &str = "Glyph's documentation: how to use the Glyph desktop app (search, library, local files, downloads, sound and equalizer, Now Playing, keyboard shortcuts, settings, accounts, devices, plugins), how to self-host the server, the CLI and the API, and how to write plugins. For a how-to question call search_docs with a few English keywords, then read_doc on the best result for the whole page before you answer. Settings paths are written like Settings › Playback › Player. Cite the page address.";
+const INSTRUCTIONS: &str = "Glyph's documentation and error code directory: how to use the Glyph desktop app (search, library, local files, downloads, sound and equalizer, Now Playing, keyboard shortcuts, settings, accounts, devices, plugins), how to self-host the server, the CLI and the API, how to write plugins, and every GX-AREA-NNN error code. For a how-to question call search_docs with a few English keywords, then read_doc on the best result before you answer. When a user gives an error code like GX-PLAY-012 or gx-sync-003, call lookup_error directly (or search_errors for symptoms). Settings paths are written like Settings › Playback › Player. Cite the page address.";
 
 /// The MCP endpoint of the docs.
 pub fn owns(req: &Request) -> bool {
@@ -122,7 +122,7 @@ async fn answer(svc: &Services, req: &Request, msg: &Value) -> Option<Value> {
 
 fn tools() -> Value {
     let read_only = json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
-    json!([
+    let mut list = json!([
         {
             "name": "search_docs",
             "title": "Search the Glyph docs",
@@ -156,9 +156,13 @@ fn tools() -> Value {
             "title": "List the docs pages",
             "description": "Every page of Glyph's documentation, grouped as in the navigation, each with its path and a one-line description.",
             "inputSchema": { "type": "object", "properties": {} },
-            "annotations": read_only.clone(),
+            "annotations": read_only,
         }
-    ])
+    ]);
+    if let Some(arr) = list.as_array_mut() {
+        arr.extend(crate::site::errors::mcp_tools());
+    }
+    list
 }
 
 /// A tool name this server does not have.
@@ -174,7 +178,8 @@ fn text_result(text: String, structured: Option<Value>) -> Value {
 
 /// A failed tool call: told to the agent, not a protocol error.
 fn tool_error(text: &str) -> Value {
-    json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+    let tagged = glyph_errors::append_code(text, glyph_errors::codes::GX_MCP_011);
+    json!({ "content": [{ "type": "text", "text": tagged }], "isError": true })
 }
 
 /// Lightweight docs metadata (commit + navigation only — 1 fetch, never loads all pages).
@@ -240,6 +245,9 @@ async fn call(svc: &Services, req: &Request, name: &str, args: &Value) -> Result
 }
 
 async fn run_tool(svc: &Services, origin: String, name: &str, args: &Value) -> Result<Value, Unknown> {
+    if let Some(res) = crate::site::errors::mcp_call_tool(crate::site::errors::ERRORS_ORIGIN, name, args) {
+        return Ok(res);
+    }
     if !matches!(name, "search_docs" | "read_doc" | "list_docs") {
         return Err(Unknown);
     }
@@ -739,7 +747,10 @@ mod tests {
         assert_eq!(note.status, 202);
         let tools = json_of(&rpc(&s, "docs.glyph.my", "/mcp", json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })));
         let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["search_docs", "read_doc", "list_docs"]);
+        assert_eq!(
+            names,
+            ["search_docs", "read_doc", "list_docs", "lookup_error", "search_errors", "list_error_areas"]
+        );
         let unknown = json_of(&rpc(&s, "docs.glyph.my", "/mcp", json!({ "jsonrpc": "2.0", "id": 3, "method": "nope" })));
         assert_eq!(unknown["error"]["code"], -32601);
         // Also under /docs/mcp on the API host, and never on GET.

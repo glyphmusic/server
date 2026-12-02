@@ -17,7 +17,7 @@ use crate::search::is_skipped;
 use crate::server::{parse_body, Request, Response, Server};
 use crate::traits::{Method, RateDecision, Services};
 use auth::{ACCESS_TTL_S, REFRESH_TTL_S};
-use glyph_protocol::{ApiError, ProviderId, PROTOCOL_VERSION};
+use glyph_protocol::{ProviderId, PROTOCOL_VERSION};
 use host::HostError;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -153,10 +153,7 @@ fn host_err(e: HostError) -> ApiErr {
 }
 
 fn limited(code: &str, msg: &str, retry: u64) -> ApiErr {
-    ApiErr {
-        status: 429,
-        body: ApiError { code: code.into(), message: msg.into(), retry_after_s: Some(retry) },
-    }
+    ApiErr::with_retry(429, code, msg, retry)
 }
 
 fn limits_of(svc: &Services) -> Limits {

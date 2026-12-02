@@ -1326,8 +1326,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-errors"
+version = "0.15.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "glyph-protocol"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "minisign-verify",
  "serde",
@@ -1336,13 +1343,14 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-core"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "argon2",
  "async-trait",
  "base64 0.22.1",
  "flate2",
  "futures",
+ "glyph-errors",
  "glyph-protocol",
  "hmac",
  "image",
@@ -1358,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-native"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1371,6 +1379,7 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.3.4",
+ "glyph-errors",
  "glyph-protocol",
  "glyph-server-core",
  "keyring",
@@ -1397,12 +1406,13 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-worker"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "async-trait",
  "console_error_panic_hook",
  "futures",
  "getrandom 0.2.17",
+ "glyph-errors",
  "glyph-protocol",
  "glyph-server-core",
  "serde",

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.1 - 2026-12-02
+
+### Added
+
+- **Glyph error codes (`errors.glyph.my`, `/errors`)**: every API error now carries an optional `error_code` (`GX-AREA-NNN`) next to the protocol code, and the server serves the full error directory (HTML, Markdown, JSON, `llms.txt`, `llms-full.txt`, per-code pages) plus MCP tools `lookup_error`, `search_errors` and `list_error_areas`. Built from the shared `release-errors` snapshot, so it works offline and on self-hosted servers.
+- **Medium-resolution images**: artists, releases and provider covers now carry a `photo_medium`/`banner_medium`/`cover_medium_url` tier between low and high, matching the shared `images` protocol module. iTunes artist lookup accepts close name variants and can fetch high-resolution cover art for a track.
+
+### Changed
+
+- **Snapshots**: `release-protocol` refreshed to `0.15.1`, new `release-errors` snapshot of `glyphmusic/apps` with a CI check (`scripts/check-errors.mjs`), and refreshed embedded desktop (`0.15.1`), server (`0.13.1`), r-dlp (`0.2.4`) and companion changelogs.
+
+No migration needed.
+
 ## 0.13.0 - 2026-12-01
 
 ### Added

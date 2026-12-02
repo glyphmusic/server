@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["release-protocol"]
+exclude = ["release-protocol", "release-errors"]
 members = [
     "crates/glyph-server-core",
     "crates/glyph-server-worker",
@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.13.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/glyphmusic/server"
@@ -17,6 +17,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 # Shared wire snapshot ships with the server, so a source clone builds alone.
 # Refresh from the desktop checkout with node scripts/snapshot-protocol.mjs.
+glyph-errors = { path = "release-errors" }
 glyph-protocol = { path = "release-protocol" }
 glyph-server-core = { path = "crates/glyph-server-core" }
 serde = { version = "1", features = ["derive"] }

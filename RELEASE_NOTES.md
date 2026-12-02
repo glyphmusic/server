@@ -1,7 +1,7 @@
-# Glyph server 0.13.0 - 2026-12-01
+# Glyph server 0.13.1 - 2026-12-02
 
-- **Synced plugins & offline AI plugin delivery**: `/v1/plugins/sync/*` and `/v1/sync/plugins/{sha256}` (R2-backed `.zip` blobs) plus server-side MCP execution for plugin tools when devices are offline.
-- **Progressive image variants & Docs MCP**: shared `images` protocol support for provider image sizing and expanded Docs MCP handling.
-- **Protocol & changelog snapshots**: updated `release-protocol` to `0.15.0` and refreshed embedded changelogs.
+- **Glyph error codes**: every API error now includes an optional `error_code` (`GX-AREA-NNN`), and the server serves the full error directory at `errors.glyph.my` and `/errors` (HTML, Markdown, JSON, `llms.txt`, per-code pages) with MCP tools `lookup_error`, `search_errors` and `list_error_areas`.
+- **Medium-resolution images**: artists, releases and covers now have a medium tier between low and high, with better iTunes artist matching and cover art.
+- **Snapshots**: `release-protocol` 0.15.1, new `release-errors` snapshot with a CI check, refreshed embedded changelogs.
 
-See CHANGELOG.md for details.
+No migration needed. See CHANGELOG.md for details.

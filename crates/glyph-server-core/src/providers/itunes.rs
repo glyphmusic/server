@@ -20,6 +20,10 @@ struct ItunesSong {
     track_name: String,
     #[serde(rename = "artistName", default)]
     artist_name: String,
+    #[serde(rename = "collectionName")]
+    collection_name: Option<String>,
+    #[serde(rename = "artworkUrl100")]
+    artwork_url_100: Option<String>,
     #[serde(rename = "trackTimeMillis", default, deserialize_with = "de_u64_lenient")]
     track_time_millis: Option<u64>,
     #[serde(rename = "trackExplicitness")]
@@ -106,7 +110,7 @@ pub async fn rate_track(svc: &Services, track: &Track) -> PResult<Option<Explici
     Ok(best_rating)
 }
 
-/// Looks up an official artist entry in Apple Music / iTunes by exact normalized name.
+/// Looks up an official artist entry in Apple Music / iTunes by normalized name.
 pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<ItunesArtist>> {
     let url = build_url(
         "https://itunes.apple.com/search",
@@ -120,13 +124,79 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<ItunesA
     let best = resp
         .results
         .into_iter()
-        .filter(|a| plain_words(&a.artist_name) == want)
+        .filter(|a| crate::merge::artist_names_match(&a.artist_name, name))
         .max_by_key(|a| (a.amg_artist_id.is_some(), a.artist_link_url.is_some()));
     Ok(best.map(|a| ItunesArtist {
         name: a.artist_name,
         url: a.artist_link_url.filter(|u| u.starts_with("https://")),
         genre: a.primary_genre_name.filter(|g| !g.trim().is_empty()),
     }))
+}
+
+/// Looks up high-resolution cover art (and album name) for a track in Apple Music / iTunes.
+pub async fn lookup_cover(svc: &Services, track: &Track) -> PResult<Option<(String, Option<String>)>> {
+    let raw_q = format!("{} {}", track.artist.trim(), track.title.trim());
+    let clean_artist = crate::merge::normalize_artist(&track.artist);
+    let clean_title = crate::merge::loose_title(&track.title);
+    let clean_q = format!("{clean_artist} {clean_title}");
+    let mut queries = vec![raw_q.trim().to_string()];
+    if !clean_artist.is_empty() && !clean_title.is_empty() && !clean_q.eq_ignore_ascii_case(raw_q.trim()) {
+        queries.push(clean_q);
+    }
+    for q in queries {
+        if q.is_empty() {
+            continue;
+        }
+        let url = build_url(
+            "https://itunes.apple.com/search",
+            &[("term", q.as_str()), ("media", "music"), ("entity", "song"), ("limit", "8")],
+        );
+        let resp: SearchResp<ItunesSong> = fetch_json(svc, HttpRequest::get(url)).await?;
+        let mut best: Option<(f32, String, Option<String>)> = None;
+        for item in resp.results {
+            let Some(art) = item.artwork_url_100.filter(|u| u.starts_with("https://") && glyph_protocol::cover_cache_allowed(u)) else {
+                continue;
+            };
+            if !crate::merge::artists_match(&track.artist, &item.artist_name) {
+                continue;
+            }
+            let sim = crate::merge::title_similarity(&track.title, &item.track_name);
+            if sim < 0.72 {
+                continue;
+            }
+            let album = item.collection_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if best.as_ref().is_none_or(|(s, _, _)| sim > *s) {
+                best = Some((sim, glyph_protocol::images::high_quality_url(&art), album));
+            }
+        }
+        if let Some((_, art, album)) = best {
+            return Ok(Some((art, album)));
+        }
+    }
+    Ok(None)
+}
+
+/// Last-resort artwork for an artist from their top song in Apple Music / iTunes.
+pub async fn lookup_artist_cover(svc: &Services, name: &str) -> PResult<Option<String>> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let url = build_url(
+        "https://itunes.apple.com/search",
+        &[("term", trimmed), ("media", "music"), ("entity", "song"), ("limit", "8")],
+    );
+    let resp: SearchResp<ItunesSong> = fetch_json(svc, HttpRequest::get(url)).await?;
+    let hit = resp
+        .results
+        .into_iter()
+        .find(|item| {
+            crate::merge::artist_names_match(&item.artist_name, trimmed)
+                && item.artwork_url_100.as_deref().is_some_and(|u| u.starts_with("https://") && glyph_protocol::cover_cache_allowed(u))
+        })
+        .and_then(|item| item.artwork_url_100)
+        .map(|u| glyph_protocol::images::high_quality_url(&u));
+    Ok(hit)
 }
 
 #[cfg(test)]

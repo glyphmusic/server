@@ -35,6 +35,22 @@ pub(crate) struct DzAlbum {
     pub cover_medium: Option<String>,
 }
 
+/// `false` for blank/empty-MD5 Deezer placeholder covers.
+pub(crate) fn is_valid_deezer_cover(url: &str) -> bool {
+    const EMPTY_HASH: &str = "d41d8cd98f00b204e9800998ecf8427e";
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((_, rest)) = trimmed.split_once("/images/cover/") {
+        let Some(hash) = rest.split('/').next() else {
+            return false;
+        };
+        return !hash.is_empty() && !hash.eq_ignore_ascii_case(EMPTY_HASH);
+    }
+    true
+}
+
 pub(crate) fn to_candidate(t: DzTrack) -> Candidate {
     let mut out = new_track(
         t.id.to_string(),
@@ -53,10 +69,10 @@ pub(crate) fn to_candidate(t: DzTrack) -> Candidate {
     }
     if let Some(a) = t.album {
         out.album = a.title;
-        out.cover_url = a
-            .cover_xl
-            .or(a.cover_big)
-            .or(a.cover_medium)
+        out.cover_url = [a.cover_xl, a.cover_big, a.cover_medium]
+            .into_iter()
+            .flatten()
+            .find(|u| is_valid_deezer_cover(u))
             .map(|u| glyph_protocol::images::high_quality_url(&u));
     }
     let pb = t

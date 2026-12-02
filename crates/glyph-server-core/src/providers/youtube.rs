@@ -161,6 +161,7 @@ pub struct YouTubeArtist {
 pub struct YouTubeMusicArtist {
     pub name: String,
     pub audience: Option<u64>,
+    pub photo: Option<String>,
 }
 
 /// Parses a single numeric token with optional commas or K/M/B suffix
@@ -269,7 +270,7 @@ fn channel_renderers<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json:
 
 fn strip_channel_suffix(title: &str) -> &str {
     let t = title.trim();
-    for suffix in [" official", " music", "vevo"] {
+    for suffix in [" official", " music", "vevo", " tv", " records"] {
         if t.len() > suffix.len() && t[t.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
             return t[..t.len() - suffix.len()].trim();
         }
@@ -327,13 +328,14 @@ fn parse_channel_hit(v: &serde_json::Value, name: &str) -> Option<(String, Optio
             .collect();
         let has_audio = badges.iter().any(|b| *b == "AUDIO_BADGE" || *b == "BADGE_STYLE_TYPE_VERIFIED_ARTIST");
         let has_verified = has_audio || badges.iter().any(|b| *b == "CHECK_CIRCLE_THICK" || *b == "BADGE_STYLE_TYPE_VERIFIED");
-        let exact = crate::merge::plain_words(&title) == want;
-        let suffix_match = has_audio && crate::merge::plain_words(strip_channel_suffix(&title)) == want;
+        let exact = crate::merge::artist_names_match(&title, name);
+        let subs = channel_subscribers(r);
+        let suffix_match = (has_audio || has_verified || subs.is_some_and(|n| n >= 100))
+            && crate::merge::artist_names_match(strip_channel_suffix(&title), name);
         if !exact && !suffix_match {
             continue;
         }
         let photo = last_thumb_url(r["thumbnail"]["thumbnails"].as_array(), Some(800));
-        let subs = channel_subscribers(r);
         let score = (has_audio, exact, has_verified);
         if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
             best = Some((score, cid.to_string(), photo, subs));
@@ -417,13 +419,13 @@ fn parse_music_artist_hit(v: &serde_json::Value, name: &str) -> Option<YouTubeMu
     }
     let mut items = Vec::new();
     music_list_items(v, &mut items);
-    let mut best: Option<(u64, YouTubeMusicArtist)> = None;
+    let mut best: Option<((bool, u64), YouTubeMusicArtist)> = None;
     for item in items {
         let Some(cols) = item["flexColumns"].as_array() else { continue };
         let Some(title) = cols.first().and_then(|c| text_of(&c["musicResponsiveListItemFlexColumnRenderer"]["text"])) else {
             continue;
         };
-        if crate::merge::plain_words(&title) != want {
+        if !crate::merge::artist_names_match(&title, name) {
             continue;
         }
         let subtitle_node = cols.get(1).map(|c| &c["musicResponsiveListItemFlexColumnRenderer"]["text"]);
@@ -437,9 +439,13 @@ fn parse_music_artist_hit(v: &serde_json::Value, name: &str) -> Option<YouTubeMu
                 .and_then(|n| n["accessibility"]["accessibilityData"]["label"].as_str())
                 .and_then(parse_audience_phrase)
         });
-        let score = audience.unwrap_or(0);
+        let photo = last_thumb_url(
+            item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"].as_array(),
+            Some(800),
+        );
+        let score = (photo.is_some(), audience.unwrap_or(0));
         if best.as_ref().is_none_or(|(b, _)| score > *b) {
-            best = Some((score, YouTubeMusicArtist { name: title, audience }));
+            best = Some((score, YouTubeMusicArtist { name: title, audience, photo }));
         }
     }
     best.map(|(_, a)| a)

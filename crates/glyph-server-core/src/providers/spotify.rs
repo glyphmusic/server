@@ -126,7 +126,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<Spotify
         .artists
         .items
         .into_iter()
-        .filter(|a| !want.is_empty() && crate::merge::plain_words(&a.name) == want)
+        .filter(|a| !want.is_empty() && crate::merge::artist_names_match(&a.name, name))
         .max_by_key(|a| a.followers.as_ref().and_then(|f| f.total).unwrap_or(0));
     Ok(hit.map(|a| {
         let photo = a

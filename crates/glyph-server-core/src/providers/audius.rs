@@ -127,8 +127,8 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<AudiusA
         .data
         .into_iter()
         .filter(|u| {
-            crate::merge::plain_words(&u.name) == want
-                || u.handle.as_deref().is_some_and(|h| crate::merge::plain_words(h) == want)
+            crate::merge::artist_names_match(&u.name, name)
+                || u.handle.as_deref().is_some_and(|h| crate::merge::artist_names_match(h, name))
         })
         .max_by_key(|u| (u.is_verified, u.follower_count.unwrap_or(0)));
     Ok(best.map(|u| AudiusArtist {

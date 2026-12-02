@@ -248,10 +248,11 @@ async function api(path, body, method) {
 }
 function fail(e, where) {
   const el = $(where || "err");
-  if (e && e.name === "NotAllowedError") { el.textContent = "!! " + T.cancelled; return; }
-  if (e && T[e.code] && !e.code.startsWith("handle_")) { el.textContent = "!! " + T[e.code]; return; }
+  const gx = e && e.error_code ? (" · " + String(e.error_code).toLowerCase()) : "";
+  if (e && e.name === "NotAllowedError") { el.textContent = "!! " + T.cancelled + gx; return; }
+  if (e && T[e.code] && !e.code.startsWith("handle_")) { el.textContent = "!! " + T[e.code] + gx; return; }
   el.textContent = "!! " + (e && e.code === "login_expired" ? T.expired
-    : (e && e.code && e.code.startsWith("handle_")) ? ("@ " + (T[e.code.slice(7)] || T.failed)) : T.failed);
+    : (e && e.code && e.code.startsWith("handle_")) ? ("@ " + (T[e.code.slice(7)] || T.failed)) : T.failed) + gx;
 }
 // Same spinner as the app: | / - \
 async function busy(btn, fn) {

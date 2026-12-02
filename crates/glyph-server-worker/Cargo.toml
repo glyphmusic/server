@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 # The Worker SDK only makes sense on wasm32; on native targets this crate is
 # an empty shell so `cargo test --workspace` keeps working everywhere.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+glyph-errors.workspace = true
 glyph-server-core.workspace = true
 glyph-protocol.workspace = true
 serde_json.workspace = true

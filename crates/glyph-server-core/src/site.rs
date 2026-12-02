@@ -8,6 +8,7 @@
 
 pub mod changelog;
 pub mod docs;
+pub mod errors;
 pub mod plugins;
 pub mod web;
 
@@ -217,7 +218,8 @@ pub fn as_page(lang: Option<crate::share::Lang>, r: Response) -> Response {
     let Some(l) = lang.filter(|_| r.status >= 400 && json) else { return r };
     let err: Option<glyph_protocol::ApiError> = r.bytes().and_then(|b| serde_json::from_slice(b).ok());
     let code = err.as_ref().map_or("", |e| e.code.as_str());
-    crate::share::error_page(r.status, code, err.as_ref().and_then(|e| e.retry_after_s), l)
+    let gx = err.as_ref().and_then(|e| e.error_code.as_deref());
+    crate::share::error_page(r.status, code, gx, err.as_ref().and_then(|e| e.retry_after_s), l)
 }
 
 /// An HTML page of the site with its security headers.
@@ -297,10 +299,10 @@ mod tests {
         assert!(api.headers.iter().any(|(k, v)| k == "content-type" && v.starts_with("application/json")));
         let curl = block_on(s.handle(Request::new(Method::Get, "/nope", vec![], vec![], Some("1.2.3.4".into()))));
         assert!(curl.headers.iter().any(|(k, v)| k == "content-type" && v.starts_with("application/json")));
-        let busy = crate::share::error_page(429, "rate_limited", Some(7), crate::share::Lang::En);
+        let busy = crate::share::error_page(429, "rate_limited", None, Some(7), crate::share::Lang::En);
         let busy_html = String::from_utf8_lossy(busy.bytes().unwrap()).to_string();
-        assert!(busy_html.contains("Try again in 7 s.") && busy.headers.iter().any(|(k, v)| k == "retry-after" && v == "7"));
-        assert!(String::from_utf8_lossy(crate::share::error_page(503, "queue_full", None, crate::share::Lang::En).bytes().unwrap()).contains("Server busy"));
+        assert!(busy_html.contains("Try again in 7 s.") && busy_html.contains("gx-srv-005") && busy.headers.iter().any(|(k, v)| k == "retry-after" && v == "7"));
+        assert!(String::from_utf8_lossy(crate::share::error_page(503, "queue_full", None, None, crate::share::Lang::En).bytes().unwrap()).contains("Server busy"));
     }
 
     #[test]

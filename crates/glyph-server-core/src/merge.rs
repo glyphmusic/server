@@ -21,7 +21,26 @@ fn has_noise(s: &str) -> bool {
     NOISE.iter().any(|n| contains_words(&words, n))
 }
 
-/// Lowercase alphanumeric words separated by single spaces.
+fn fold_char(c: char, out: &mut String) {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => out.push('a'),
+        'ç' | 'ć' | 'č' => out.push('c'),
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ě' => out.push('e'),
+        'ì' | 'í' | 'î' | 'ï' | 'ī' => out.push('i'),
+        'ñ' | 'ń' => out.push('n'),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => out.push('o'),
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' => out.push('u'),
+        'ý' | 'ÿ' => out.push('y'),
+        'š' | 'ś' => out.push('s'),
+        'ž' | 'ź' | 'ż' => out.push('z'),
+        'ß' => out.push_str("ss"),
+        'æ' => out.push_str("ae"),
+        'œ' => out.push_str("oe"),
+        _ => out.push(c),
+    }
+}
+
+/// Lowercase diacritic-folded alphanumeric words separated by single spaces.
 pub fn plain_words(s: &str) -> String {
     alnum_words(s)
 }
@@ -31,7 +50,9 @@ fn alnum_words(s: &str) -> String {
     let mut last_space = true;
     for c in s.chars() {
         if c.is_alphanumeric() {
-            out.extend(c.to_lowercase());
+            for lc in c.to_lowercase() {
+                fold_char(lc, &mut out);
+            }
             last_space = false;
         } else if !last_space {
             out.push(' ');
@@ -39,6 +60,81 @@ fn alnum_words(s: &str) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Strips all bracketed segments `(...)`, `[...]`, `{...}` from a string.
+pub fn strip_all_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Loose title normalization (strips all bracketed tags like `(Remix)`, `(with X)`, `(Deluxe)`).
+pub fn loose_title(title: &str) -> String {
+    let stripped = strip_all_brackets(title);
+    let candidate = normalize_title(&stripped);
+    if candidate.is_empty() {
+        normalize_title(title)
+    } else {
+        candidate
+    }
+}
+
+/// Canonical form of a single artist name for exact/near-exact cross-service matching:
+/// drops `" - Topic"`, folds diacritics, normalizes `&`/`+` to `and`, and drops leading `"the "`.
+fn canonical_artist_name(s: &str) -> String {
+    let trimmed = s.trim();
+    let no_topic = trimmed
+        .strip_suffix(" - Topic")
+        .or_else(|| trimmed.strip_suffix(" - topic"))
+        .unwrap_or(trimmed);
+    let replaced = no_topic.replace(" & ", " and ").replace(" + ", " and ");
+    let w = alnum_words(&replaced);
+    w.strip_prefix("the ").map(str::to_string).unwrap_or(w)
+}
+
+/// `true` when two single artist names refer to the same artist across services
+/// (handles diacritics, `&`/`and`, leading `The `, `" - Topic"`, and dot/space
+/// differences like `R.E.M.` vs `REM` or `Daft Punk` vs `DaftPunk`).
+pub fn artist_names_match(a: &str, b: &str) -> bool {
+    let ca = canonical_artist_name(a);
+    let cb = canonical_artist_name(b);
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    if ca == cb {
+        return true;
+    }
+    let pa = plain_words(a);
+    let pb = plain_words(b);
+    if !pa.is_empty() && pa == pb {
+        return true;
+    }
+    let compact_a: String = ca.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_b: String = cb.chars().filter(|c| !c.is_whitespace()).collect();
+    compact_a.len() >= 3 && compact_a == compact_b
+}
+
+/// Splits a multi-artist credit string into individual normalized artist names.
+fn split_artist_credits(s: &str) -> Vec<String> {
+    let trimmed = s.trim();
+    let no_topic = trimmed
+        .strip_suffix(" - Topic")
+        .or_else(|| trimmed.strip_suffix(" - topic"))
+        .unwrap_or(trimmed);
+    let mut parts = vec![no_topic];
+    for sep in [",", " feat.", " feat ", " ft.", " ft ", " featuring ", " & ", " x ", " X ", " × ", " / ", " with ", ";", " и "] {
+        parts = parts.into_iter().flat_map(|p| p.split(sep)).collect();
+    }
+    parts.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
 }
 
 /// Lowercase, drop bracketed noise like "(Official Audio)" / "[Remastered 2011]",
@@ -114,8 +210,16 @@ fn contains_words(hay: &str, needle: &str) -> bool {
 }
 
 pub fn artists_match(a: &str, b: &str) -> bool {
-    let (a, b) = (normalize_artist(a), normalize_artist(b));
-    !a.is_empty() && (a == b || contains_words(&a, &b) || contains_words(&b, &a))
+    if artist_names_match(a, b) {
+        return true;
+    }
+    let (na, nb) = (normalize_artist(a), normalize_artist(b));
+    if !na.is_empty() && !nb.is_empty() && (na == nb || contains_words(&na, &nb) || contains_words(&nb, &na)) {
+        return true;
+    }
+    let ca = split_artist_credits(a);
+    let cb = split_artist_credits(b);
+    ca.iter().any(|pa| cb.iter().any(|pb| artist_names_match(pa, pb)))
 }
 
 pub fn durations_match(a: Option<u64>, b: Option<u64>) -> bool {
@@ -153,6 +257,33 @@ pub fn word_similarity(a: &str, b: &str) -> f32 {
     let inter = wa.intersection(&wb).count() as f32;
     let union = wa.union(&wb).count() as f32;
     inter / union
+}
+
+/// Dice + containment similarity over normalized titles (also comparing bracket-stripped forms).
+pub fn title_similarity(a: &str, b: &str) -> f32 {
+    fn score_words(x: &str, y: &str) -> f32 {
+        if x.is_empty() || y.is_empty() {
+            return 0.0;
+        }
+        if x == y {
+            return 1.0;
+        }
+        let wx: BTreeSet<&str> = x.split_whitespace().collect();
+        let wy: BTreeSet<&str> = y.split_whitespace().collect();
+        if wx.is_empty() || wy.is_empty() {
+            return 0.0;
+        }
+        let inter = wx.intersection(&wy).count() as f32;
+        let dice = 2.0 * inter / (wx.len() + wy.len()) as f32;
+        let contain = inter / wx.len().min(wy.len()) as f32;
+        dice.max(contain * 0.85).min(0.99)
+    }
+    let na = normalize_title(a);
+    let nb = normalize_title(b);
+    let base = score_words(&na, &nb);
+    let la = loose_title(a);
+    let lb = loose_title(b);
+    base.max(score_words(&la, &lb) * 0.96)
 }
 
 /// Preference when choosing which copy of a song is the "primary" one.
@@ -397,5 +528,19 @@ mod tests {
         assert!(!yt2.explicit);
         assert_eq!(yt2.rating(), ExplicitRating::Unknown);
         assert!(yt2.explicit_unknown());
+    }
+
+    #[test]
+    fn artist_and_title_matching_handles_diacritics_spacing_and_brackets() {
+        assert!(artist_names_match("Beyoncé", "Beyonce"));
+        assert!(artist_names_match("Måneskin", "Maneskin"));
+        assert!(artist_names_match("Die Ärzte", "Die Arzte"));
+        assert!(artist_names_match("R.E.M.", "REM"));
+        assert!(artist_names_match("Daft Punk", "DaftPunk"));
+        assert!(artist_names_match("Simon & Garfunkel", "Simon and Garfunkel"));
+        assert!(artist_names_match("The Weeknd", "Weeknd"));
+        assert!(artists_match("Artist A, Artist B", "Artist B"));
+        assert!(title_similarity("Bad Guy (with Justin Bieber)", "Bad Guy") >= 0.8);
+        assert!(title_similarity("Déjà Vu (Deluxe)", "Deja Vu") >= 0.8);
     }
 }

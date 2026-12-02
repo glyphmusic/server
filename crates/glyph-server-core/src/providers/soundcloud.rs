@@ -143,8 +143,8 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<SoundCl
     let matches: Vec<UserItem> = items
         .into_iter()
         .filter(|u| {
-            crate::merge::plain_words(&u.username) == want
-                || u.full_name.as_deref().is_some_and(|f| crate::merge::plain_words(f) == want)
+            crate::merge::artist_names_match(&u.username, name)
+                || u.full_name.as_deref().is_some_and(|f| crate::merge::artist_names_match(f, name))
         })
         .collect();
     if matches.is_empty() {

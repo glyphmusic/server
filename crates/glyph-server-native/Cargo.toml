@@ -12,6 +12,7 @@ name = "glyph-server"
 path = "src/main.rs"
 
 [dependencies]
+glyph-errors.workspace = true
 glyph-server-core.workspace = true
 glyph-protocol = { workspace = true, features = ["release-verify"] }
 serde.workspace = true

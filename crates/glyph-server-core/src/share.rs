@@ -596,7 +596,7 @@ glyphGlow(document.getElementById("glow"),document.getElementById("ascii"),44);
 
 /// The page a browser gets instead of a JSON error: 404, sign-in needed,
 /// rate limited, server busy, ... `code` is the error code of the JSON body.
-pub fn error_page(status: u16, code: &str, retry_after_s: Option<u64>, l: Lang) -> Response {
+pub fn error_page(status: u16, code: &str, gx_code: Option<&str>, retry_after_s: Option<u64>, l: Lang) -> Response {
     let de = l == Lang::De;
     let t = |en: &'static str, de_: &'static str| if de { de_ } else { en };
     let (icon, title, sub) = match (status, code) {
@@ -610,16 +610,20 @@ pub fn error_page(status: u16, code: &str, retry_after_s: Option<u64>, l: Lang) 
         (500.., _) => ("refresh-cw", t("Something went wrong", "Etwas ist schiefgelaufen"), t("That did not work. Try again in a minute.", "Das hat nicht geklappt. Versuch es in einer Minute noch mal.")),
         _ => ("music-2", t("That did not work", "Das hat nicht geklappt"), t("The server could not handle this request.", "Der Server konnte diese Anfrage nicht bearbeiten.")),
     };
-    let sub = match retry_after_s.filter(|_| status == 429) {
+    let resolved_gx = glyph_errors::from_api_error(status, code, gx_code);
+    let gx_lower = glyph_errors::display_code(resolved_gx.as_ref());
+    let docs_href = glyph_errors::docs_url(resolved_gx.as_ref());
+    let base_sub = match retry_after_s.filter(|_| status == 429) {
         Some(n) => if de { format!("Versuch es in {n} s noch mal.") } else { format!("Try again in {n} s.") },
         None => sub.to_string(),
     };
+    let sub = format!("{base_sub} · {gx_lower}");
     let home = ("house", t("Glyph home", "Zur Startseite"), "/");
     let actions = if status == 429 || status >= 500 {
         // An empty href reloads the address the visitor asked for.
-        vec![("refresh-cw", t("Try again", "Nochmal versuchen"), ""), home]
+        vec![("refresh-cw", t("Try again", "Nochmal versuchen"), ""), ("book-open", t("Help", "Hilfe"), docs_href.as_str()), home]
     } else {
-        vec![home, ("book-open", t("Docs", "Doku"), "https://docs.glyph.my")]
+        vec![home, ("book-open", t("Help", "Hilfe"), docs_href.as_str())]
     };
     let html = state_html(l, &State { status, tag: None, icon, title, sub: &sub, actions: &actions });
     let mut r = localized(crate::site::html_response_csp(status, html, "no-store", PLAYER_CSP, false), l);

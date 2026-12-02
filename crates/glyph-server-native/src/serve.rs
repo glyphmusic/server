@@ -853,8 +853,8 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
     let method_name = if method == Method::Get { "GET" } else if method == Method::Post { "POST" } else { "OTHER" };
     match companion_authorized(path, target, headers, method_name, body) {
         Ok(()) => {}
-        Err(StatusCode::NOT_FOUND) => return plain(StatusCode::NOT_FOUND, "not found"),
-        Err(_) => return plain(StatusCode::UNAUTHORIZED, "unauthorized"),
+        Err(StatusCode::NOT_FOUND) => return json_err(StatusCode::NOT_FOUND, glyph_errors::codes::GX_SRV_002, "not found"),
+        Err(_) => return json_err(StatusCode::UNAUTHORIZED, glyph_errors::codes::GX_CMP_004, "unauthorized"),
     }
     // Management remains reachable while extraction is paused. Credentials
     // above are always checked before probing tools or installing anything.
@@ -1012,8 +1012,38 @@ mod variant_stream;
 use variant_stream::companion_variant;
 mod import_jobs;
 
+fn json_err(status: StatusCode, code: &'static str, msg: &str) -> Response {
+    let body = serde_json::json!({ "error": msg, "code": code }).to_string();
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
 fn plain(status: StatusCode, msg: &str) -> Response {
-    Response::builder().status(status).body(Body::from(msg.to_string())).unwrap()
+    use glyph_errors::codes;
+    let code = match status {
+        StatusCode::BAD_REQUEST => codes::GX_SRV_001,
+        StatusCode::UNAUTHORIZED => codes::GX_AUTH_001,
+        StatusCode::FORBIDDEN => codes::GX_AUTH_019,
+        StatusCode::NOT_FOUND => codes::GX_SRV_002,
+        StatusCode::METHOD_NOT_ALLOWED => codes::GX_SRV_003,
+        StatusCode::PAYLOAD_TOO_LARGE => codes::GX_SRV_004,
+        StatusCode::RANGE_NOT_SATISFIABLE => codes::GX_SRV_022,
+        StatusCode::TOO_MANY_REQUESTS => codes::GX_SRV_005,
+        StatusCode::BAD_GATEWAY => {
+            if msg.contains("audio") || msg.contains("video") || msg.contains("range") {
+                codes::GX_SRV_021
+            } else {
+                codes::GX_SRV_011
+            }
+        }
+        StatusCode::SERVICE_UNAVAILABLE => codes::GX_SRV_009,
+        StatusCode::GATEWAY_TIMEOUT => codes::GX_CMP_007,
+        _ => codes::GX_SRV_012,
+    };
+    json_err(status, code, msg)
 }
 
 #[cfg(test)]

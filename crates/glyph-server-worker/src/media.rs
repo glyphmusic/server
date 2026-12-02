@@ -114,12 +114,16 @@ pub fn allowed_upstream(url: &worker::Url, audio: bool) -> bool {
     } else {
         &[
             "dzcdn.net",
+            "deezer.com",
             "scdn.co",
+            "spotifycdn.com",
             "ytimg.com",
             "ggpht.com",
             "yt3.googleusercontent.com",
+            "lh3.googleusercontent.com",
             "sndcdn.com",
             "audius.co",
+            "audius.org",
             "audiuscontent.net",
             "jamendo.com",
             "jamendo.net",
@@ -128,6 +132,7 @@ pub fn allowed_upstream(url: &worker::Url, audio: bool) -> bool {
             "wikipedia.org",
             "musicbrainz.org",
             "coverartarchive.org",
+            "mzstatic.com",
         ]
     };
     domains
