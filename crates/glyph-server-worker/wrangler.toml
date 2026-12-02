@@ -16,6 +16,8 @@ routes = [
   { pattern = "api.glyph.my", custom_domain = true },
   # Docs, rendered from github.com/glyphmusic/docs; glyph.my/docs redirects there.
   { pattern = "docs.glyph.my", custom_domain = true },
+  # Public error code directory (site/errors.rs), also at <host>/errors.
+  { pattern = "errors.glyph.my", custom_domain = true },
   { pattern = "glyph.my/*", zone_name = "glyph.my" },
   { pattern = "www.glyph.my/*", zone_name = "glyph.my" },
 ]
