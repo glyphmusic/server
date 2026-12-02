@@ -271,7 +271,7 @@ fn meta_key(name: &str) -> String {
 }
 
 fn artist_key(lang: &str, name: &str) -> String {
-    format!("artist:v6:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+    format!("artist:v7:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
 }
 
 /// Request body for `POST /v1/artist/follow`.

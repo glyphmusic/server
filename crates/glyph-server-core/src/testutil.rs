@@ -37,6 +37,7 @@ impl Runtime for MockRuntime {
 pub struct MockHttp {
     pub rules: Mutex<Vec<(String, u16, String)>>,
     pub calls: Mutex<Vec<String>>,
+    pub last_headers: Mutex<Vec<(String, String)>>,
     /// URLs containing this never answer (for timeout tests).
     pub hang_on: Mutex<Option<String>>,
 }
@@ -55,6 +56,7 @@ impl MockHttp {
 impl HttpClient for MockHttp {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         self.calls.lock().unwrap().push(req.url.clone());
+        *self.last_headers.lock().unwrap() = req.headers.clone();
         let hang = self.hang_on.lock().unwrap().clone();
         if let Some(h) = hang {
             if req.url.contains(&h) {

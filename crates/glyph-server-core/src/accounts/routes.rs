@@ -100,6 +100,9 @@ impl Accounts {
         if let Some(name) = path.strip_prefix("/v1/sync/covers/") {
             return self.own_cover(svc, req, name).await;
         }
+        if let Some(name) = path.strip_prefix("/v1/sync/backgrounds/") {
+            return self.own_background(svc, req, name).await;
+        }
         if path == "/v1/share" || path.starts_with("/v1/share/") || path.starts_with("/p/") || path.starts_with("/embed/p/") || path == "/oembed" {
             return self.share(svc, req, path).await;
         }
@@ -700,6 +703,59 @@ impl Accounts {
             Method::Get => {
                 let (bytes, ct) = blobs.get(&key).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such cover"))?;
                 Ok(image(200, bytes, &ct, "private, max-age=31536000, immutable"))
+            }
+            _ => Err(method()),
+        }
+    }
+
+    /// `PUT|GET|DELETE /v1/sync/backgrounds/{name}`: the user's synced background pictures
+    /// (`<16 lowercase hex>.<png|jpg|webp>`, content-addressed by the first 8 bytes of SHA-256).
+    pub(super) async fn own_background(&self, svc: &Arc<Services>, req: &Request, name: &str) -> Result<Response, ApiErr> {
+        let Some(blobs) = &self.blobs else { return Err(ApiErr::not_found("background storage disabled")) };
+        let a = self.auth(svc, req).await?;
+        let Some((stem, ext)) = name.split_once('.') else {
+            return Err(ApiErr::bad_request("invalid background name"));
+        };
+        let valid = stem.len() == 16
+            && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && matches!(ext, "png" | "jpg" | "webp");
+        if !valid {
+            return Err(ApiErr::bad_request("invalid background name"));
+        }
+        let key = format!("users/{}/backgrounds/{name}", a.user.id);
+        match req.method {
+            Method::Put => {
+                if req.body.len() > MAX_BACKGROUND {
+                    return Err(ApiErr::new(413, "payload_too_large", "background larger than 4 MB"));
+                }
+                let digest = Sha256::digest(&req.body);
+                let expected_stem: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+                if expected_stem != stem {
+                    return Err(ApiErr::bad_request("background hash does not match"));
+                }
+                let ct = sniff_image(&req.body).ok_or_else(|| ApiErr::bad_request("JPEG, PNG or WebP only"))?;
+                if !matches!(ct, "image/png" | "image/jpeg" | "image/webp") {
+                    return Err(ApiErr::bad_request("JPEG, PNG or WebP only"));
+                }
+                if blobs.get(&key).await.map_err(store_err)?.is_none()
+                    && self.used_bytes(&a.user.id).await? + req.body.len() as u64 > account_limit(svc)
+                {
+                    return Err(account_full());
+                }
+                blobs.put(&key, req.body.clone(), ct).await.map_err(store_err)?;
+                Ok(Response::json(200, &serde_json::json!({})))
+            }
+            Method::Get => {
+                let (bytes, ct) = blobs
+                    .get(&key)
+                    .await
+                    .map_err(store_err)?
+                    .ok_or_else(|| ApiErr::not_found("no such background"))?;
+                Ok(image(200, bytes, &ct, "private, max-age=31536000, immutable"))
+            }
+            Method::Delete => {
+                blobs.delete_prefix(&key).await.map_err(store_err)?;
+                Ok(Response::json(200, &serde_json::json!({})))
             }
             _ => Err(method()),
         }

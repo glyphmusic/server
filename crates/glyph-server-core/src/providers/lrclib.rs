@@ -37,7 +37,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
         }
         let text = rest.trim();
         for ms in stamps {
-            out.push(LyricLine { time_ms: ms, text: text.to_string() });
+            out.push(LyricLine { time_ms: ms, text: text.to_string(), end_ms: None, words: Vec::new() });
         }
     }
     out.sort_by_key(|l| l.time_ms);

@@ -100,22 +100,42 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Escapes text and turns `**bold**` into `<strong>`.
-fn strong(s: &str) -> String {
-    let parts: Vec<&str> = s.split("**").collect();
-    if parts.len() % 2 == 0 {
-        return escape(s);
-    }
-    parts.iter().enumerate().map(|(i, p)| if i % 2 == 1 { format!("<strong>{}</strong>", escape(p)) } else { escape(p) }).collect()
-}
-
-/// Escapes an item and turns `code` spans into `<code>`, `**bold**` into `<strong>`.
+/// Escapes an item and turns `code` spans into `<code>` and `**bold**` into
+/// `<strong>` (including `**bold**` that wraps `code` spans).
 fn inline(s: &str) -> String {
     let parts: Vec<&str> = s.split('`').collect();
-    if parts.len() % 2 == 0 {
-        return strong(s);
+    let has_code = parts.len() % 2 == 1;
+    let segments: Vec<(bool, &str)> = if has_code {
+        parts.into_iter().enumerate().map(|(i, p)| (i % 2 == 1, p)).collect()
+    } else {
+        vec![(false, s)]
+    };
+
+    let total_bold: usize = segments.iter().filter(|(is_code, _)| !is_code).map(|(_, p)| p.matches("**").count()).sum();
+    let max_delims = (total_bold / 2) * 2;
+
+    let mut out = String::with_capacity(s.len());
+    let mut seen = 0usize;
+    for (is_code, seg) in segments {
+        if is_code {
+            out.push_str("<code>");
+            out.push_str(&escape(seg));
+            out.push_str("</code>");
+            continue;
+        }
+        for (i, chunk) in seg.split("**").enumerate() {
+            if i > 0 {
+                if seen < max_delims {
+                    out.push_str(if seen % 2 == 0 { "<strong>" } else { "</strong>" });
+                    seen += 1;
+                } else {
+                    out.push_str("**");
+                }
+            }
+            out.push_str(&escape(chunk));
+        }
     }
-    parts.iter().enumerate().map(|(i, p)| if i % 2 == 1 { format!("<code>{}</code>", escape(p)) } else { strong(p) }).collect()
+    out
 }
 
 fn anchor(r: &Release) -> String {
@@ -293,6 +313,16 @@ mod tests {
         }
         assert!(all.windows(2).all(|w| w[0].date >= w[1].date));
         assert!(version_key("0.10.0") > version_key("0.9.1"));
+    }
+
+    #[test]
+    fn inline_handles_code_inside_bold() {
+        assert_eq!(
+            inline("**Glyph error codes (`errors.glyph.my`, `/errors`)**: every API error"),
+            "<strong>Glyph error codes (<code>errors.glyph.my</code>, <code>/errors</code>)</strong>: every API error"
+        );
+        assert_eq!(inline("Use `**` and **bold `x`**"), "Use <code>**</code> and <strong>bold <code>x</code></strong>");
+        assert_eq!(inline("**bold** and **unclosed"), "<strong>bold</strong> and **unclosed");
     }
 
     #[test]

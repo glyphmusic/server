@@ -73,7 +73,11 @@ pub(crate) fn build_url(base: &str, params: &[(&str, &str)]) -> String {
 }
 
 pub(crate) async fn fetch(svc: &Services, req: HttpRequest) -> PResult<Vec<u8>> {
+    let mut is_deezer = false;
     if let Ok(url) = url::Url::parse(&req.url) {
+        if url.host_str() == Some("api.deezer.com") {
+            is_deezer = true;
+        }
         if url.host_str() == Some("www.googleapis.com") && url.path().starts_with("/youtube/v3/") {
             // All currently used Data API read endpoints cost one unit.
             if !matches!(url.path(), "/youtube/v3/videos" | "/youtube/v3/playlists" | "/youtube/v3/playlistItems") {
@@ -85,7 +89,12 @@ pub(crate) async fn fetch(svc: &Services, req: HttpRequest) -> PResult<Vec<u8>> 
                 crate::RateDecision::Limited { .. }) { return Err(ProviderError::Quota); }
         }
     }
-    let req = req.header("user-agent", user_agent(svc));
+    let mut req = req.header("user-agent", user_agent(svc));
+    // Pin Deezer's locale so edge PoPs in e.g. Japan don't cache katakana-transliterated
+    // titles and artist names globally for Western tracks (while keeping native scripts intact).
+    if is_deezer && !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-language")) {
+        req = req.header("accept-language", "en-US,en;q=0.9");
+    }
     let resp = svc.http.send(req).await.map_err(|_| ProviderError::Network)?;
     match resp.status {
         200..=299 => Ok(resp.body),

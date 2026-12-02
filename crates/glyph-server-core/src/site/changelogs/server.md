@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.2 - 2026-12-02
+
+### Added
+
+- **Synced background pictures (`PUT|GET|DELETE /v1/sync/backgrounds/{name}`)**: custom background pictures from the apps are stored per account (`<16 hex>.<png|jpg|webp>`, content-addressed, at most 4 MB) and counted toward the account storage quota, so every signed-in device shows the same picture.
+
+### Fixed
+
+- **Deezer titles in other scripts**: Deezer requests now send `Accept-Language: en-US`, so edge servers in Japan and elsewhere no longer cache katakana or other transliterated titles for Western tracks. Artist answers are cached under new `artist:v7` keys, so old entries refresh by themselves.
+- **Changelog page formatting**: bold text that wraps code spans (for example **Glyph error codes (`errors.glyph.my`, `/errors`)**) now renders correctly instead of showing literal asterisks.
+
+No migration needed.
+
 ## 0.13.1 - 2026-12-02
 
 ### Added

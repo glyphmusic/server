@@ -1,7 +1,7 @@
-# Glyph server 0.13.1 - 2026-12-02
+# Glyph server 0.13.2 - 2026-12-02
 
-- **Glyph error codes**: every API error now includes an optional `error_code` (`GX-AREA-NNN`), and the server serves the full error directory at `errors.glyph.my` and `/errors` (HTML, Markdown, JSON, `llms.txt`, per-code pages) with MCP tools `lookup_error`, `search_errors` and `list_error_areas`.
-- **Medium-resolution images**: artists, releases and covers now have a medium tier between low and high, with better iTunes artist matching and cover art.
-- **Snapshots**: `release-protocol` 0.15.1, new `release-errors` snapshot with a CI check, refreshed embedded changelogs.
+- **Synced background pictures**: `/v1/sync/backgrounds/{name}` stores custom background pictures per account (up to 4 MB, PNG/JPEG/WebP, counted toward the storage quota) so all signed-in devices show the same one.
+- **Deezer in English**: provider requests pin `Accept-Language: en-US` so edge servers no longer cache transliterated titles; artist pages refresh under new cache keys.
+- **Changelog page**: bold text with code spans renders correctly.
 
 No migration needed. See CHANGELOG.md for details.

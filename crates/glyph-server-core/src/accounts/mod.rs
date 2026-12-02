@@ -51,6 +51,7 @@ pub const MAX_PUSH_ITEMS: usize = 500;
 pub const MAX_PUSH_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ITEM_BYTES: usize = 1024 * 1024;
 pub const MAX_OWN_COVER: usize = 512 * 1024;
+pub const MAX_BACKGROUND: usize = 4 * 1024 * 1024;
 pub const MAX_CACHED_COVER: usize = 2 * 1024 * 1024;
 const USER_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const RESERVED: &[&str] = &[
@@ -100,6 +101,8 @@ pub fn max_body_bytes(path: &str) -> Option<usize> {
         Some(n)
     } else if path.starts_with("/v1/sync/covers/") || path == "/v1/profile/avatar" {
         Some(MAX_OWN_COVER)
+    } else if path.starts_with("/v1/sync/backgrounds/") {
+        Some(MAX_BACKGROUND)
     } else if path == "/v1/profile/banner" {
         Some(profile::MAX_BANNER)
     } else {

@@ -161,4 +161,18 @@ mod tests {
         h.http.on("track/isrc:NOPE", 200, r#"{"error":{"type":"DataException","code":800}}"#);
         assert!(block_on(by_isrc(&h.svc, "NOPE")).unwrap().is_none());
     }
+
+    #[test]
+    fn deezer_requests_pin_english_accept_language() {
+        let h = harness(Default::default());
+        h.http.on("api.deezer.com/search", 200, r#"{"data":[]}"#);
+        let _ = block_on(search(&h.svc, "one direction")).unwrap();
+        let headers = h.http.last_headers.lock().unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("accept-language") && v.starts_with("en")),
+            "expected English Accept-Language header on Deezer request, got: {headers:?}"
+        );
+    }
 }

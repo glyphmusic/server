@@ -1821,7 +1821,7 @@ mod tests {
         h.http.on("lrclib.net", 429, "{}");
         h.cmds.companion_lyrics(Some(glyph_protocol::LyricsResponse {
             provider: ProviderId::LrcLib,
-            synced: vec![glyph_protocol::LyricLine { time_ms: 1_000, text: "from companion".into() }],
+            synced: vec![glyph_protocol::LyricLine { time_ms: 1_000, text: "from companion".into(), end_ms: None, words: Vec::new() }],
             plain: None,
             instrumental: false,
         }));
