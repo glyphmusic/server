@@ -1,4 +1,10 @@
-# Changelog
+﻿# Changelog
+
+## 0.13.4 - 2026-12-04
+
+### Added
+
+- **Plugin check on the website (`/plugins/check`)**: paste a GitHub repo or a `glyph-plugin.json` and the page checks it with the same rules as Glyph and the plugin list, shows what the plugin may do, and opens a ready pull request to get it listed. The plugin pages also know script plugins (`main.js`), commands and a plugin's own page.
 
 ## 0.13.3 - 2026-12-04
 
@@ -6,7 +12,8 @@
 
 - **Covers as pictures (`POST /v1/cover/img?size=low|medium|high`)**: one request gives the song's cover as a JPEG. The server downloads the big picture once, makes the 200, 512 and 1000 px versions itself and keeps them cached for 30 days, so later asks for any size need no outside download. It counts as media for rate limits.
 
-- **Richer profiles**: people can follow each other (`PUT|DELETE /v1/profiles/{handle}/follow`), and a profile now shows followers, following, badges and the song playing right now (`PUT /v1/profile/now`, shared only while recent songs are shown). Badges: `early` for accounts made before July 2027, plus `team`, `plugin` and `supporter`, which an admin gives (`POST /admin/v1/accounts/{handle}/badges` or the `accounts badges` admin command). Owners can also add links (Discord, website, GitHub, X, Instagram) and pick a profile colour (`links` and `color` in `PATCH /v1/profile`). Needs D1 migration `0021_profile_social.sql`.
+- **Richer profiles**: people can follow each other (`PUT|DELETE /v1/profiles/{handle}/follow`), and a profile now shows followers, following, badges and the song playing right now (`PUT /v1/profile/now`, shared only while `show_now` is on). Top artists (`PUT /v1/profile/artists`, while `show_artists` is on) and the section order (`sections`, now stored on the server so viewers see the owner's order) are new too. Badges: `early` for accounts made before July 2027, plus `team`, `plugin` and `supporter`, which an admin gives (`POST /admin/v1/accounts/{handle}/badges` or the `accounts badges` admin command). Owners can also add links (Discord, website, GitHub, X, Instagram) and pick a profile colour (`links` and `color` in `PATCH /v1/profile`). Needs D1 migrations `0021_profile_social.sql` and `0023_profile_now_artists.sql`.
+- **Website icons (`GET /v1/favicon?host=`)**: the server fetches a site's small icon for the link buttons on profiles (apple-touch-icon, then icon links, then `/favicon.ico`), shrinks it to a 64 px WebP and keeps it a week. Viewers never load a picture from the linked site, so it cannot see who looks at a profile. Signed-in only, misses limited per account.
 
 - **Link cards look like the playlist**: `POST /v1/share` takes `cover` (the sha256 of the playlist's own picture, uploaded first with `PUT /v1/sync/covers/{sha256}`) and `color` (`#rrggbb`, the sharer's theme accent). Chat apps then show that picture at `/p/<id>/cover` and that colour (`theme-color`); `GET /v1/share/<id>` answers `has_cover` and `color`. Needs D1 migration `0022_share_style.sql`.
 
@@ -16,7 +23,7 @@
 - **Bigger link cards**: Glyph links now show a large picture in chat apps (`summary_large_image`) instead of a small one beside the text. The card text is short now: kind, song count and who shared it.
 - **Faster dashboard stats**: the storage and account counts are read at the same time and kept for a minute, so the server dashboard opens faster.
 
-Needs D1 migrations `0021_profile_social.sql` and `0022_share_style.sql`.
+Needs D1 migrations `0021_profile_social.sql`, `0022_share_style.sql` and `0023_profile_now_artists.sql`.
 
 ## 0.13.2 - 2026-12-02
 
@@ -328,7 +335,7 @@ No migration needed.
 - **End-to-end encrypted sync**: the apps send `sealed`, `sealed_playlist` and `keyring` items the server stores without reading. Encrypted playlists get the same revision check as plain ones, so edits from two devices are merged instead of one being lost; `/v1/health` lists `e2e_sync`. No migration is needed.
 - **YouTube only for accounts**: `glyph remote limits --youtube-require-account true` (or the Worker variable `YOUTUBE_REQUIRE_ACCOUNT`) keeps YouTube audio and downloads for signed-in accounts, which carry quotas and bans; guests keep every other source.
 - `/v1/health` lists `capabilities` by name (`jam`, `mcp_relay`, `youtube_audio`, `youtube_account_required`, ...), so apps test for a feature instead of a version.
-- AI assistants connected through the server see only the tools the user allows in the app (Settings › AI assistants); the app refuses the rest.
+- AI assistants connected through the server see only the tools the user allows in the app (Settings â€º AI assistants); the app refuses the rest.
 
 ### Changed
 
