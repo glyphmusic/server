@@ -32,6 +32,13 @@ pub struct ShareRequest {
     /// "album" for an artist's single / album; anything else is a playlist.
     #[serde(default)]
     pub kind: Option<String>,
+    /// SHA-256 of the playlist's own picture, uploaded first with
+    /// `PUT /v1/sync/covers/<sha>`; link cards show it.
+    #[serde(default)]
+    pub cover: Option<String>,
+    /// `#rrggbb` accent of the sharer's theme; link cards use it.
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +56,12 @@ pub struct SharedPlaylist {
     pub kind: String,
     /// Handle of the account that shared it; `None` for albums.
     pub author: Option<String>,
+    /// The playlist has its own picture (served at `/p/<id>/cover`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_cover: bool,
+    /// `#rrggbb` card colour picked by the sharer's theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 pub fn max_body_bytes(path: &str) -> Option<usize> {
@@ -80,6 +93,13 @@ pub fn clean_code(code: &str) -> Option<String> {
 
 pub fn clean_name(name: Option<String>) -> String {
     name.unwrap_or_default().trim().chars().filter(|c| !c.is_control()).take(100).collect()
+}
+
+/// `#rrggbb` (lowercase), or `None` for anything else.
+pub fn clean_color(c: Option<&str>) -> Option<String> {
+    let c = c?.trim();
+    let hex = c.strip_prefix('#')?;
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}", hex.to_ascii_lowercase()))
 }
 
 pub fn clean_kind(kind: Option<&str>) -> String {
@@ -257,8 +277,6 @@ fn tr(l: Lang, key: &str) -> &'static str {
         "idle_sub" => ("Pick a song to listen", "Wähl einen Song zum Anhören"),
         "song" => ("1 song", "1 Song"),
         "songs" => ("{n} songs", "{n} Songs"),
-        "and_more" => ("and more", "und mehr"),
-        "listen" => ("Listen in the browser or open it in Glyph.", "Im Browser anhören oder in Glyph öffnen."),
         "unplayable" => ("These songs only play in the Glyph app.", "Diese Songs laufen nur in der Glyph-App."),
         "more" => ("+ {n} more in Glyph", "+ {n} weitere in Glyph"),
         "nf_title" => ("Link not found", "Link nicht gefunden"),
@@ -317,30 +335,9 @@ fn summary(p: &SharedPlaylist, count: usize, l: Lang) -> String {
     parts.join(" · ")
 }
 
-/// Card text: the summary and the first artists.
+/// Card text, kept short: "Playlist · 12 songs · Shared by @gisela".
 fn description(p: &SharedPlaylist, songs: &[glyph_protocol::Track], l: Lang) -> String {
-    let mut artists: Vec<&str> = Vec::new();
-    for t in songs {
-        if !artists.iter().any(|a| a.eq_ignore_ascii_case(&t.artist)) {
-            artists.push(&t.artist);
-        }
-        if artists.len() == 4 {
-            break;
-        }
-    }
-    let mut d = summary(p, songs.len(), l);
-    if !artists.is_empty() {
-        d.push_str(" — ");
-        d.push_str(&artists.join(", "));
-        if songs.len() > artists.len() {
-            d.push(' ');
-            d.push_str(tr(l, "and_more"));
-        }
-        d.push('.');
-    }
-    d.push(' ');
-    d.push_str(tr(l, "listen"));
-    d
+    summary(p, songs.len(), l)
 }
 
 fn duration(ms: Option<u64>) -> String {
@@ -423,15 +420,16 @@ fn card_meta(p: &SharedPlaylist, songs: &[glyph_protocol::Track], link: &str, l:
     format!(
         r##"<meta name="description" content="{desc}">
 <link rel="canonical" href="{link}">
-<meta name="theme-color" content="#ff5fd2">
+<meta name="theme-color" content="{color}">
 <meta property="og:site_name" content="Glyph"><meta property="og:type" content="{og_type}"><meta property="og:url" content="{link}"><meta property="og:locale" content="{locale}">
 <meta property="og:title" content="{title}"><meta property="og:description" content="{desc}">
 <meta property="og:image" content="{link}/cover"><meta property="og:image:alt" content="{alt}">{audio}
-<meta name="twitter:card" content="summary"><meta name="twitter:title" content="{title}"><meta name="twitter:description" content="{desc}"><meta name="twitter:image" content="{link}/cover">
+<meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="{title}"><meta name="twitter:description" content="{desc}"><meta name="twitter:image" content="{link}/cover">
 <link rel="alternate" type="application/json+oembed" href="{origin}/oembed?format=json&amp;url={enc}" title="{title}">
 <script type="application/ld+json">{ld}</script>"##,
         link = escape(link),
         origin = escape(origin),
+        color = p.color.as_deref().and_then(|c| clean_color(Some(c))).unwrap_or_else(|| "#ff5fd2".into()),
         locale = if l == Lang::De { "de_DE" } else { "en_US" },
         alt = escape(&tr(l, "cover_of").replace("{t}", &title_of(p, l))),
     )
@@ -441,7 +439,7 @@ fn card_meta(p: &SharedPlaylist, songs: &[glyph_protocol::Track], link: &str, l:
 /// songs' covers (4 = 2x2, 3 = one big + two small, 2 = halves), one cover
 /// for albums and single songs.
 fn art(p: &SharedPlaylist, count: usize, base: &str) -> String {
-    let n = if p.kind == "album" { 1 } else { count.min(4) };
+    let n = if p.kind == "album" || p.has_cover { 1 } else { count.min(4) };
     let img = |i: usize, class: &str| format!(r#"<img class="{class}" src="{base}/cover/{i}" alt="" decoding="async">"#);
     match n {
         4 => format!(r#"<div class="art m4">{}{}{}{}</div>"#, img(0, "q0"), img(1, "q1"), img(2, "q2"), img(3, "q3")),
@@ -579,12 +577,13 @@ fn state_html(l: Lang, s: &State) -> String {
         .map(|(i, (icon, label, href))| format!(r#"<a class="{}" href="{}">{}{}</a>"#, if i == 0 { "pill" } else { "backpill" }, escape(href), ic(icon), escape(label)))
         .collect();
     format!(
-        r#"{head}{BG}<header class="titlebar"><a class="logo" href="/">glyph</a><a class="backpill" href="/download">{dl_ic}{dl}</a></header>
+        r#"{head}{BG}<header class="titlebar">{logo}<a class="backpill" href="/download">{dl_ic}{dl}</a></header>
 <main class="state"><div class="state-box"><div class="state-row"><div class="state-ic">{icon}</div><div class="state-txt"><span class="tag mono">[ {status} ]</span><h1>{title}</h1><p>{sub}</p></div></div><div class="state-act">{actions}</div></div></main>
 <script>{GLOW_JS}
 glyphGlow(document.getElementById("glow"),document.getElementById("ascii"),44);
 </script></body></html>"#,
         head = head(l, &format!("{} · Glyph", escape(s.title)), "", "page"),
+        logo = crate::site::logo("/"),
         dl_ic = ic("download"),
         dl = tr(l, "download"),
         icon = ic(s.icon),
@@ -681,7 +680,8 @@ fn to_web_player(share_id: &str) -> String {
 /// servers without it keep this page. `found` = `None` renders "not found".
 pub fn page(found: Option<(&SharedPlaylist, &str)>, l: Lang) -> Response {
     let titlebar = format!(
-        r#"<header class="titlebar"><a class="logo" href="/">glyph</a><a class="backpill" href="/download">{}{}</a></header>"#,
+        r#"<header class="titlebar">{}<a class="backpill" href="/download">{}{}</a></header>"#,
+        crate::site::logo("/"),
         ic("download"),
         tr(l, "download")
     );
@@ -751,7 +751,7 @@ pub fn embed(found: Option<(&SharedPlaylist, &str)>, l: Lang) -> Response {
     let base = escape(link);
     let by = p.author.as_ref().map(|a| format!(r#"<span class="by">{}</span>"#, escape(&tr(l, "shared_by").replace("{h}", a)))).unwrap_or_default();
     let html = format!(
-        r#"{head}<div class="frame">{BG}<header class="ehd">{art}<div class="info"><span class="kind mono">[{kind}]</span><div class="title">{title}</div><div class="subrow">{by}<span class="meta mono">{meta}</span></div></div><a class="logo" href="{base}" target="_blank" rel="noopener">glyph</a></header>
+        r#"{head}<div class="frame">{BG}<header class="ehd">{art}<div class="info"><span class="kind mono">[{kind}]</span><div class="title">{title}</div><div class="subrow">{by}<span class="meta mono">{meta}</span></div></div><a class="logo" href="{base}" target="_blank" rel="noopener" aria-label="Glyph">{mark}<span>glyph</span></a></header>
 {bar}<div class="elist">{rows}</div></div>{js}</body></html>"#,
         head = head(l, &format!("{} · Glyph", escape(&title_of(p, l))), "", "embed"),
         art = art(p, songs.len(), &base),
@@ -761,6 +761,7 @@ pub fn embed(found: Option<(&SharedPlaylist, &str)>, l: Lang) -> Response {
         bar = if count > 0 { player_bar(l) } else { String::new() },
         rows = song_rows(&songs, &base, l),
         js = scripts(r#"location.pathname.replace(/^\/embed/,"").replace(/\/$/,"")"#, count, 0),
+        mark = crate::site::MARK_SM_SVG,
     );
     localized(crate::site::html_response_csp(200, html, "no-store", PLAYER_CSP, true), l)
 }
@@ -826,11 +827,15 @@ mod tests {
         assert_eq!(clean_kind(Some("track")), "track");
         assert_eq!(clean_kind(Some("artist")), "artist");
         assert_eq!(clean_kind(Some("x")), "playlist");
+        assert_eq!(clean_color(Some(" #FF8A3D ")).as_deref(), Some("#ff8a3d"));
+        for bad in ["ff8a3d", "#fff", "#gg0000", "red\"><script>"] {
+            assert_eq!(clean_color(Some(bad)), None, "{bad}");
+        }
     }
 
     #[test]
     fn page_escapes() {
-        let p = SharedPlaylist { code: String::new(), name: "Road <trip>".into(), songs: 2, kind: "playlist".into(), author: Some("gisela".into()) };
+        let p = SharedPlaylist { code: String::new(), name: "Road <trip>".into(), songs: 2, kind: "playlist".into(), author: Some("gisela".into()), has_cover: false, color: None };
         let r = page(Some((&p, "https://glyph.my/p/AbC123xy")), Lang::En);
         let html = String::from_utf8_lossy(r.bytes().unwrap()).to_string();
         assert!(html.contains("Road &lt;trip&gt;") && !html.contains("<trip>") && html.contains("@gisela"));
@@ -846,7 +851,7 @@ mod tests {
     fn cards_and_embeds() {
         // The code from `accounts/tests.rs`, made by glyph-core's `share::encode`.
         let code = "glyph:playlist:q1YqU7Iy1FHKU7JSCshJrMzJLC5RMFTSUSpRsoquBpFKESHOQH4i";
-        let p = SharedPlaylist { code: code.into(), name: "Mix".into(), songs: 0, kind: "playlist".into(), author: Some("gisela".into()) };
+        let p = SharedPlaylist { code: code.into(), name: "Mix".into(), songs: 0, kind: "playlist".into(), author: Some("gisela".into()), has_cover: false, color: None };
         let link = "https://glyph.my/p/AbC123xy";
         let html = String::from_utf8_lossy(page(Some((&p, link)), Lang::En).bytes().unwrap()).to_string();
         assert!(html.contains(r#"property="og:image" content="https://glyph.my/p/AbC123xy/cover""#));

@@ -19,6 +19,7 @@ pub mod cache;
 pub mod chunks;
 pub mod companion_auth;
 pub mod config;
+pub mod cover_img;
 pub mod error;
 pub mod hints;
 pub mod import;

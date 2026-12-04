@@ -113,6 +113,11 @@ button:disabled { color: var(--dim); background: none; cursor: default; }
   </div>
   <div class="code-line" id="codebox" hidden><span class="dim" data-t="code"></span><span class="code" id="ucode"></span></div>
 
+  <div class="stack" id="p-me" hidden>
+    <button class="act" id="go-me" type="button"></button>
+    <button class="quiet" id="t-other" type="button" data-t="other"></button>
+  </div>
+
   <div class="tabs" id="seg">
     <button id="t-in" class="on" data-t="signin"></button>
     <button id="t-new" data-t="create"></button>
@@ -221,7 +226,7 @@ button:disabled { color: var(--dim); background: none; cursor: default; }
 </main>
 <script>
 "use strict";
-const T = { title:"sign in", lead:"your library on every device.", link_title:"add passkey", link_lead:"sign in as @{h} without a password from now on.", pw_set_title:"set password", pw_chg_title:"change password", pw_lead:"set or change the password for @{h}. other devices stay signed in.", pw_save:"save password", pw_saved:"password saved. you can close this tab.", rc_title:"recovery code", rc_lead:"generate a new recovery code for @{h}. the previous one stops working.", rc_gen_note:"store the new code safely. it is shown only once.", rc_gen_btn:"generate new recovery code", rc_done:"new recovery code created. save it, then close this tab.", del_title:"delete account", del_lead:"permanently delete @{h} and all synced library data.", del_confirm:"type your handle to confirm", del_btn:"delete account", del_done:"account deleted. you can close this tab.", handle_mismatch:"handle does not match.", sec_tab_pk:"passkey", sec_tab_pw:"password", sec_tab_rc:"recovery", sec_tab_del:"delete", code:"code in glyph", signin:"sign in", create:"new account", passkey:"continue with passkey", createpk:"create passkey", recover:"sign in with recovery code", recover_q:"lost your passkey? use a recovery code", password:"password", repeat:"repeat password", or:"or", create_btn:"create account", passkey_alt:"create a passkey instead", pw_rules:"at least 10 characters. it is hashed on this device, the server never sees it.", pw_short:"the password needs at least 10 characters.", pw_mismatch:"the passwords do not match.", login_failed:"handle or password wrong.", fill:"enter handle and password.", nokdf:"could not load the password module. reload the page or use a passkey.", back_q:"back to passkey", handle:"handle", rules:"3-20 characters: a-z 0-9 _", rc_label:"recovery code", rc:"your recovery code. store it somewhere safe, it is shown only once.", rc_reveal:"click to show", rc_show:"[show]", rc_hide:"[hide]", rc_copy:"[copy]", rc_copied:"[copied]", rc_dl:"[download .txt]", full:"device limit reached. remove one device to finish:", back:"done. close this tab and go back to glyph.", linked:"passkey added. you can close this tab.", remove:"remove", free:"is free", taken:"is taken", invalid:"3-20 characters: a-z 0-9 _", reserved:"is reserved", expired:"this sign-in expired. start again in glyph.", nopk:"this browser cannot use passkeys. use a pairing code in glyph instead.", failed:"that did not work. try again.", cancelled:"cancelled." };
+const T = { title:"sign in", lead:"your library on every device.", link_title:"add passkey", link_lead:"sign in as @{h} without a password from now on.", pw_set_title:"set password", pw_chg_title:"change password", pw_lead:"set or change the password for @{h}. other devices stay signed in.", pw_save:"save password", pw_saved:"password saved. you can close this tab.", rc_title:"recovery code", rc_lead:"generate a new recovery code for @{h}. the previous one stops working.", rc_gen_note:"store the new code safely. it is shown only once.", rc_gen_btn:"generate new recovery code", rc_done:"new recovery code created. save it, then close this tab.", del_title:"delete account", del_lead:"permanently delete @{h} and all synced library data.", del_confirm:"type your handle to confirm", del_btn:"delete account", del_done:"account deleted. you can close this tab.", handle_mismatch:"handle does not match.", sec_tab_pk:"passkey", sec_tab_pw:"password", sec_tab_rc:"recovery", sec_tab_del:"delete", code:"code in glyph", signin:"sign in", create:"new account", passkey:"continue with passkey", createpk:"create passkey", recover:"sign in with recovery code", recover_q:"lost your passkey? use a recovery code", password:"password", repeat:"repeat password", or:"or", create_btn:"create account", passkey_alt:"create a passkey instead", pw_rules:"at least 10 characters. it is hashed on this device, the server never sees it.", pw_short:"the password needs at least 10 characters.", pw_mismatch:"the passwords do not match.", login_failed:"handle or password wrong.", fill:"enter handle and password.", nokdf:"could not load the password module. reload the page or use a passkey.", back_q:"back to passkey", handle:"handle", rules:"3-20 characters: a-z 0-9 _", rc_label:"recovery code", rc:"your recovery code. store it somewhere safe, it is shown only once.", rc_reveal:"click to show", rc_show:"[show]", rc_hide:"[hide]", rc_copy:"[copy]", rc_copied:"[copied]", rc_dl:"[download .txt]", full:"device limit reached. remove one device to finish:", back:"done. close this tab and go back to glyph.", linked:"passkey added. you can close this tab.", remove:"remove", free:"is free", taken:"is taken", invalid:"3-20 characters: a-z 0-9 _", reserved:"is reserved", expired:"this sign-in expired. start again in glyph.", nopk:"this browser cannot use passkeys. use a pairing code in glyph instead.", failed:"that did not work. try again.", cancelled:"cancelled.", cont:"continue as @{h}", other:"use another account", remember_expired:"please sign in again." };
 document.querySelectorAll("[data-t]").forEach(e => { e.textContent = T[e.dataset.t]; });
 const $ = id => document.getElementById(id);
 const loginId = location.pathname.split("/").filter(Boolean).pop();
@@ -313,8 +318,27 @@ api("/v1/account/login/info", { login_id: loginId }).then(info => {
   } else if (info.user_code) {
     $("ucode").textContent = info.user_code;
     $("codebox").hidden = false;
+    if (info.remembered) remembered(info.remembered);
   }
 }).catch(e => fail(e));
+
+// Signed in here before: one click to continue, or pick another account.
+function remembered(handle) {
+  $("go-me").textContent = T.cont.replace("{h}", handle);
+  $("p-me").hidden = false;
+  $("seg").hidden = true;
+  ["in", "new", "rec"].forEach(k => { $("p-" + k).hidden = true; });
+}
+$("go-me").onclick = () => busy($("go-me"), async () => {
+  try { done(await api("/v1/account/login/continue", { login_id: loginId })); }
+  catch (e) { if (e.code === "remember_expired") $("t-other").onclick(); throw e; }
+});
+$("t-other").onclick = () => {
+  api("/v1/account/login/forget").catch(() => {});
+  $("p-me").hidden = true;
+  $("seg").hidden = false;
+  show("in");
+};
 
 let checkTimer;
 $("handle").oninput = () => {

@@ -342,6 +342,8 @@ impl AccountStore for D1Store {
             self.stmt("DELETE FROM logins WHERE user_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM shares WHERE owner_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM profiles WHERE user_id = ?1", &[id.clone()])?,
+            self.stmt("DELETE FROM user_follows WHERE follower_id = ?1 OR followee_id = ?1", &[id.clone()])?,
+            self.stmt("DELETE FROM mcp_mailbox WHERE scope = 'profile_now' AND key = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM mcp_mailbox WHERE scope IN (?1, ?2, ?3, ?4, ?5)", &[id.clone(), sess_scope, plugin_scope, plugin_blob_scope, playback_scope])?,
             self.stmt("DELETE FROM mcp_mailbox WHERE scope = '_mcp_access' AND key = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM users WHERE id = ?1", &[id])?,
@@ -724,8 +726,8 @@ impl AccountStore for D1Store {
 
     async fn put_share(&self, sh: &Share) -> StoreResult<()> {
         self.run(
-            "INSERT OR REPLACE INTO shares (id, owner_id, code, name, songs, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            &[s(&sh.id), s(&sh.owner_id), s(&sh.code), s(&sh.name), n(sh.songs as u64), s(&sh.kind), n(sh.created_at)],
+            "INSERT OR REPLACE INTO shares (id, owner_id, code, name, songs, kind, created_at, cover, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            &[s(&sh.id), s(&sh.owner_id), s(&sh.code), s(&sh.name), n(sh.songs as u64), s(&sh.kind), n(sh.created_at), opt(&sh.cover), opt(&sh.color)],
         )
         .await
         .map(|_| ())
@@ -744,10 +746,16 @@ impl AccountStore for D1Store {
             show_top: u8,
             #[serde(default)]
             top: Option<String>,
+            #[serde(default)]
+            badges: Option<String>,
+            #[serde(default)]
+            links: Option<String>,
+            #[serde(default)]
+            color: Option<String>,
             updated_at: u64,
         }
         let r = self
-            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, updated_at FROM profiles WHERE user_id = ?1", &[s(user_id)])
+            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, updated_at FROM profiles WHERE user_id = ?1", &[s(user_id)])
             .await?;
         Ok(r.map(|r| Profile {
             public: r.public != 0,
@@ -758,16 +766,21 @@ impl AccountStore for D1Store {
             recent: r.recent,
             show_top: r.show_top != 0,
             top: r.top,
+            badges: r.badges.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
+            links: r.links.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
+            color: r.color,
             updated_at: r.updated_at,
         }))
     }
 
     async fn put_profile(&self, user_id: &str, p: &Profile) -> StoreResult<()> {
         let playlists = serde_json::to_string(&p.playlists).unwrap_or_else(|_| "[]".into());
+        let badges = serde_json::to_string(&p.badges).unwrap_or_else(|_| "[]".into());
+        let links = serde_json::to_string(&p.links).unwrap_or_else(|_| "[]".into());
         self.run(
-            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), n(p.updated_at)],
+            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.updated_at)],
         )
         .await
         .map(|_| ())
@@ -783,9 +796,13 @@ impl AccountStore for D1Store {
             songs: u32,
             kind: String,
             created_at: u64,
+            #[serde(default)]
+            cover: Option<String>,
+            #[serde(default)]
+            color: Option<String>,
         }
-        let r = self.first::<Row>("SELECT id, owner_id, code, name, songs, kind, created_at FROM shares WHERE id = ?1", &[s(id)]).await?;
-        Ok(r.map(|r| Share { id: r.id, owner_id: r.owner_id, code: r.code, name: r.name, songs: r.songs, kind: r.kind, created_at: r.created_at }))
+        let r = self.first::<Row>("SELECT id, owner_id, code, name, songs, kind, created_at, cover, color FROM shares WHERE id = ?1", &[s(id)]).await?;
+        Ok(r.map(|r| Share { id: r.id, owner_id: r.owner_id, code: r.code, name: r.name, songs: r.songs, kind: r.kind, created_at: r.created_at, cover: r.cover, color: r.color }))
     }
 
     async fn delete_share(&self, user_id: &str, id: &str) -> StoreResult<bool> {
@@ -898,6 +915,37 @@ impl AccountStore for D1Store {
             )?);
         }
         self.batch(stmts).await.map(|_| ())
+    }
+
+    async fn set_user_follow(&self, follower: &str, followee: &str, on: bool, now: u64) -> StoreResult<()> {
+        if on {
+            self.run(
+                "INSERT OR IGNORE INTO user_follows (follower_id, followee_id, created_at) VALUES (?1, ?2, ?3)",
+                &[s(follower), s(followee), n(now)],
+            )
+            .await?;
+        } else {
+            self.run("DELETE FROM user_follows WHERE follower_id = ?1 AND followee_id = ?2", &[s(follower), s(followee)]).await?;
+        }
+        Ok(())
+    }
+
+    async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool)> {
+        #[derive(Deserialize)]
+        struct R {
+            followers: u64,
+            following: u64,
+            follows: u64,
+        }
+        let r = self
+            .first::<R>(
+                "SELECT (SELECT COUNT(*) FROM user_follows WHERE followee_id = ?1) AS followers,
+                        (SELECT COUNT(*) FROM user_follows WHERE follower_id = ?1) AS following,
+                        (SELECT COUNT(*) FROM user_follows WHERE follower_id = ?2 AND followee_id = ?1) AS follows",
+                &[s(user_id), s(viewer.unwrap_or(""))],
+            )
+            .await?;
+        Ok(r.map_or((0, 0, false), |r| (r.followers, r.following, r.follows > 0)))
     }
 
     async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {

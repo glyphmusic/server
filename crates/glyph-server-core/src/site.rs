@@ -55,7 +55,7 @@ pub fn panel_page(html: &str, cur: &str, site: &str, docs: &str) -> String {
         Some(p) => format!("{site}{p}"),
     };
     let current = |key: &str| if key == cur { r#" aria-current="page""# } else { "" };
-    let mut bar = format!(r#"<header class="titlebar"><a class="logo" href="{site}/">glyph</a><nav class="tnav" aria-label="Site">"#);
+    let mut bar = format!(r#"<header class="titlebar">{}<nav class="tnav" aria-label="Site">"#, logo(&format!("{site}/")));
     for (key, label, path) in PAGES.iter().filter(|p| !matches!(p.0, "home" | "download")) {
         bar += &format!(r#"<a class="{key}" href="{}"{}>{label}</a>"#, href(*path), current(key));
     }
@@ -74,6 +74,17 @@ pub fn panel_page(html: &str, cur: &str, site: &str, docs: &str) -> String {
         .replace("<!--MSITE-->", &menu)
         .replace("<!--MBACK-->", &format!(r#"<button type="button" class="bk" aria-label="Close menu">{IC_BACK}</button>"#))
 }
+/// The Glyph mark: the note drawn as big halftone dots (`currentColor`).
+pub const MARK_SVG: &str = include_str!("site/mark.svg");
+/// The same mark with heavier characters, for small sizes (titlebar logo).
+pub const MARK_SM_SVG: &str = include_str!("site/mark-sm.svg");
+
+/// The brand lockup for titlebars: pink dot mark + "glyph" wordmark.
+/// `href` must already be escaped.
+pub fn logo(href: &str) -> String {
+    format!(r#"<a class="logo" href="{href}" aria-label="Glyph home">{MARK_SM_SVG}<span>glyph</span></a>"#)
+}
+
 /// `glyphNote(canvas, rowH)`: the app's splash animation.
 pub const NOTE_JS: &str = include_str!("site/note.js");
 /// CSP for the site's HTML pages: inline script and style, the web font.
@@ -196,7 +207,7 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
         let html = panel_page(include_str!("site/download.html"), "download", "", DOCS_URL).replace("/*GLOW*/", crate::share::GLOW_JS);
         return Ok(html_response(200, html, "public, max-age=300"));
     }
-    let html = panel_page(include_str!("site/index.html"), "home", "", DOCS_URL).replace("/*GLOW*/", crate::share::GLOW_JS).replace("/*NOTE*/", NOTE_JS);
+    let html = panel_page(include_str!("site/index.html"), "home", "", DOCS_URL).replace("/*GLOW*/", crate::share::GLOW_JS).replace("/*NOTE*/", NOTE_JS).replace("<!--MARK-->", MARK_SVG).replace("<!--MARK_SM-->", MARK_SM_SVG);
     Ok(html_response(200, html, "public, max-age=300"))
 }
 
@@ -263,6 +274,7 @@ mod tests {
         assert_eq!(r.status, 200);
         assert!(html.contains("function glyphNote") && html.contains("--pink") && !html.contains("/*NOTE*/") && !html.contains("<!--MSITE-->") && html.contains("id=\"menu\""));
         assert!(html.contains(r#"href="/web/#settings/account""#));
+        assert!(!html.contains("<!--MARK-->") && html.contains(r#"<a class="logo" href="/" aria-label="Glyph home"><svg class="mark sm""#));
         assert!(html.contains("glyph.web.account") && html.contains(r#"location.replace("/web/")"#));
         assert_eq!(block_on(s.handle(get("/shots/home.webp"))).status, 404);
         let shot = block_on(s.handle(get("/shots/home.jpg")));

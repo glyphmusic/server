@@ -1,7 +1,8 @@
-# Glyph server 0.13.2 - 2026-12-02
+# Glyph server 0.13.3 - 2026-12-04
 
-- **Synced background pictures**: `/v1/sync/backgrounds/{name}` stores custom background pictures per account (up to 4 MB, PNG/JPEG/WebP, counted toward the storage quota) so all signed-in devices show the same one.
-- **Deezer in English**: provider requests pin `Accept-Language: en-US` so edge servers no longer cache transliterated titles; artist pages refresh under new cache keys.
-- **Changelog page**: bold text with code spans renders correctly.
+- **Covers as pictures**: `POST /v1/cover/img?size=low|medium|high` makes the 200, 512 and 1000 px versions once and caches them, so covers are one request.
+- **Richer profiles**: following, followers, badges, a "Listening now" song, links and a profile colour; admins give badges from the admin API or the `accounts badges` command.
+- **Link cards**: shares take the playlist's own picture and the theme colour, and chat apps show a big card.
+- **New look for glyph.my** and a faster server dashboard. Needs the D1 migrations `0021_profile_social.sql` and `0022_share_style.sql`.
 
-No migration needed. See CHANGELOG.md for details.
+See CHANGELOG.md for details.

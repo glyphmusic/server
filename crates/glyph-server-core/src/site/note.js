@@ -65,11 +65,31 @@ const NOTE_TINT = [
   "    www                        ",
 ];
 
+// The brand mark (docs/BRAND.md, docs/brand/grid.txt): the note in big
+// characters on a square grid; the "0"s are white glints.
+const MARK_ART = [
+  "      :+#0#",
+  "   :+##0###",
+  "   #0##+:##",
+  "   ##+:  ##",
+  "   ##    ##",
+  "   #0    #0",
+  "   ##   :##",
+  "   ##  +#0#",
+  " :+## :####",
+  "+#0##  ##0+",
+  "###0+  +#+ ",
+  "+##+       ",
+];
+const MARK_TINT = MARK_ART.map(l => l.replace(/0/g, "w").replace(/[^ w]/g, "p"));
+
 // canvas: fills its CSS box; the note is drawn centred, rowH px per row.
-// Returns `{ setScroll(f), replay() }` so the page can softly disperse the
-// note as the hero scrolls away.
-function glyphNote(canvas, rowH) {
-  const CELL_ASPECT = 25.2 / 19.85, STREAMS = 6;
+// `opts.mark`: draw the brand mark (square cells, bigger characters)
+// instead of the app splash's fine note. Returns `{ setScroll(f), replay() }`
+// so the page can softly disperse the note as the hero scrolls away.
+function glyphNote(canvas, rowH, opts = {}) {
+  const ART = opts.mark ? MARK_ART : NOTE_ART, TINT = opts.mark ? MARK_TINT : NOTE_TINT;
+  const CELL_ASPECT = opts.mark ? 1 : 25.2 / 19.85, FONT = opts.mark ? 1.5 : 0.95, STREAMS = 6;
   const rnd = (i, salt) => {
     let h = (Math.imul(i, 0x9e3779b9) ^ Math.imul(salt, 0x85ebca6b)) >>> 0;
     h = (h ^ (h >>> 15)) >>> 0;
@@ -80,12 +100,12 @@ function glyphNote(canvas, rowH) {
   const easeInOut = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   const ps = [];
   let i = 0;
-  NOTE_ART.forEach((line, row) => [...line].forEach((ch, col) => {
+  ART.forEach((line, row) => [...line].forEach((ch, col) => {
     if (ch === " ") return;
     const stream = Math.floor(rnd(i, 1) * STREAMS) % STREAMS;
     const base = stream / STREAMS * Math.PI * 2 + 0.4;
     ps.push({
-      ch, pink: NOTE_TINT[row][col] === "p", col, row,
+      ch, pink: TINT[row][col] === "p", col, row,
       angle: base + (rnd(i, 2) - 0.5) * 0.35,
       lane: rnd(i, 3) - 0.5,
       swirl: (stream % 2 === 0 ? 0.9 : -0.9) * (0.75 + 0.5 * rnd(stream, 7)),
@@ -122,12 +142,13 @@ function glyphNote(canvas, rowH) {
       ctx.clearRect(0, 0, w, h);
       const t = still ? settled : (now - start) / 1000;
       const cellH = rowH, cellW = rowH / CELL_ASPECT;
-      const cols = NOTE_ART[0].length, rows = NOTE_ART.length;
+      const cols = Math.max(...ART.map(l => l.length)), rows = ART.length;
       const cx = w / 2, cy = h / 2;
       const left = cx - cols * cellW / 2, top = cy - rows * cellH / 2;
       const reach = Math.max(w, h) * 0.54;
-      ctx.font = `700 ${rowH * 0.95}px "JetBrains Mono", Consolas, Menlo, monospace`;
-      ctx.textBaseline = "top";
+      ctx.font = `700 ${rowH * FONT}px "JetBrains Mono", Consolas, Menlo, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
       ctx.shadowColor = "rgba(3, 3, 4, .88)";
       ctx.shadowBlur = 8;
       const at = (p, e) => {
@@ -136,7 +157,7 @@ function glyphNote(canvas, rowH) {
         const sy = cy + reach * Math.sin(a) + Math.sin(a + Math.PI / 2) * p.lane * 90;
         const ca = a + p.swirl;
         const kx = cx + reach * 0.48 * Math.cos(ca), ky = cy + reach * 0.48 * Math.sin(ca);
-        const tx = left + p.col * cellW, ty = top + p.row * cellH, u = 1 - e;
+        const tx = left + (p.col + 0.5) * cellW, ty = top + (p.row + 0.5) * cellH, u = 1 - e;
         return [u * u * sx + 2 * u * e * kx + e * e * tx, u * u * sy + 2 * u * e * ky + e * e * ty];
       };
       // After assembly a few characters flicker, like the app's decode reveal.
@@ -156,7 +177,7 @@ function glyphNote(canvas, rowH) {
           const [hx, hy] = at(p, e);
           const sdx = Math.cos(p.scatterAng) * sAmp * p.scatterMag;
           const sdy = Math.sin(p.scatterAng) * sAmp * p.scatterMag;
-          p.x = hx + p.ox + sdx + cellW / 2; p.y = hy + p.oy + sdy + cellH / 2;
+          p.x = hx + p.ox + sdx; p.y = hy + p.oy + sdy;
           p.vx -= p.ox * 0.06; p.vy -= p.oy * 0.06;
           if (mouse) {
             const dx = p.x - mouse[0], dy = p.y - mouse[1], d = Math.hypot(dx, dy) || 0.01;

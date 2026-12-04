@@ -267,11 +267,11 @@ pub(crate) fn names_match(name: &str, title: &str) -> bool {
 }
 
 fn meta_key(name: &str) -> String {
-    format!("artist-meta:v3:{}", plain_words(name))
+    format!("artist-meta:v4:{}", plain_words(name))
 }
 
 fn artist_key(lang: &str, name: &str) -> String {
-    format!("artist:v7:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+    format!("artist:v8:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
 }
 
 /// Request body for `POST /v1/artist/follow`.
@@ -426,6 +426,27 @@ pub(crate) fn is_deezer_fake_cover<'a>(dz_photo: &str, mut cover_urls: impl Iter
         return true;
     };
     cover_urls.any(|c| deezer_image_hash(c).is_some_and(|h| h.eq_ignore_ascii_case(artist_hash)))
+}
+
+/// SHA-256 of Deezer's blank artist picture (grey person icon) at 56x56.
+const DEEZER_BLANK_56_SHA256: &str = "45783de2828b2c9d870849dc03eb00393e2458acea79a81b0b8e6843378a2c5f";
+
+/// Deezer keeps a normal-looking picture hash for many artists without a photo,
+/// but its CDN redirects that hash to the blank picture. The URL alone cannot
+/// tell, so load the tiny 56x56 variant and compare it with the blank one.
+/// Any error counts as "not blank" so a network hiccup never drops a real photo.
+async fn deezer_photo_is_blank(svc: &Services, url: &str) -> bool {
+    if !url.contains("/images/artist/") {
+        return false;
+    }
+    let Some(hash) = deezer_image_hash(url) else { return true };
+    let small = format!("https://cdn-images.dzcdn.net/images/artist/{hash}/56x56-000000-80-0-0.jpg");
+    match with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, svc.http.send(HttpRequest::get(small))).await {
+        Some(Ok(r)) if r.status == 200 => {
+            Sha256::digest(&r.body).iter().map(|b| format!("{b:02x}")).collect::<String>() == DEEZER_BLANK_56_SHA256
+        }
+        _ => false,
+    }
 }
 
 /// Service-level verification signals (no fan-count threshold).
@@ -1076,6 +1097,11 @@ pub async fn lookup_with_follows(
         .and_then(|f| f.photo.as_deref())
         .filter(|u| !u.contains("/images/artist/") || deezer_image_hash(u).is_some())
         .map(str::to_string);
+    let dz_blank = match non_blank_dz_photo.as_deref() {
+        Some(u) => deezer_photo_is_blank(svc, u).await,
+        None => false,
+    };
+    let non_blank_dz_photo = if dz_blank { None } else { non_blank_dz_photo };
     let real_dz_photo = non_blank_dz_photo.as_deref().and_then(|u| {
         let covers = top
             .iter()
@@ -1338,7 +1364,7 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
     let sc_photo = sc.and_then(|s| s.photo.clone());
     let au_photo = au.and_then(|a| a.photo.clone());
 
-    let non_blank_dz_photo = dz
+    let mut non_blank_dz_photo = dz
         .and_then(|d| d.photo.as_deref())
         .filter(|u| !u.contains("/images/artist/") || deezer_image_hash(u).is_some())
         .map(str::to_string);
@@ -1348,16 +1374,20 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
     let mut dz_top_cover: Option<String> = None;
     let real_dz_photo = if sp_photo.is_some() {
         None
-    } else if let Some(u) = non_blank_dz_photo.as_deref() {
+    } else if let Some(u) = non_blank_dz_photo.clone() {
+        let blank = deezer_photo_is_blank(svc, &u).await;
+        if blank {
+            non_blank_dz_photo = None;
+        }
         if let Some(id) = dz.and_then(|d| d.id) {
             let top = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, fetch_deezer_top_limit(svc, id, 10))
                 .await
                 .unwrap_or_default();
             dz_top_cover = top.iter().find_map(|t| t.cover_url.clone());
             let covers = top.iter().filter_map(|t| t.cover_url.as_deref());
-            (!is_deezer_fake_cover(u, covers)).then(|| u.to_string())
+            (!blank && !is_deezer_fake_cover(&u, covers)).then_some(u)
         } else {
-            Some(u.to_string())
+            (!blank).then_some(u)
         }
     } else {
         None

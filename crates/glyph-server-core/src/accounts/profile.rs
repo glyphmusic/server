@@ -10,12 +10,16 @@
 //!   kept only while `show_recent` is on.
 //! - `PUT /v1/profile/top`: the most played songs (same body), kept only
 //!   while `show_top` is on.
+//! - `PUT /v1/profile/now`: the song playing right now (`{"track": {...}}`,
+//!   `{"track": null}` when playback stops), kept a few minutes and only
+//!   while `show_recent` is on.
 //! - `GET /v1/profiles/{handle}`: [`PublicProfile`].
+//! - `PUT|DELETE /v1/profiles/{handle}/follow`: follow a person or stop.
 //! - `GET /v1/profiles/{handle}/playlists/{id}`: one shown playlist with its songs.
 //! - `GET /v1/profiles/{handle}/images/{sha256}`: picture, banner or a shown
 //!   playlist's cover.
 
-use super::store::{Profile, User};
+use super::store::{Profile, ProfileLink, User};
 use super::{hex, image, is_sha256_hex, json_body, method, store_err, to_webp, Accounts};
 use crate::error::ApiErr;
 use crate::server::{Request, Response};
@@ -31,6 +35,14 @@ pub const MAX_SHOWN: usize = 100;
 /// Songs kept for "recently played".
 pub const MAX_RECENT: usize = 20;
 const MAX_RECENT_BYTES: usize = 48 * 1024;
+/// Mailbox scope of the song playing now (key = user id).
+pub const NOW_SCOPE: &str = "profile_now";
+/// The app sends the song again while it plays; after this it counts as stopped.
+const NOW_TTL: u64 = 10 * 60 * 1000;
+/// Badges an admin can give.
+pub const GRANTED_BADGES: [&str; 3] = ["team", "plugin", "supporter"];
+/// Accounts made before this (2027-07-01 UTC) get the `early` badge.
+pub const EARLY_BEFORE: u64 = 1_814_486_400_000;
 
 /// The owner's view (`GET|PATCH /v1/profile`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,6 +56,12 @@ pub struct ProfileSettings {
     /// sha256 of the picture / banner, if set.
     pub avatar: Option<String>,
     pub banner: Option<String>,
+    /// Links to other services, in order.
+    #[serde(default)]
+    pub links: Vec<ProfileLink>,
+    /// Profile colour, `#rrggbb`.
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,6 +70,46 @@ pub struct ProfilePatch {
     pub show_recent: Option<bool>,
     pub show_top: Option<bool>,
     pub playlists: Option<Vec<String>>,
+    /// Replaces all links (empty values are dropped).
+    pub links: Option<Vec<ProfileLink>>,
+    /// `""` removes the colour.
+    pub color: Option<String>,
+}
+
+/// Services a profile can link to.
+pub const LINK_KINDS: [&str; 5] = ["discord", "website", "github", "x", "instagram"];
+
+/// Cleans one link; `None` when empty. Usernames lose a leading `@`; a
+/// website must be a plain `http(s)://` address.
+fn clean_link(l: &ProfileLink) -> Result<Option<ProfileLink>, ApiErr> {
+    if !LINK_KINDS.contains(&l.kind.as_str()) {
+        return Err(ApiErr::bad_request(format!("unknown link kind '{}'", l.kind)));
+    }
+    let v = l.value.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let bad = || ApiErr::bad_request(format!("invalid {} link", l.kind));
+    let value = if l.kind == "website" {
+        let url = if v.contains("://") { v.to_string() } else { format!("https://{v}") };
+        let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).ok_or_else(bad)?;
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if url.len() > 200 || !host.contains('.') || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '<' || c == '>') {
+            return Err(bad());
+        }
+        url
+    } else {
+        let name = v.trim_start_matches('@');
+        if name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+            return Err(bad());
+        }
+        name.to_string()
+    };
+    Ok(Some(ProfileLink { kind: l.kind.clone(), value }))
+}
+
+fn valid_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,10 +140,52 @@ pub struct PublicProfile {
     pub recent: Vec<serde_json::Value>,
     /// Most played songs, most first.
     pub top: Vec<serde_json::Value>,
+    /// The song playing now (`{"track": {...}, "at": ms}`), if shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<serde_json::Value>,
+    /// `team`, `plugin`, `supporter`, `early`, in this order.
+    #[serde(default)]
+    pub badges: Vec<String>,
+    #[serde(default)]
+    pub followers: u64,
+    #[serde(default)]
+    pub following: u64,
+    /// The viewer follows this person.
+    #[serde(default)]
+    pub follows: bool,
+    /// Links to other services (shown while the profile is public).
+    #[serde(default)]
+    pub links: Vec<ProfileLink>,
+    /// Profile colour, `#rrggbb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+/// Badges shown on a profile, in a fixed order.
+pub fn badges_of(user: &User, p: &Profile, admin: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for b in GRANTED_BADGES {
+        if p.badges.iter().any(|x| x == b) || (b == "team" && admin) {
+            out.push(b.to_string());
+        }
+    }
+    if user.created_at > 0 && user.created_at < EARLY_BEFORE {
+        out.push("early".to_string());
+    }
+    out
 }
 
 fn settings_of(p: &Profile) -> ProfileSettings {
-    ProfileSettings { public: p.public, show_recent: p.show_recent, show_top: p.show_top, playlists: p.playlists.clone(), avatar: p.avatar.clone(), banner: p.banner.clone() }
+    ProfileSettings {
+        public: p.public,
+        show_recent: p.show_recent,
+        show_top: p.show_top,
+        playlists: p.playlists.clone(),
+        avatar: p.avatar.clone(),
+        banner: p.banner.clone(),
+        links: p.links.clone(),
+        color: p.color.clone(),
+    }
 }
 
 fn valid_playlist_id(id: &str) -> bool {
@@ -113,6 +213,14 @@ impl Accounts {
     pub(super) async fn profile_route(&self, svc: &Services, req: &Request, path: &str) -> Result<Response, ApiErr> {
         let m = req.method;
         if let Some(rest) = path.strip_prefix("/v1/profiles/") {
+            if let Some(handle) = rest.strip_suffix("/follow") {
+                if !matches!(m, Method::Put | Method::Delete) {
+                    return Err(method());
+                }
+                let a = self.auth(svc, req).await?;
+                self.limit(svc, &format!("prof-follow:{}", a.user.id), 60, 60).await?;
+                return self.follow(&a.user, handle, m == Method::Put, svc.rt.now_ms()).await;
+            }
             if m != Method::Get {
                 return Err(method());
             }
@@ -127,11 +235,11 @@ impl Accounts {
                     None => format!("prof-img:{}", req.limit_ip().unwrap_or_else(|| "unknown".into())),
                 };
                 self.limit(svc, &limit_key, 240, 60).await?;
-                return self.view(viewer.as_ref(), rest).await;
+                return self.view(viewer.as_ref(), rest, svc.rt.now_ms()).await;
             }
             let a = self.auth(svc, req).await?;
             self.limit(svc, &format!("prof-view:{}", a.user.id), 240, 60).await?;
-            return self.view(Some(&a.user), rest).await;
+            return self.view(Some(&a.user), rest, svc.rt.now_ms()).await;
         }
         let a = self.auth(svc, req).await?;
         let now = svc.rt.now_ms();
@@ -147,6 +255,7 @@ impl Accounts {
                     p.show_recent = v;
                     if !v {
                         p.recent = None;
+                        self.store.mcp_delete(NOW_SCOPE, &a.user.id).await.map_err(store_err)?;
                     }
                 }
                 if let Some(v) = r.show_top {
@@ -162,9 +271,48 @@ impl Accounts {
                     let mut seen = std::collections::HashSet::new();
                     p.playlists = ids.into_iter().filter(|i| seen.insert(i.clone())).collect();
                 }
+                if let Some(links) = r.links {
+                    let mut out: Vec<ProfileLink> = Vec::new();
+                    for l in &links {
+                        if let Some(l) = clean_link(l)? {
+                            // One link per service.
+                            if !out.iter().any(|o| o.kind == l.kind) {
+                                out.push(l);
+                            }
+                        }
+                    }
+                    p.links = out;
+                }
+                if let Some(c) = r.color {
+                    let c = c.trim().to_ascii_lowercase();
+                    if !c.is_empty() && !valid_color(&c) {
+                        return Err(ApiErr::bad_request("color must be #rrggbb"));
+                    }
+                    p.color = (!c.is_empty()).then_some(c);
+                }
                 p.updated_at = now;
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                 Ok(Response::json(200, &settings_of(&p)))
+            }
+            ("/v1/profile/now", Method::Put) => {
+                self.limit(svc, &format!("prof-now:{}", a.user.id), 60, 60).await?;
+                #[derive(Deserialize)]
+                struct Now {
+                    track: Option<serde_json::Value>,
+                }
+                let r: Now = json_body(req, 8 * 1024)?;
+                match r.track {
+                    Some(t) if t.is_object() && p.show_recent => {
+                        let v = serde_json::json!({ "track": t, "at": now }).to_string();
+                        self.store.mcp_put(NOW_SCOPE, &a.user.id, &v, now + NOW_TTL).await.map_err(store_err)?;
+                        Ok(Response::json(200, &serde_json::json!({ "stored": true })))
+                    }
+                    Some(t) if !t.is_object() => Err(ApiErr::bad_request("track must be a song object or null")),
+                    _ => {
+                        self.store.mcp_delete(NOW_SCOPE, &a.user.id).await.map_err(store_err)?;
+                        Ok(Response::json(200, &serde_json::json!({ "stored": false })))
+                    }
+                }
             }
             ("/v1/profile/recent" | "/v1/profile/top", Method::Put) => {
                 let top = path.ends_with("top");
@@ -228,12 +376,27 @@ impl Accounts {
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                 Ok(Response::json(200, &settings_of(&p)))
             }
-            ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
+            ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/now" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
             _ => Err(ApiErr::not_found("unknown endpoint")),
         }
     }
 
-    async fn view(&self, viewer: Option<&User>, rest: &str) -> Result<Response, ApiErr> {
+    async fn follow(&self, me: &User, handle: &str, on: bool, now: u64) -> Result<Response, ApiErr> {
+        let gone = || ApiErr::not_found("no such profile");
+        let handle = super::normalize_handle(handle).map_err(|_| gone())?;
+        let user = self.store.user_by_handle(&handle).await.map_err(store_err)?.ok_or_else(gone)?;
+        if user.id == me.id {
+            return Err(ApiErr::bad_request("you cannot follow yourself"));
+        }
+        if on && !self.profile_of(&user.id).await?.public {
+            return Err(gone());
+        }
+        self.store.set_user_follow(&me.id, &user.id, on, now).await.map_err(store_err)?;
+        let (followers, following, follows) = self.store.user_follow_stats(&user.id, Some(&me.id)).await.map_err(store_err)?;
+        Ok(Response::json(200, &serde_json::json!({ "followers": followers, "following": following, "follows": follows })))
+    }
+
+    async fn view(&self, viewer: Option<&User>, rest: &str, now_ms: u64) -> Result<Response, ApiErr> {
         let mut parts = rest.splitn(3, '/');
         let raw = parts.next().unwrap_or_default();
         let gone = || ApiErr::not_found("no such profile");
@@ -268,9 +431,33 @@ impl Accounts {
                     (Some(r), true) => serde_json::from_str(r).unwrap_or_default(),
                     _ => vec![],
                 };
+                let now = match open && p.show_recent {
+                    true => self.store.mcp_get(NOW_SCOPE, &user.id, now_ms).await.map_err(store_err)?.and_then(|v| serde_json::from_str(&v).ok()),
+                    false => None,
+                };
+                let admin = self.store.admins().await.map_err(store_err)?.contains(&user.id);
+                let badges = badges_of(&user, &p, admin);
+                let (followers, following, follows) = self.store.user_follow_stats(&user.id, viewer.map(|v| v.id.as_str())).await.map_err(store_err)?;
                 Ok(Response::json(
                     200,
-                    &PublicProfile { handle: user.handle, created_at: user.created_at, avatar: p.avatar, banner: p.banner, private: !p.public, own, playlists, recent, top },
+                    &PublicProfile {
+                        handle: user.handle,
+                        created_at: user.created_at,
+                        avatar: p.avatar,
+                        banner: p.banner,
+                        private: !p.public,
+                        own,
+                        playlists,
+                        recent,
+                        top,
+                        now,
+                        badges,
+                        followers,
+                        following,
+                        follows,
+                        links: if open { p.links.clone() } else { vec![] },
+                        color: p.color.clone(),
+                    },
                 ))
             }
             (Some("playlists"), Some(id)) => {

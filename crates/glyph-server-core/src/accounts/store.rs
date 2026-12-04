@@ -136,6 +136,11 @@ pub struct Share {
     /// "playlist", or "album" for an artist's single / album (no author shown).
     pub kind: String,
     pub created_at: u64,
+    /// SHA-256 of the playlist's own picture (in the owner's synced covers),
+    /// shown on link cards instead of the first song's cover.
+    pub cover: Option<String>,
+    /// `#rrggbb` accent of the theme the owner uses (card colour).
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,7 +172,21 @@ pub struct Profile {
     pub show_top: bool,
     /// JSON array of the most played songs.
     pub top: Option<String>,
+    /// Badges an admin gave this account (`supporter`, `plugin`, `team`).
+    pub badges: Vec<String>,
+    /// Links to other services, in the owner's order.
+    pub links: Vec<ProfileLink>,
+    /// Profile colour, `#rrggbb`.
+    pub color: Option<String>,
     pub updated_at: u64,
+}
+
+/// A link on a profile: `kind` is `discord`, `website`, `github`, `x` or
+/// `instagram`; `value` a username, or a full `https://` address for `website`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProfileLink {
+    pub kind: String,
+    pub value: String,
 }
 
 /// Kinds whose pushes must name the revision they replace (playlists, plain
@@ -301,6 +320,14 @@ pub trait AccountStore: MaybeSendSync {
         Ok(0)
     }
     /// Removes all artist follows belonging to `voter_hash`.
+    /// `follower` follows `followee` (`on`) or stops.
+    async fn set_user_follow(&self, _follower: &str, _followee: &str, _on: bool, _now: u64) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Followers and following of `user_id`, and whether `viewer` follows them.
+    async fn user_follow_stats(&self, _user_id: &str, _viewer: Option<&str>) -> StoreResult<(u64, u64, bool)> {
+        Ok((0, 0, false))
+    }
     async fn delete_artist_follows_for_voter(&self, _voter_hash: &str) -> StoreResult<()> {
         Ok(())
     }
@@ -348,6 +375,8 @@ struct Mem {
     admins: Vec<String>,
     mailbox: BTreeMap<(String, String), (String, u64)>,
     artist_follows: BTreeMap<(String, String), u64>,
+    /// (follower, followee) -> since.
+    user_follows: BTreeMap<(String, String), u64>,
     unavailable_tracks: BTreeMap<String, (Option<String>, u64)>,
 }
 
@@ -450,6 +479,8 @@ impl AccountStore for MemStore {
         m.logins.retain(|_, l| l.user_id.as_deref() != Some(user_id));
         m.shares.retain(|_, s| s.owner_id != user_id);
         m.profiles.remove(user_id);
+        m.user_follows.retain(|(a, b), _| a != user_id && b != user_id);
+        m.mailbox.remove(&(super::profile::NOW_SCOPE.to_string(), user_id.to_string()));
         let sess_scope = format!("mcp_sess:{user_id}");
         let plugin_scope = format!("plugins:{user_id}");
         let blob_scope = format!("plugin_blob:{user_id}");
@@ -728,6 +759,25 @@ impl AccountStore for MemStore {
             m.artist_follows.insert((key.clone(), voter_hash.to_string()), now);
         }
         Ok(())
+    }
+
+    async fn set_user_follow(&self, follower: &str, followee: &str, on: bool, now: u64) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        let k = (follower.to_string(), followee.to_string());
+        if on {
+            m.user_follows.entry(k).or_insert(now);
+        } else {
+            m.user_follows.remove(&k);
+        }
+        Ok(())
+    }
+
+    async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool)> {
+        let m = self.m.lock().unwrap();
+        let followers = m.user_follows.keys().filter(|(_, b)| b == user_id).count() as u64;
+        let following = m.user_follows.keys().filter(|(a, _)| a == user_id).count() as u64;
+        let follows = viewer.is_some_and(|v| m.user_follows.contains_key(&(v.to_string(), user_id.to_string())));
+        Ok((followers, following, follows))
     }
 
     async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {

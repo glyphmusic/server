@@ -485,7 +485,26 @@ impl Accounts {
     }
 
     /// Mark the login as signed in for `user` and hand the page its secret.
-    async fn approve_on_page(&self, mut login: Login, user: &User, recovery_code: Option<String>) -> Result<Response, ApiErr> {
+    async fn approve_on_page(&self, req: &Request, now: u64, login: Login, user: &User, recovery_code: Option<String>) -> Result<Response, ApiErr> {
+        let mut r = self.approve_login(login, user, recovery_code).await?;
+        // Remember this browser so the next sign-in is one click. Best effort:
+        // a store without the mailbox simply skips it.
+        let token = self.token("gm_");
+        if self.store.mcp_put(REMEMBER_SCOPE, &hash(&token), &user.id, now + REMEMBER_TTL).await.is_ok() {
+            r.headers.push(("set-cookie".into(), remember_cookie(req, &token, REMEMBER_TTL / SEC)));
+        }
+        Ok(r)
+    }
+
+    /// The account this browser signed in to before, if its cookie is still good.
+    async fn remembered(&self, req: &Request, now: u64) -> Option<(String, User)> {
+        let token = remember_token(req)?;
+        let uid = self.store.mcp_get(REMEMBER_SCOPE, &hash(&token), now).await.ok()??;
+        let user = self.store.user(&uid).await.ok()??;
+        Some((token, user))
+    }
+
+    async fn approve_login(&self, mut login: Login, user: &User, recovery_code: Option<String>) -> Result<Response, ApiErr> {
         let page_secret = self.token("gp_");
         login.user_id = Some(user.id.clone());
         login.challenge = None;
@@ -579,6 +598,23 @@ fn redirect(to: &str, cache: &str) -> Response {
         headers: vec![("location".into(), to.into()), ("cache-control".into(), cache.into()), ("referrer-policy".into(), "no-referrer".into())],
         body: Body::Bytes(vec![]),
     }
+}
+
+const REMEMBER_SCOPE: &str = "_remember";
+const REMEMBER_COOKIE: &str = "glyph_remember";
+const REMEMBER_TTL: u64 = 90 * DAY;
+
+/// HttpOnly cookie sent only to the sign-in endpoints of this server.
+fn remember_cookie(req: &Request, token: &str, max_age_s: u64) -> String {
+    let secure = if req.secure { "; Secure" } else { "" };
+    format!("{REMEMBER_COOKIE}={token}; Path=/v1/account/login; Max-Age={max_age_s}; HttpOnly; SameSite=Strict{secure}")
+}
+
+fn remember_token(req: &Request) -> Option<String> {
+    req.headers.iter().filter(|(k, _)| k == "cookie").flat_map(|(_, v)| v.split(';')).find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        (k == REMEMBER_COOKIE && v.starts_with("gm_") && v.len() <= 64).then(|| v.to_string())
+    })
 }
 
 fn method() -> ApiErr {
@@ -704,8 +740,29 @@ impl Accounts {
             banned,
             admin,
             avatar: prof.as_ref().and_then(|p| p.avatar.clone()),
+            badges: prof.as_ref().map(|p| p.badges.clone()).unwrap_or_default(),
             banner: prof.and_then(|p| p.banner),
         })
+    }
+
+    /// Replaces the badges an admin gave an account.
+    pub async fn admin_set_badges(
+        &self,
+        handle: &str,
+        badges: &[String],
+        bans: &crate::bans::BanList,
+        now: u64,
+    ) -> Result<crate::admin::types::AdminAccount, ApiErr> {
+        if let Some(b) = badges.iter().find(|b| !profile::GRANTED_BADGES.contains(&b.as_str())) {
+            return Err(ApiErr::bad_request(format!("unknown badge '{b}' (use team, plugin, supporter)")));
+        }
+        let h = normalize_handle(handle).map_err(|_| ApiErr::not_found("no such account"))?;
+        let u = self.store.user_by_handle(&h).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such account"))?;
+        let mut p = self.store.profile(&u.id).await.map_err(store_err)?.unwrap_or_default();
+        p.badges = profile::GRANTED_BADGES.iter().filter(|g| badges.iter().any(|b| b == *g)).map(|g| g.to_string()).collect();
+        p.updated_at = now;
+        self.store.put_profile(&u.id, &p).await.map_err(store_err)?;
+        self.admin_account(handle, bans, now).await
     }
 
     /// Removes an account's profile picture and/or banner and deletes the

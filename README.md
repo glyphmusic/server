@@ -45,6 +45,7 @@ native server instead, use `glyph setup` and `glyph serve`. See
 | `GET /v1/similar?artist=&title=` | Last.fm `track.getSimilar` |
 | `POST /v1/import/spotify` | `{url}` of a public Spotify, Deezer or YouTube playlist |
 | `POST /v1/cover` | Track -> cover URL (provider metadata lookup stays on the server) |
+| `POST /v1/cover/img?size=low\|medium\|high` | Track -> the cover as a JPEG, made once on the server in three sizes and served from its cache |
 | `GET /v1/upstream?url=` | Worker-only allowlisted cover/artist metadata and image proxy |
 | `GET /v1/audio/:provider/:id` | Streaming audio, byte ranges; edge-cached on Workers, direct on the binary |
 | `POST /v1/download` | Track or ResolveRequest -> download stream reference, or null |

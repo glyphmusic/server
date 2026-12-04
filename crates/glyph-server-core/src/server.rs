@@ -158,6 +158,7 @@ enum Route {
     Chart,
     Import,
     Cover,
+    CoverImg,
     Download,
     YouTubeHint,
     MatchAlternatives,
@@ -187,6 +188,7 @@ fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/chart" => (Route::Chart, Method::Get),
         "/v1/import/spotify" => (Route::Import, Method::Post),
         "/v1/cover" => (Route::Cover, Method::Post),
+        "/v1/cover/img" => (Route::CoverImg, Method::Post),
         "/v1/download" => (Route::Download, Method::Post),
         "/v1/youtube/hint" => (Route::YouTubeHint, Method::Post),
         "/v1/match/alternatives" => (Route::MatchAlternatives, Method::Post),
@@ -301,7 +303,8 @@ impl Server {
         // Includes unknown routes and account endpoints, before authentication
         // storage lookups. Health remains available for liveness probes.
         let member = if req.path != "/v1/health" && req.method != Method::Options {
-            match self.admit(&req, false).await {
+            // Pictures count like other media (many per page), not like API calls.
+            match self.admit(&req, req.path.trim_end_matches('/') == "/v1/cover/img").await {
                 Ok(member) => member,
                 Err(e) => return Response::error(e),
             }
@@ -1290,6 +1293,7 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 }
                 Ok(Response::json(200, &resp))
             }
+            Route::CoverImg => crate::cover_img::serve(svc, &req, is_data_saver(&req)).await,
             Route::Cover => {
                 let data_saver = is_data_saver(&req);
                 let track: crate::trust::Claimed<glyph_protocol::Track> = parse_body::<glyph_protocol::Track>(&req)?.into();

@@ -258,6 +258,9 @@ pub struct AdminAccount {
     /// sha256 of the profile banner (`/v1/profiles/{handle}/images/{sha}`), if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
+    /// Badges an admin gave (`team`, `plugin`, `supporter`).
+    #[serde(default)]
+    pub badges: Vec<String>,
 }
 
 /// One row of `GET /admin/v1/accounts`.
@@ -411,6 +414,14 @@ pub struct RevokeRequest {
     /// `None` = every device of the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+}
+
+/// `POST /admin/v1/accounts/{handle}/badges`: replace the badges an admin
+/// gave (`team`, `plugin`, `supporter`; `early` comes from the account age).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountBadgesRequest {
+    #[serde(default)]
+    pub badges: Vec<String>,
 }
 
 /// `POST /admin/v1/accounts/{handle}/profile/reset`: remove an account's

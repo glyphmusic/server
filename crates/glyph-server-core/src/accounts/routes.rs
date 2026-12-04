@@ -255,7 +255,7 @@ impl Accounts {
                 if !self.store.create_user(&user, Some(&pk), now).await.map_err(store_err)? {
                     return Err(ApiErr::new(409, "handle_taken", "this handle is taken"));
                 }
-                self.approve_on_page(login, &user, Some(recovery)).await
+                self.approve_on_page(req, now, login, &user, Some(recovery)).await
             }
             ("/v1/account/passkey/login/options", Method::Post) => {
                 self.limit(svc, &format!("acct-wa:{ip}"), 20, 600).await?;
@@ -293,7 +293,7 @@ impl Accounts {
                     .map_err(|e| ApiErr::new(400, "passkey_invalid", e.to_string()))?;
                 self.store.set_sign_count(&pk.cred_id, count).await.map_err(store_err)?;
                 let user = self.store.user(&pk.user_id).await.map_err(store_err)?.ok_or_else(bad)?;
-                self.approve_on_page(login, &user, None).await
+                self.approve_on_page(req, now, login, &user, None).await
             }
             ("/v1/account/recover", Method::Post) => {
                 self.limit(svc, &format!("acct-recover:{ip}"), 5, 600).await?;
@@ -307,7 +307,28 @@ impl Accounts {
                 // A used code is replaced right away.
                 let fresh = self.recovery_code();
                 self.store.set_recovery(&user.id, &hash(&fresh)).await.map_err(store_err)?;
-                self.approve_on_page(login, &user, Some(fresh)).await
+                self.approve_on_page(req, now, login, &user, Some(fresh)).await
+            }
+            ("/v1/account/login/continue", Method::Post) => {
+                self.limit(svc, &format!("acct-cont:{ip}"), 20, 600).await?;
+                let r: LoginIdReq = json_body(req, 4096)?;
+                let login = self.pending(svc, &r.login_id).await?;
+                if login.link || login.user_id.is_some() {
+                    return Err(ApiErr::bad_request("this sign-in is already finished"));
+                }
+                let (token, user) = self.remembered(req, now).await
+                    .ok_or_else(|| ApiErr::new(401, "remember_expired", "sign in again"))?;
+                // One use per token: a fresh one replaces it.
+                let _ = self.store.mcp_delete(REMEMBER_SCOPE, &hash(&token)).await;
+                self.approve_on_page(req, now, login, &user, None).await
+            }
+            ("/v1/account/login/forget", Method::Post) => {
+                if let Some(token) = remember_token(req) {
+                    let _ = self.store.mcp_delete(REMEMBER_SCOPE, &hash(&token)).await;
+                }
+                let mut r = Response::json(200, &serde_json::json!({ "ok": true }));
+                r.headers.push(("set-cookie".into(), remember_cookie(req, "", 0)));
+                Ok(r)
             }
             ("/v1/account/login/info", Method::Post) => {
                 let r: LoginIdReq = json_body(req, 4096)?;
@@ -320,7 +341,9 @@ impl Accounts {
                 } else {
                     false
                 };
+                let remembered = if login.link { None } else { self.remembered(req, now).await.map(|(_, u)| u.handle) };
                 Ok(Response::json(200, &serde_json::json!({
+                    "remembered": remembered,
                     "link": login.link,
                     "handle": if login.link { login.pending_handle.clone() } else { None },
                     "has_password": has_password,
@@ -403,7 +426,7 @@ impl Accounts {
                     if !self.store.create_user(&user, None, now).await.map_err(store_err)? {
                         return Err(ApiErr::new(409, "handle_taken", "this handle is taken"));
                     }
-                    return self.approve_on_page(login, &user, Some(recovery)).await;
+                    return self.approve_on_page(req, now, login, &user, Some(recovery)).await;
                 }
                 self.limit(svc, &format!("acct-pw:{ip}"), 20, 600).await?;
                 let failed = || ApiErr::new(401, "login_failed", "handle or password wrong");
@@ -412,7 +435,7 @@ impl Accounts {
                 let user = self.store.user_by_handle(&handle).await.map_err(store_err)?
                     .filter(|u| u.pw_hash.as_deref() == Some(key_hash(&key).as_str()))
                     .ok_or_else(failed)?;
-                self.approve_on_page(login, &user, None).await
+                self.approve_on_page(req, now, login, &user, None).await
             }
             ("/v1/account/password/register", Method::Post) => {
                 self.limit(svc, &format!("acct-signup:{ip}"), 5, 3600).await?;

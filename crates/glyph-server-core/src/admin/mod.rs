@@ -55,6 +55,7 @@ enum R {
     AccountPut,
     AccountRevoke,
     AccountProfileReset,
+    AccountBadges,
     BansGet,
     BansAdd,
     BansRemove,
@@ -133,6 +134,7 @@ fn route(sub: &str, m: Method) -> Result<R, ApiErr> {
         "app-releases" => (R::AppReleases, Get),
         "accounts" => (R::AccountsList, Get),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/profile/reset")) => (R::AccountProfileReset, Post),
+        s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/badges")) => (R::AccountBadges, Post),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/admin")) => (R::AccountRole, Post),
         s if s.starts_with("accounts/") && s.ends_with("/revoke") => (R::AccountRevoke, Post),
         s if s.starts_with("accounts/") && m == Put => (R::AccountPut, Put),
@@ -461,11 +463,12 @@ impl Server {
                 &self.host.companion_update(matches!(route,R::RdlpCheck|R::RdlpApply), matches!(route,R::CompanionApply|R::RdlpApply)).await.map_err(host_err)?)),
             R::UpdateCheck => Ok(Response::json(200, &self.host.update_check().await.map_err(host_err)?)),
             R::UpdateApply => Ok(Response::json(200, &self.host.update_apply().await.map_err(host_err)?)),
-            R::AccountDefaultsGet | R::AccountDefaultsPut | R::AccountsList | R::AccountGet | R::AccountPut | R::AccountRevoke | R::AccountProfileReset | R::AccountRole => {
+            R::AccountDefaultsGet | R::AccountDefaultsPut | R::AccountsList | R::AccountGet | R::AccountPut | R::AccountRevoke | R::AccountProfileReset | R::AccountBadges | R::AccountRole => {
                 let acc = self.accounts.as_ref().ok_or_else(|| ApiErr::new(501, "not_supported", "accounts are not enabled on this server"))?;
                 let handle = sub.strip_prefix("accounts/").unwrap_or("");
                 let target = handle
                     .strip_suffix("/profile/reset")
+                    .or_else(|| handle.strip_suffix("/badges"))
                     .or_else(|| handle.strip_suffix("/revoke"))
                     .or_else(|| handle.strip_suffix("/admin"))
                     .unwrap_or(handle);
@@ -480,6 +483,10 @@ impl Server {
                     R::AccountProfileReset => {
                         let b: ResetProfileImagesRequest = parse_body(&req)?;
                         Ok(Response::json(200, &acc.admin_reset_profile_images(target, b.avatar, b.banner, &svc.config.bans, now).await?))
+                    }
+                    R::AccountBadges => {
+                        let b: AccountBadgesRequest = parse_body(&req)?;
+                        Ok(Response::json(200, &acc.admin_set_badges(target, &b.badges, &svc.config.bans, now).await?))
                     }
                     R::AccountDefaultsGet => Ok(Response::json(200, &acc.admin_defaults().await?)),
                     R::AccountDefaultsPut => Ok(Response::json(200, &acc.admin_set_defaults(&parse_body::<AccountDefaults>(&req)?).await?)),
@@ -532,7 +539,22 @@ impl Server {
             }
             R::Stats => {
                 let now = svc.rt.now_ms();
-                let storage = self.host.storage().await.map(|mut s| {
+                // Storage and account counts read whole tables: asked together,
+                // and kept for a minute so opening the dashboard again is instant.
+                const STATS_KEY: &str = "admin:stats:heavy";
+                let cached = cache::get_json::<(Option<StorageUsage>, Option<crate::accounts::store::AccountStats>)>(&*svc.cache, STATS_KEY).await;
+                let (storage, accounts) = match cached {
+                    Some(hit) => hit,
+                    None => {
+                        let accounts_fut = async {
+                            match &self.accounts { Some(a) => a.admin_stats(now).await, None => None }
+                        };
+                        let fresh = futures::join!(self.host.storage(), accounts_fut);
+                        cache::put_json(&*svc.cache, STATS_KEY, &fresh, 60).await;
+                        fresh
+                    }
+                };
+                let storage = storage.map(|mut s| {
                     s.audio_cap_bytes = u64::from(svc.config.audio_cache_max_gb) * 1_000_000_000;
                     s.db_cap_bytes = u64::from(svc.config.d1_max_mb) * 1_000_000;
                     s
@@ -540,7 +562,7 @@ impl Server {
                 Ok(Response::json(200, &StatsResponse {
                     uptime_s: self.host.uptime_s(),
                     storage,
-                    accounts: match &self.accounts { Some(a) => a.admin_stats(now).await, None => None },
+                    accounts,
                     max_accounts: svc.config.max_accounts,
                     bans: svc.config.bans.bans.iter().filter(|b| b.live(now)).count(),
                     cache: svc.cache.stats().await,

@@ -236,6 +236,11 @@ pub enum AccountsCmd {
         #[arg(long)]
         banner: bool,
     },
+    /// Set the badges shown on an account's profile (team, plugin, supporter; none = remove all)
+    Badges {
+        handle: String,
+        badges: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -820,6 +825,10 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                     };
                     if !confirm(o, &format!("reset the {target} of @{}", handle_path(&handle)), "")? { return Ok(()); }
                     let acc: AdminAccount = c.post(&format!("accounts/{}/profile/reset", handle_path(&handle)), &ResetProfileImagesRequest { avatar, banner }).await?;
+                    emit(o, &acc, || print_account(&acc, None));
+                }
+                AccountsCmd::Badges { handle, badges } => {
+                    let acc: AdminAccount = c.post(&format!("accounts/{}/badges", handle_path(&handle)), &AccountBadgesRequest { badges }).await?;
                     emit(o, &acc, || print_account(&acc, None));
                 }
             }

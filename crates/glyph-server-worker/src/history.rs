@@ -16,23 +16,29 @@ pub async fn usage(db: &D1Database) -> StorageUsage {
     struct Sync {
         bytes: Option<f64>,
     }
-    let audio = match db.prepare("SELECT COALESCE(SUM(size),0) AS bytes, COUNT(*) AS files FROM audio_cache").first::<Audio>(None).await {
-        Ok(Some(a)) => Some(a),
-        _ => None,
+    // The three reads run at the same time instead of one after another.
+    let audio_q = async {
+        match db.prepare("SELECT COALESCE(SUM(size),0) AS bytes, COUNT(*) AS files FROM audio_cache").first::<Audio>(None).await {
+            Ok(Some(a)) => Some(a),
+            _ => None,
+        }
     };
-    let sync = match db
-        .prepare("SELECT SUM(LENGTH(CAST(value AS BLOB))) AS bytes FROM sync_items WHERE deleted = 0")
-        .first::<Sync>(None)
-        .await
-    {
-        Ok(Some(s)) => Some(s.bytes.unwrap_or(0.0) as u64),
-        _ => None,
+    let sync_q = async {
+        match db
+            .prepare("SELECT SUM(LENGTH(CAST(value AS BLOB))) AS bytes FROM sync_items WHERE deleted = 0")
+            .first::<Sync>(None)
+            .await
+        {
+            Ok(Some(s)) => Some(s.bytes.unwrap_or(0.0) as u64),
+            _ => None,
+        }
     };
+    let (audio, sync, db_bytes) = futures::join!(audio_q, sync_q, crate::storage::size(db));
     StorageUsage {
         audio_bytes: audio.as_ref().map(|a| a.bytes as u64),
         audio_files: audio.as_ref().map(|a| a.files as u64),
         audio_cap_bytes: 0,
-        db_bytes: crate::storage::size(db).await.ok(),
+        db_bytes: db_bytes.ok(),
         db_cap_bytes: 0,
         sync_bytes: sync,
     }

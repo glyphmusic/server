@@ -14,7 +14,7 @@ impl Accounts {
         }
         let s = self.store.share(id).await.map_err(store_err)?.ok_or_else(missing)?;
         let author = if s.kind == "album" { None } else { self.store.user(&s.owner_id).await.map_err(store_err)?.map(|u| u.handle) };
-        Ok(SharedPlaylist { code: s.code, name: s.name, songs: s.songs, kind: s.kind, author })
+        Ok(SharedPlaylist { code: s.code, name: s.name, songs: s.songs, kind: s.kind, author, has_cover: s.cover.is_some(), color: s.color })
     }
 
     /// `POST /v1/share`, `GET|DELETE /v1/share/<id>`, the `/p/<id>` page with
@@ -47,11 +47,11 @@ impl Accounts {
         if let Some(rest) = path.strip_prefix("/p/") {
             let (id, sub) = rest.split_once('/').unwrap_or((rest, ""));
             if sub == "cover" {
-                return self.share_cover(svc, req, id, 0).await;
+                return self.share_cover(svc, req, id, None).await;
             }
             if let Some(n) = sub.strip_prefix("cover/") {
                 let n = n.parse().map_err(|_| ApiErr::not_found("no such song"))?;
-                return self.share_cover(svc, req, id, n).await;
+                return self.share_cover(svc, req, id, Some(n)).await;
             }
             if let Some(n) = sub.strip_prefix("listen/") {
                 return self.share_listen(svc, req, id, n).await;
@@ -93,7 +93,17 @@ impl Accounts {
         if self.store.share(&id).await.map_err(store_err)?.is_some_and(|s| s.owner_id != a.user.id || s.code != code) {
             id = crate::share::id_for(&a.user.id, &code, crate::share::LONG_ID_LEN);
         }
+        // Only a picture this account uploaded (`PUT /v1/sync/covers/<sha>`).
+        let cover = match (&self.blobs, r.cover.as_deref().map(str::trim).filter(|c| is_sha256_hex(c))) {
+            (Some(blobs), Some(sha)) => {
+                let key = format!("users/{}/covers/{sha}", a.user.id);
+                blobs.get(&key).await.map_err(store_err)?.map(|_| sha.to_ascii_lowercase())
+            }
+            _ => None,
+        };
         let share = Share {
+            cover,
+            color: crate::share::clean_color(r.color.as_deref()),
             id: id.clone(),
             owner_id: a.user.id.clone(),
             name: crate::share::clean_name(r.name),
@@ -106,11 +116,23 @@ impl Accounts {
         Ok(Response::json(200, &ShareResponse { url: self.share_link(svc, &id), id }))
     }
 
-    /// `GET /p/<id>/cover` (the first song's cover, for link cards) and
-    /// `/p/<id>/cover/<n>` (song rows); the app icon when there is none.
-    pub(super) async fn share_cover(&self, svc: &Services, req: &Request, id: &str, n: usize) -> Result<Response, ApiErr> {
+    /// `GET /p/<id>/cover` (for link cards: the playlist's own picture, else
+    /// the first song's cover) and `/p/<id>/cover/<n>` (song rows); the app
+    /// icon when there is none.
+    pub(super) async fn share_cover(&self, svc: &Services, req: &Request, id: &str, n: Option<usize>) -> Result<Response, ApiErr> {
         let ip = req.limit_ip().unwrap_or_else(|| "unknown".into());
         self.limit(svc, &format!("cover:{ip}"), 1200, 3600).await?;
+        if n.is_none() && crate::share::valid_id(id) {
+            if let (Some(blobs), Some(s)) = (&self.blobs, self.store.share(id).await.map_err(store_err)?) {
+                if let Some(sha) = s.cover.filter(|c| is_sha256_hex(c)) {
+                    if let Some((bytes, ct)) = blobs.get(&format!("users/{}/covers/{sha}", s.owner_id)).await.map_err(store_err)? {
+                        // Links die with their account: keep caches short.
+                        return Ok(image(200, bytes, &ct, "public, max-age=3600"));
+                    }
+                }
+            }
+        }
+        let n = n.unwrap_or(0);
         let p = self.shared(id).await?;
         let song = crate::share::songs(&p.code).into_iter().take(crate::share::MAX_LISTED).nth(n);
         let cover = match song {

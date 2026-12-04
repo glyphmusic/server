@@ -969,6 +969,39 @@ fn share_links_need_an_account_and_die_with_it() {
     let o: serde_json::Value = serde_json::from_slice(o.bytes().unwrap()).unwrap();
     assert_eq!((o["type"].as_str(), o["author_name"].as_str()), (Some("rich"), Some("@gisela")));
     assert_eq!(get("/oembed?url=https://example.com/x").status, 404);
+    // Without a picture or colour: the first song's cover, Glyph pink, a big card.
+    let html = String::from_utf8_lossy(get(&format!("/p/{id}")).bytes().unwrap()).to_string();
+    assert!(html.contains(r##"name="theme-color" content="#ff5fd2""##) && html.contains("summary_large_image"));
+
+    // The playlist's own picture and the sharer's theme colour on the card.
+    let pic = {
+        let image = ::image::DynamicImage::ImageRgba8(::image::RgbaImage::from_pixel(8, 8, ::image::Rgba([20, 90, 200, 255])));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ::image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let sha = hex(&Sha256::digest(&pic));
+    let auth = vec![("authorization".to_string(), format!("Bearer {}", s1.access_token))];
+    assert_eq!(block_on(t.s.handle(Request::new(Method::Put, &format!("/v1/sync/covers/{sha}"), auth, pic, None))).status, 200);
+    let styled = serde_json::json!({"code": code, "name": "Road <trip>", "songs": 2, "cover": sha, "color": "#4DA3FF"});
+    let (s, v) = call(&t, Method::Post, "/v1/share", styled, Some(&s1.access_token));
+    assert_eq!((s, v["id"].as_str()), (200, Some(id.as_str())), "{v}");
+    let c = get(&format!("/p/{id}/cover"));
+    assert_eq!(c.status, 200);
+    assert!(c.headers.iter().any(|(k, v)| k == "content-type" && v == "image/webp"));
+    // Song rows keep the songs' own covers.
+    assert_eq!(get(&format!("/p/{id}/cover/0")).status, 302);
+    let html = String::from_utf8_lossy(get(&format!("/p/{id}")).bytes().unwrap()).to_string();
+    assert!(html.contains(r##"name="theme-color" content="#4da3ff""##), "{html}");
+    let (_, v) = call(&t, Method::Get, &format!("/v1/share/{id}"), serde_json::Value::Null, None);
+    assert_eq!((v["has_cover"].as_bool(), v["color"].as_str()), (Some(true), Some("#4da3ff")));
+    // A picture this account never uploaded and a bad colour are dropped.
+    let other = serde_json::json!({"code": code, "name": "Road <trip>", "songs": 2, "cover": "a".repeat(64), "color": "red"});
+    let (_, v) = call(&t, Method::Post, "/v1/share", other, Some(&s1.access_token));
+    assert_eq!(v["id"].as_str(), Some(id.as_str()));
+    assert_eq!(get(&format!("/p/{id}/cover")).status, 302);
+    let (_, v) = call(&t, Method::Get, &format!("/v1/share/{id}"), serde_json::Value::Null, None);
+    assert!(v["has_cover"].is_null() && v["color"].is_null(), "{v}");
 
     // Albums carry no author.
     let (_, v) = call(&t, Method::Post, "/v1/share", serde_json::json!({"code": "glyph:playlist:abc", "kind": "album"}), Some(&s1.access_token));
@@ -1779,4 +1812,72 @@ fn account_storage_limit_caps_sync_and_pictures_and_allows_deletes() {
     assert_eq!(r.status, 200);
     let (_, after_cover) = call(&t, Method::Get, "/v1/account/storage", serde_json::Value::Null, Some(&s.access_token));
     assert!(after_cover["used_bytes"].as_u64().unwrap() > 800_000);
+}
+
+#[test]
+fn profiles_show_follows_badges_and_the_song_playing_now() {
+    let t = setup();
+    let (owner, _, _) = sign_up(&t, "owner");
+    let (viewer, _, _) = sign_up(&t, "viewer");
+    let track = serde_json::json!({"title": "Song", "artist": "Band"});
+
+    // A private profile cannot be followed; nor can you follow yourself.
+    let (s, _) = call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(s, 404);
+    let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "show_recent": true}), Some(&owner.access_token));
+    assert_eq!(s, 200);
+    let (s, _) = call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(s, 400);
+
+    let (s, v) = call(&t, Method::Put, "/v1/profiles/@Owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["followers"].as_u64(), v["follows"].as_bool()), (Some(1), Some(true)));
+    // Twice is still one.
+    call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!((v["followers"].as_u64(), v["following"].as_u64(), v["follows"].as_bool()), (Some(1), Some(0), Some(true)));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/viewer", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!((v["followers"].as_u64(), v["following"].as_u64(), v["follows"].as_bool()), (Some(0), Some(1), Some(false)));
+
+    // Accounts from the first months get the early badge.
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(v["badges"], serde_json::json!(["early"]));
+
+    // The song playing now: shown while recent songs are, gone on stop.
+    let (s, v) = call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
+    assert_eq!((s, v["stored"].as_bool()), (200, Some(true)));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(v["now"]["track"], track);
+    let (s, _) = call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": "x"}), Some(&owner.access_token));
+    assert_eq!(s, 400);
+    call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": null}), Some(&owner.access_token));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert!(v.get("now").is_none(), "{v}");
+    // Turning recent songs off hides it too.
+    call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
+    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_recent": false}), Some(&owner.access_token));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert!(v.get("now").is_none(), "{v}");
+
+    // Links and colour: cleaned, one per service, shown to others.
+    let links = serde_json::json!([
+        {"kind": "discord", "value": "@v0rt1s"},
+        {"kind": "website", "value": "example.com/me"},
+        {"kind": "discord", "value": "second"},
+        {"kind": "github", "value": ""},
+    ]);
+    let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"links": links, "color": "#FF4FA3"}), Some(&owner.access_token));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["links"], serde_json::json!([{"kind": "discord", "value": "v0rt1s"}, {"kind": "website", "value": "https://example.com/me"}]));
+    assert_eq!(v["color"], "#ff4fa3");
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!((v["links"].as_array().map(|a| a.len()), v["color"].as_str()), (Some(2), Some("#ff4fa3")));
+    for bad in [serde_json::json!({"links": [{"kind": "myspace", "value": "x"}]}), serde_json::json!({"links": [{"kind": "x", "value": "a b"}]}), serde_json::json!({"links": [{"kind": "website", "value": "javascript:alert(1)"}]}), serde_json::json!({"color": "red"})] {
+        let (s, _) = call(&t, Method::Patch, "/v1/profile", bad, Some(&owner.access_token));
+        assert_eq!(s, 400);
+    }
+
+    // Unfollow.
+    let (s, v) = call(&t, Method::Delete, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!((s, v["followers"].as_u64(), v["follows"].as_bool()), (200, Some(0), Some(false)));
 }
