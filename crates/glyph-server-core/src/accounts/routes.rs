@@ -61,6 +61,9 @@ impl Accounts {
             let salt = salt.ok_or_else(|| ApiErr::new(404, "no_password", "no password set for this handle"))?;
             return Ok(Response::json(200, &PasswordSalt { salt }));
         }
+        if path == "/v1/favicon" {
+            return self.favicon(svc, req).await;
+        }
         if path == "/v1/profile" || path.starts_with("/v1/profile/") || path.starts_with("/v1/profiles/") {
             return self.profile_route(svc, req, path).await;
         }

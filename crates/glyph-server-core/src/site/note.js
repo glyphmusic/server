@@ -149,8 +149,6 @@ function glyphNote(canvas, rowH, opts = {}) {
       ctx.font = `700 ${rowH * FONT}px "JetBrains Mono", Consolas, Menlo, monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.shadowColor = "rgba(3, 3, 4, .88)";
-      ctx.shadowBlur = 8;
       const at = (p, e) => {
         const a = p.angle;
         const sx = cx + reach * Math.cos(a) + Math.cos(a + Math.PI / 2) * p.lane * 90;
@@ -219,9 +217,17 @@ function glyphNote(canvas, rowH, opts = {}) {
         }
       }
       ctx.globalAlpha = 1;
-      ctx.shadowBlur = 0;
     }
-    if (!still) requestAnimationFrame(frame);
+    if (!still && visible) requestAnimationFrame(frame);
+    else running = false;
+  }
+  // Only draw while the canvas is on screen; scrolling back wakes it up.
+  let visible = true, running = true;
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(es => {
+      visible = es[es.length - 1].isIntersecting;
+      if (visible && !running && !still) { running = true; requestAnimationFrame(frame); }
+    }).observe(canvas);
   }
   requestAnimationFrame(frame);
   if (still) addEventListener("resize", () => requestAnimationFrame(frame));

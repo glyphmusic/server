@@ -1824,7 +1824,7 @@ fn profiles_show_follows_badges_and_the_song_playing_now() {
     // A private profile cannot be followed; nor can you follow yourself.
     let (s, _) = call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!(s, 404);
-    let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "show_recent": true}), Some(&owner.access_token));
+    let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "show_recent": true, "show_now": true}), Some(&owner.access_token));
     assert_eq!(s, 200);
     let (s, _) = call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&owner.access_token));
     assert_eq!(s, 400);
@@ -1843,7 +1843,7 @@ fn profiles_show_follows_badges_and_the_song_playing_now() {
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!(v["badges"], serde_json::json!(["early"]));
 
-    // The song playing now: shown while recent songs are, gone on stop.
+    // The song playing now: shown while switched on, gone on stop.
     let (s, v) = call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
     assert_eq!((s, v["stored"].as_bool()), (200, Some(true)));
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
@@ -1853,22 +1853,35 @@ fn profiles_show_follows_badges_and_the_song_playing_now() {
     call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": null}), Some(&owner.access_token));
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert!(v.get("now").is_none(), "{v}");
-    // Turning recent songs off hides it too.
+    // Switching it off hides it.
     call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
-    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_recent": false}), Some(&owner.access_token));
+    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_now": false}), Some(&owner.access_token));
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert!(v.get("now").is_none(), "{v}");
+
+    // Top artists only while switched on; the section order is the owner's.
+    let (_, v) = call(&t, Method::Put, "/v1/profile/artists", serde_json::json!({"names": ["Band"]}), Some(&owner.access_token));
+    assert_eq!(v["stored"], false);
+    let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_artists": true, "sections": ["artists", "bogus", "top", "artists"]}), Some(&owner.access_token));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["sections"], serde_json::json!(["artists", "top", "now", "playlists", "recent"]));
+    call(&t, Method::Put, "/v1/profile/artists", serde_json::json!({"names": ["Band", " ", "Other"]}), Some(&owner.access_token));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!((v["artists"].clone(), v["sections"][0].clone()), (serde_json::json!(["Band", "Other"]), serde_json::json!("artists")));
+    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_artists": false}), Some(&owner.access_token));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(v["artists"], serde_json::json!([]));
 
     // Links and colour: cleaned, one per service, shown to others.
     let links = serde_json::json!([
         {"kind": "discord", "value": "@v0rt1s"},
-        {"kind": "website", "value": "example.com/me"},
+        {"kind": "website", "value": "example.com/me", "plate": true},
         {"kind": "discord", "value": "second"},
         {"kind": "github", "value": ""},
     ]);
     let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"links": links, "color": "#FF4FA3"}), Some(&owner.access_token));
     assert_eq!(s, 200, "{v}");
-    assert_eq!(v["links"], serde_json::json!([{"kind": "discord", "value": "v0rt1s"}, {"kind": "website", "value": "https://example.com/me"}]));
+    assert_eq!(v["links"], serde_json::json!([{"kind": "discord", "value": "v0rt1s"}, {"kind": "website", "value": "https://example.com/me", "plate": true}]));
     assert_eq!(v["color"], "#ff4fa3");
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!((v["links"].as_array().map(|a| a.len()), v["color"].as_str()), (Some(2), Some("#ff4fa3")));

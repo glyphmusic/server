@@ -752,10 +752,18 @@ impl AccountStore for D1Store {
             links: Option<String>,
             #[serde(default)]
             color: Option<String>,
+            #[serde(default)]
+            show_now: u8,
+            #[serde(default)]
+            show_artists: u8,
+            #[serde(default)]
+            artists: Option<String>,
+            #[serde(default)]
+            sections: Option<String>,
             updated_at: u64,
         }
         let r = self
-            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, updated_at FROM profiles WHERE user_id = ?1", &[s(user_id)])
+            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at FROM profiles WHERE user_id = ?1", &[s(user_id)])
             .await?;
         Ok(r.map(|r| Profile {
             public: r.public != 0,
@@ -769,6 +777,10 @@ impl AccountStore for D1Store {
             badges: r.badges.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
             links: r.links.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
             color: r.color,
+            show_now: r.show_now != 0,
+            show_artists: r.show_artists != 0,
+            artists: r.artists,
+            sections: r.sections.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
             updated_at: r.updated_at,
         }))
     }
@@ -777,10 +789,11 @@ impl AccountStore for D1Store {
         let playlists = serde_json::to_string(&p.playlists).unwrap_or_else(|_| "[]".into());
         let badges = serde_json::to_string(&p.badges).unwrap_or_else(|_| "[]".into());
         let links = serde_json::to_string(&p.links).unwrap_or_else(|_| "[]".into());
+        let sections = serde_json::to_string(&p.sections).unwrap_or_else(|_| "[]".into());
         self.run(
-            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.updated_at)],
+            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.show_now as u64), n(p.show_artists as u64), opt(&p.artists), s(&sections), n(p.updated_at)],
         )
         .await
         .map(|_| ())

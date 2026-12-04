@@ -1,12 +1,19 @@
 # Changelog
 
+## 0.13.4 - 2026-12-04
+
+### Added
+
+- **Plugin check on the website (`/plugins/check`)**: paste a GitHub repo or a `glyph-plugin.json` and the page checks it with the same rules as Glyph and the plugin list, shows what the plugin may do, and opens a ready pull request to get it listed. The plugin pages also know script plugins (`main.js`), commands and a plugin's own page.
+
 ## 0.13.3 - 2026-12-04
 
 ### Added
 
 - **Covers as pictures (`POST /v1/cover/img?size=low|medium|high`)**: one request gives the song's cover as a JPEG. The server downloads the big picture once, makes the 200, 512 and 1000 px versions itself and keeps them cached for 30 days, so later asks for any size need no outside download. It counts as media for rate limits.
 
-- **Richer profiles**: people can follow each other (`PUT|DELETE /v1/profiles/{handle}/follow`), and a profile now shows followers, following, badges and the song playing right now (`PUT /v1/profile/now`, shared only while recent songs are shown). Badges: `early` for accounts made before July 2027, plus `team`, `plugin` and `supporter`, which an admin gives (`POST /admin/v1/accounts/{handle}/badges` or the `accounts badges` admin command). Owners can also add links (Discord, website, GitHub, X, Instagram) and pick a profile colour (`links` and `color` in `PATCH /v1/profile`). Needs D1 migration `0021_profile_social.sql`.
+- **Richer profiles**: people can follow each other (`PUT|DELETE /v1/profiles/{handle}/follow`), and a profile now shows followers, following, badges and the song playing right now (`PUT /v1/profile/now`, shared only while `show_now` is on). Top artists (`PUT /v1/profile/artists`, while `show_artists` is on) and the section order (`sections`, now stored on the server so viewers see the owner's order) are new too. Badges: `early` for accounts made before July 2027, plus `team`, `plugin` and `supporter`, which an admin gives (`POST /admin/v1/accounts/{handle}/badges` or the `accounts badges` admin command). Owners can also add links (Discord, website, GitHub, X, Instagram) and pick a profile colour (`links` and `color` in `PATCH /v1/profile`). Needs D1 migration `0021_profile_social.sql`.
+- **Website icons (`GET /v1/favicon?host=`)**: the server fetches a site's small icon for the link buttons on profiles (apple-touch-icon, then icon links, then `/favicon.ico`), shrinks it to a 64 px WebP and keeps it a week. Viewers never load a picture from the linked site, so it cannot see who looks at a profile. Signed-in only, misses limited per account.
 
 - **Link cards look like the playlist**: `POST /v1/share` takes `cover` (the sha256 of the playlist's own picture, uploaded first with `PUT /v1/sync/covers/{sha256}`) and `color` (`#rrggbb`, the sharer's theme accent). Chat apps then show that picture at `/p/<id>/cover` and that colour (`theme-color`); `GET /v1/share/<id>` answers `has_cover` and `color`. Needs D1 migration `0022_share_style.sql`.
 

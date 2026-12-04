@@ -127,6 +127,20 @@
 .state-mini .ic { width: 28px; height: 28px; color: rgba(255, 255, 255, .35); }
 .state-mini b { font-size: 14px; font-weight: 500; color: #fff; }
 .state-mini span { font-size: 12.5px; color: rgba(255, 255, 255, .55); }
+/* check page: fields like the search box (settings/nav.rs search) */
+.field { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border: 0; outline: 0; border-radius: 8px; background: rgba(255, 255, 255, .06); font: 13px var(--font); color: #fff; }
+.field::placeholder { color: rgba(255, 255, 255, .4); }
+.field.path { flex: 0 1 200px; }
+textarea.field { display: block; width: 100%; height: 200px; padding: 10px; font: 12px/18px var(--mono); resize: vertical; }
+.form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-bottom: 14px; }
+.form .repo { flex: 2 1 220px; }
+.form.col { flex-direction: column; align-items: stretch; }
+.form.col .btn { align-self: flex-start; }
+.form .btn:disabled { opacity: .5; cursor: default; }
+.val.bad { color: hsl(40 90% 62%); }
+.val.dim { color: rgba(255, 255, 255, .45); }
+.check-err { padding: 4px 0 14px; font-size: 12.5px; color: hsl(40 90% 62%); }
+.prob { padding: 12px 0; font-size: 13px; line-height: 19px; color: rgba(255, 255, 255, .8); overflow-wrap: anywhere; }
 @media (max-width: 640px) {
   .srow { flex-wrap: wrap; gap: 10px; }
   .prow { flex-wrap: wrap; }
@@ -147,6 +161,7 @@
     <a class="pg" href="/plugins#listed" data-go="listed"><span class="nm">{{checked}}</span></a>
     <a class="pg" href="/plugins#community" data-go="community"><span class="nm">{{community}}</span></a>
     <div class="gl">{{more}}</div>
+    <a class="pg" href="/plugins/check" data-check><span class="nm">{{check}}</span></a>
     <a class="pg" href="https://github.com/glyphmusic/plugins#readme"><span class="nm">{{publish}}</span></a>
     <a class="pg" href="https://github.com/topics/glyph-plugin"><span class="nm">GitHub</span></a>
   </div>
@@ -212,8 +227,8 @@ const ICONS = /*ICONS*/;
     const perms = m.permissions ?? [], net = m.network ?? [];
     if (!Array.isArray(perms) || perms.some((p) => !PERMS.includes(p)) || !Array.isArray(net) || net.length > 20 || net.some((h) => !validHost(h))) return false;
     if (perms.includes("network") !== net.length > 0) return false;
-    if (hasCode(m)) return /^[A-Za-z0-9_.\/-]+\.wasm$/.test(m.main) && !m.main.split("/").some((s) => !s || s === "." || s === "..");
-    if ((m.settings ?? []).length || (m.menus ?? []).length || perms.length) return false;
+    if (hasCode(m)) return /^[A-Za-z0-9_.\/-]+\.(wasm|js)$/.test(m.main) && !m.main.split("/").some((s) => !s || s === "." || s === "..");
+    if ((m.settings ?? []).length || (m.menus ?? []).length || (m.commands ?? []).length || m.page || perms.length) return false;
     return m.theme !== undefined || Object.keys(m.strings ?? {}).length > 0 || (m.hide ?? []).length > 0;
   }
   /** Everything the plugin may do, as the app's warning lists it. */
@@ -224,6 +239,8 @@ const ICONS = /*ICONS*/;
     for (const h of m.network ?? []) out.push(fmt(S.perm_network, "host", h));
     if ((m.settings ?? []).length) out.push(S.does_settings);
     if ((m.menus ?? []).length) out.push(S.does_menus);
+    if ((m.commands ?? []).length) out.push(S.does_commands);
+    if (m.page) out.push(S.does_page);
     if (Object.keys(m.strings ?? {}).length) out.push(S.does_strings);
     if ((m.hide ?? []).length) out.push(S.does_hide);
     return out;
@@ -374,7 +391,9 @@ const ICONS = /*ICONS*/;
     const g = el("div", "guide");
     const links = el("div"); links.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
     const a = el("a", "lnk", S.guide); a.prepend(icon("book-open")); a.href = GUIDE; a.target = "_blank"; a.rel = "noopener";
-    links.append(a);
+    const ck = el("a", "lnk", S.check); ck.prepend(icon("puzzle")); ck.href = "/plugins/check";
+    ck.onclick = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); go("/plugins/check"); };
+    links.append(a, ck);
     g.append(srow(S.publish, null, links, S.publish_desc));
     return g;
   }
@@ -382,12 +401,12 @@ const ICONS = /*ICONS*/;
     const r = el("div", "risk" + (warn ? " warn" : "")); r.append(icon("info"), el("span", "", text));
     return r;
   }
-  function header(name) {
+  function header(name, sub) {
     const h = $("hd-title"); h.textContent = "";
-    if (!name) { h.textContent = S.title; $("hd-sub").textContent = S.sub; return; }
+    $("hd-sub").textContent = sub || S.sub;
+    if (!name) { h.textContent = S.title; return; }
     const c = el("span", "crumb", S.title); c.onclick = () => go("/plugins");
     h.append(c, icon("chevron-right"), el("span", "trunc", name));
-    $("hd-sub").textContent = S.sub;
   }
 
   // ---- list ----
@@ -516,10 +535,245 @@ const ICONS = /*ICONS*/;
     }
   }
 
-  // ---- routing: /plugins and /plugins/<id> ----
+  // ---- check: /plugins/check runs the index CI's rules (manifest.mjs of
+  // glyphmusic/plugins, the same file build-index.mjs uses) in this browser ----
+  const RULES = "https://raw.githubusercontent.com/glyphmusic/plugins/main/scripts/manifest.mjs";
+  const RAW = "https://raw.githubusercontent.com/";
+  const MAX_MANIFEST = 256 * 1024;
+  let rules = null;
+  async function loadRules() {
+    if (rules) return rules;
+    const r = await fetch(RULES);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const url = URL.createObjectURL(new Blob([await r.text()], { type: "text/javascript" }));
+    try { rules = await import(url); } finally { URL.revokeObjectURL(url); }
+    return rules;
+  }
+  /** owner/name and folder from a GitHub link or "owner/name". */
+  function parseRepo(input, folder) {
+    const s = input.trim().replace(/^https?:\/\//, "").replace(/^(www\.)?github\.com\//, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+    const p = s.split("/");
+    if (p.length < 2) return null;
+    const repo = p[0] + "/" + p[1].replace(/\.git$/, "");
+    let path = folder.trim() || ((p[2] === "tree" || p[2] === "blob") ? p.slice(4).join("/") : "");
+    path = path.replace(/^\/+|\/+$/g, "").replace(/(^|\/)glyph-plugin\.json$/, "");
+    return validRepo(repo) ? { repo, path } : null;
+  }
+  async function bytesOf(url, max) {
+    const r = await fetch(url);
+    if (!r.ok) return { error: "HTTP " + r.status };
+    if (Number(r.headers.get("content-length") || 0) > max) return { tooBig: true };
+    const b = new Uint8Array(await r.arrayBuffer());
+    return b.length > max ? { tooBig: true } : { bytes: b };
+  }
+  /** The listed entry with this id, or null; undefined when the index can't be read. */
+  async function listedEntry(id) {
+    try { const i = await getJson(INDEX); return (i.plugins || []).find((e) => e.manifest && e.manifest.id === id) || null; }
+    catch (_) { return undefined; }
+  }
+  // A result: steps [label, state ("ok" | "fail" | "skip" | text), info], problems, manifest, and for repos where it came from.
+  async function idStep(R, out) {
+    const m = out.manifest;
+    if (!m || !R.validId(m.id)) return;
+    const e = await listedEntry(m.id);
+    if (e === undefined) { out.steps.push([S.step_listed, "skip", S.step_listed_desc]); return; }
+    // A pasted file has no repo: a listed id may well be the maker's own plugin.
+    const same = e && (!out.repo || (e.repo.toLowerCase() === out.repo.toLowerCase() && (e.path || "") === out.path));
+    if (e && !same) { out.steps.push([S.step_listed, "fail", S.step_listed_desc]); out.problems.push(fmt(S.id_taken, "id", m.id)); return; }
+    out.listed = !!e;
+    out.steps.push([S.step_listed, e ? S.res_listed : "ok", S.step_listed_desc]);
+  }
+  function rulesStep(R, out, text) {
+    let m;
+    try { m = JSON.parse(text); } catch (e) { out.steps.push([S.step_json, "fail"]); out.problems.push("glyph-plugin.json: " + e.message); return null; }
+    out.steps.push([S.step_json, "ok"]);
+    const errs = R.validate(m);
+    out.manifest = m;
+    out.valid = !errs.length;
+    out.steps.push([S.step_rules, errs.length ? "fail" : "ok"]);
+    out.problems.push(...errs);
+    return m;
+  }
+  async function checkText(text) {
+    const R = await loadRules();
+    const out = { steps: [], problems: [] };
+    const m = rulesStep(R, out, text);
+    if (m && m.main !== undefined) out.steps.push([S.step_code, "skip"]);
+    if (m && m.look !== undefined) out.steps.push([S.step_look, "skip"]);
+    await idStep(R, out);
+    return out;
+  }
+  async function checkRepo(repo, path) {
+    const R = await loadRules();
+    const api = { accept: "application/vnd.github+json" };
+    const info = await fetch("https://api.github.com/repos/" + repo, { headers: api });
+    if (info.status === 404) throw new Error(S.check_no_repo);
+    if (!info.ok) throw new Error(info.status === 403 || info.status === 429 ? "GitHub rate limit" : "HTTP " + info.status);
+    const gh = await info.json();
+    const commit = await getJson(`https://api.github.com/repos/${gh.full_name}/commits/${encodeURIComponent(gh.default_branch)}`, api);
+    const out = { steps: [], problems: [], repo: gh.full_name, path, sha: commit.sha };
+    const at = (f) => RAW + out.repo + "/" + out.sha + "/" + (path ? path + "/" : "") + f;
+    const file = (path ? path + "/" : "") + R.MANIFEST;
+    const got = await bytesOf(at(R.MANIFEST), MAX_MANIFEST);
+    if (!got.bytes) {
+      out.steps.push([S.step_file, "fail"]);
+      out.problems.push(got.tooBig ? file + " is larger than 256 KiB" : file + " not found in " + out.repo + " (" + got.error + ")");
+    } else {
+      out.steps.push([S.step_file, "ok"]);
+      const m = rulesStep(R, out, new TextDecoder().decode(got.bytes));
+      if (m && out.valid && typeof m.main === "string") {
+        const c = await bytesOf(at(m.main), R.MAX_CODE);
+        const p = c.tooBig ? `the code is larger than ${R.MAX_CODE / 1024 / 1024} MiB` : c.error ? `${m.main} (main): ${c.error}` : R.checkCode(c.bytes, m.main);
+        out.steps.push([S.step_code, p ? "fail" : "ok"]);
+        if (p) out.problems.push(p);
+      } else if (m && m.main !== undefined) out.steps.push([S.step_code, "skip"]);
+      if (m && out.valid && m.look) {
+        const errs = [];
+        let total = 0;
+        for (const name of R.lookFiles(m)) {
+          const f = await bytesOf(at(name), R.lookMaxSize(m.look, name));
+          if (f.tooBig) { errs.push(`${name} (look) is too large`); continue; }
+          if (f.error) { errs.push(`${name} (look): ${f.error}`); continue; }
+          total += f.bytes.length;
+          const p = R.checkLookFile(m.look, name, f.bytes);
+          if (p) errs.push(p);
+        }
+        if (total > R.MAX_LOOK_TOTAL) errs.push(`the look's files are larger than ${R.MAX_LOOK_TOTAL / 1024 / 1024} MB together`);
+        out.steps.push([S.step_look, errs.length ? "fail" : "ok"]);
+        out.problems.push(...errs);
+      } else if (m && m.look !== undefined) out.steps.push([S.step_look, "skip"]);
+    }
+    const topic = (gh.topics || []).includes("glyph-plugin");
+    out.steps.push([S.step_topic, topic ? "ok" : S.res_missing, S.step_topic_desc]);
+    if (!topic) out.problems.push(S.topic_missing);
+    await idStep(R, out);
+    return out;
+  }
+
+  const chk = { mode: "repo", repo: "", path: "", text: "", busy: false, error: null, result: null };
+  { const q = new URLSearchParams(location.search); if (q.get("repo")) { chk.repo = q.get("repo"); chk.path = q.get("path") || ""; chk.auto = true; } }
+  async function runCheck() {
+    if (chk.busy) return;
+    chk.error = null; chk.result = null;
+    let job;
+    if (chk.mode === "repo") {
+      const t = parseRepo(chk.repo, chk.path);
+      if (!t) { chk.error = S.check_bad_repo; return checkView(); }
+      if (t.path && !/^[A-Za-z0-9_.\/-]+$/.test(t.path)) { chk.error = S.check_bad_path; return checkView(); }
+      job = () => checkRepo(t.repo, t.path);
+    } else {
+      if (!chk.text.trim()) { chk.error = S.check_empty; return checkView(); }
+      job = () => checkText(chk.text);
+    }
+    chk.busy = true; checkView();
+    try { await loadRules(); } catch (e) { chk.busy = false; chk.error = fmt(S.check_rules_fail, "e", e.message || String(e)); return checkView(); }
+    try { chk.result = await job(); } catch (e) { chk.error = e.message || String(e); }
+    chk.busy = false;
+    if (onCheck()) checkView();
+  }
+  function checkView() {
+    header(S.check, S.check_sub);
+    document.title = S.check_title;
+    const back = el("a", "back", S.back); back.prepend(icon("chevron-left")); back.href = "/plugins";
+    back.onclick = (e) => { e.preventDefault(); go("/plugins"); };
+    const top = el("div"); top.append(back, risk(S.checked_desc));
+    view.replaceChildren(top);
+
+    // where from: repo or pasted file
+    const seg = el("div", "seg");
+    [["repo", S.check_repo], ["file", S.check_file]].forEach(([key, label]) => {
+      const b = el("button", key === chk.mode ? "on" : "", label);
+      b.onclick = () => { if (chk.mode === key) return; chk.mode = key; chk.error = null; chk.result = null; checkView(); };
+      seg.append(b);
+    });
+    const form = el("div", "rows");
+    form.append(srow(S.check_from, null, seg));
+    const run = el("button", "btn pri", chk.busy ? S.check_running : S.check_run);
+    run.disabled = chk.busy;
+    run.onclick = runCheck;
+    const box = el("div");
+    if (chk.mode === "repo") {
+      box.append(srow(S.check_repo_label, S.check_repo_desc, null));
+      const f = el("div", "form");
+      const repo = el("input", "field repo"); repo.type = "text"; repo.placeholder = S.check_repo_ph; repo.value = chk.repo; repo.setAttribute("aria-label", S.check_repo_label);
+      const path = el("input", "field path"); path.type = "text"; path.placeholder = S.check_path_ph; path.value = chk.path; path.setAttribute("aria-label", S.check_path_ph);
+      repo.spellcheck = path.spellcheck = false;
+      repo.oninput = () => { chk.repo = repo.value; };
+      path.oninput = () => { chk.path = path.value; };
+      repo.onkeydown = path.onkeydown = (e) => { if (e.key === "Enter") runCheck(); };
+      f.append(repo, path, run);
+      box.append(f);
+    } else {
+      box.append(srow(S.check_file_label, S.check_file_desc, null));
+      const f = el("div", "form col");
+      const ta = el("textarea", "field"); ta.placeholder = S.check_file_ph; ta.value = chk.text; ta.spellcheck = false; ta.setAttribute("aria-label", S.check_file_label);
+      ta.oninput = () => { chk.text = ta.value; };
+      ta.ondragover = (e) => { if ([...e.dataTransfer.types].includes("Files")) e.preventDefault(); };
+      ta.ondrop = async (e) => {
+        const file = e.dataTransfer.files[0];
+        if (!file) return;
+        e.preventDefault();
+        if (file.size > MAX_MANIFEST) { chk.error = "glyph-plugin.json is larger than 256 KiB"; return checkView(); }
+        chk.text = await file.text(); ta.value = chk.text;
+      };
+      f.append(ta, run);
+      box.append(f);
+    }
+    form.append(box);
+    view.append(form);
+    if (chk.error) view.append(el("div", "check-err", chk.error));
+    if (chk.busy) { for (let i = 0; i < 3; i++) { const s = el("div", "sk"); s.append(el("i"), el("b")); view.append(s); } }
+    if (chk.result) checkResult(chk.result);
+    if (chk.auto) { chk.auto = false; runCheck(); }
+  }
+  function checkResult(r) {
+    const m = r.manifest, ok = !r.problems.length;
+    const c = m && colors(m.theme);
+    if (c && c.glow) glow.palette(c.glow[0], c.glow[1], c.glow[2]); else glow.palette(0x6a2a5e, 0xd291c4, 0xf3d6ec);
+
+    let act = null;
+    if (ok && r.repo && m) {
+      const entry = JSON.stringify({ repo: r.repo, path: r.path, rev: r.sha }, null, 2) + "\n";
+      const href = r.listed
+        ? `https://github.com/glyphmusic/plugins/edit/main/plugins/${m.id}.json`
+        : `https://github.com/glyphmusic/plugins/new/main/plugins?filename=${encodeURIComponent(m.id + ".json")}&value=${encodeURIComponent(entry)}`;
+      act = btn(r.listed ? S.submit_update : S.submit, "github", href, true, fmt(S.submit_desc, "id", m.id));
+    }
+    const sum = el("div", "rows");
+    sum.append(srow(ok ? S.check_ok : S.check_bad, ok ? S.check_ok_desc : fmt(S.check_bad_desc, "n", r.problems.length), act));
+    view.append(sum);
+    if (ok && !r.repo) view.append(el("div", "note", S.submit_file_note));
+
+    if (m && r.valid) {
+      const row = el("div", "prow"), o = el("div", "po"), tx = el("div", "tx");
+      o.style.cursor = "default";
+      tx.append(el("div", "nm trunc", m.name), el("div", "st trunc", meta(m, { checked: true, stars: null })));
+      o.append(preview(m), tx);
+      row.append(o);
+      view.append(section(S.preview, S.preview_desc), row);
+    }
+
+    const steps = el("div", "rows");
+    for (const [label, state, info] of r.steps) {
+      const text = state === "ok" ? S.res_ok : state === "fail" ? S.res_fail : state === "skip" ? S.res_skip : state;
+      const cls = state === "fail" || state === S.res_missing ? " bad" : state === "skip" ? " dim" : "";
+      steps.append(srow(label, null, el("div", "val" + cls, text), info));
+    }
+    if (r.sha) steps.append(srow(S.check_commit, null, el("div", "val mono", r.repo + (r.path ? "/" + r.path : "") + " @ " + r.sha.slice(0, 7))));
+    view.append(section(S.check_steps, S.check_steps_desc), steps);
+
+    if (r.problems.length) {
+      const probs = el("div", "rows");
+      for (const p of r.problems) probs.append(el("div", "prob", p));
+      view.append(section(S.check_problems, S.check_problems_desc), probs);
+    }
+  }
+
+  // ---- routing: /plugins, /plugins/check and /plugins/<id> ----
   function render() {
     const id = location.pathname.replace(/\/+$/, "").split("/plugins/")[1];
-    if (id) detail(decodeURIComponent(id).toLowerCase()); else { document.title = S.page_title; list(); }
+    if (id === "check") checkView();
+    else if (id) detail(decodeURIComponent(id).toLowerCase()); else { document.title = S.page_title; list(); }
     markNav();
     view.style.animation = "none"; void view.offsetWidth; view.style.animation = "";
   }
@@ -532,11 +786,18 @@ const ICONS = /*ICONS*/;
 
   // ---- nav: All, Listed and Community open the list at that section ----
   const navLinks = [...document.querySelectorAll(".nav [data-go]")];
+  const checkLink = document.querySelector(".nav [data-check]");
   let section_ = "all";
   function markNav() {
     const onList = !/\/plugins\/./.test(location.pathname);
     for (const a of navLinks) a.classList.toggle("on", onList && a.dataset.go === section_);
+    checkLink.classList.toggle("on", /^\/plugins\/check\/?$/.test(location.pathname));
   }
+  checkLink.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    go("/plugins/check");
+  });
   const jump = () => {
     const t = section_ !== "all" && document.getElementById(section_);
     if (t) t.scrollIntoView({ block: "start" }); else { scrollTo(0, 0); document.querySelector(".content").scrollTo(0, 0); }
@@ -550,13 +811,18 @@ const ICONS = /*ICONS*/;
     requestAnimationFrame(jump);
   });
   if (location.hash === "#listed" || location.hash === "#community") section_ = location.hash.slice(1);
+  // The check page doesn't show the catalog: no redraw (it would drop what is typed).
+  const onCheck = () => /^\/plugins\/check\/?$/.test(location.pathname);
   async function refreshCatalog(force) {
     if (loading) return;
-    loading = true; error = null; render();
+    loading = true; error = null;
+    if (!onCheck()) render();
     try { catalog = await load(force); } catch (e) { error = e.message || String(e); }
-    loading = false; render();
+    loading = false;
+    if (!onCheck()) render();
     if (section_ !== "all") requestAnimationFrame(jump);
   }
+  if (onCheck()) render();
   refreshCatalog(false);
 
   // ---- tooltips (widgets.rs Tip) for everything with data-tip ----

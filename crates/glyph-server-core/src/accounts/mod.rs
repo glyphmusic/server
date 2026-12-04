@@ -6,6 +6,7 @@
 //! behind [`Entropy`] (this crate has no RNG of its own). Hosts enable accounts
 //! with [`crate::Server::with_accounts`]; without it every route here is a 404.
 
+pub mod favicon;
 pub mod jam;
 pub mod mcp;
 pub mod plugins;
@@ -115,7 +116,7 @@ pub fn owns(path: &str) -> bool {
     mcp::owns(path)
         || plugins::owns(path)
         || jam::owns(path)
-        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/"]
+        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon"]
             .iter()
             .any(|p| path == p.trim_end_matches('/') || path.starts_with(&format!("{}/", p.trim_end_matches('/'))))
 }

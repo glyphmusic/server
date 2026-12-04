@@ -4,14 +4,20 @@
 //! glyphmusic/plugins and every repo with the topic `glyph-plugin`), the same
 //! way the app does, so nothing here depends on this server's state.
 //! "Install in Glyph" opens `glyph://plugin/<id>`.
+//!
+//! `/plugins/check` checks a plugin before it is published: the browser loads
+//! the rules of the index CI (`scripts/manifest.mjs` of glyphmusic/plugins)
+//! and runs them on a repo or a pasted `glyph-plugin.json`. A plugin with the
+//! id `check` therefore has no page of its own here.
 
 use crate::server::{Request, Response};
 use crate::share::Lang;
 
 const HTML: &str = include_str!("plugins.html");
 
-/// Like the site's CSP, plus the two GitHub hosts the page reads.
-const CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline'; connect-src https://api.github.com https://raw.githubusercontent.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+/// Like the site's CSP, plus the two GitHub hosts the page reads. `blob:`
+/// runs the plugin rules (`manifest.mjs`) the check page loads from GitHub.
+const CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline' blob:; connect-src https://api.github.com https://raw.githubusercontent.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /// Plugin ids as the app checks them (`glyph_core::plugins::valid_id`).
 fn valid_id(id: &str) -> bool {
@@ -74,7 +80,9 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("perm_lyrics_provider", "Supplies lyrics for the current song on this device", "Stellt Songtexte für den aktuellen Song auf diesem Gerät bereit"),
     ("perm_network", "Contacts {host}", "Kontaktiert {host}"),
     ("does_settings", "Adds settings", "Fügt Einstellungen hinzu"),
-    ("does_menus", "Adds to the song menu", "Ergänzt das Song-Menü"),
+    ("does_menus", "Adds to menus", "Ergänzt Menüs"),
+    ("does_commands", "Adds commands and shortcuts", "Fügt Befehle und Tastenkürzel hinzu"),
+    ("does_page", "Adds its own page", "Fügt eine eigene Seite hinzu"),
     ("does_strings", "Changes texts", "Ändert Texte"),
     ("does_hide", "Hides settings", "Blendet Einstellungen aus"),
     ("details", "Details", "Details"),
@@ -103,6 +111,58 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("stars_desc", "Stars of the plugin's GitHub repository.", "Sterne des GitHub-Repos des Plugins."),
     ("updated", "Last updated", "Zuletzt aktualisiert"),
     ("more", "More", "Mehr"),
+    ("check", "Check a plugin", "Plugin prüfen"),
+    ("check_sub", "Check your plugin before you publish it, with the same rules as the list.", "Prüf dein Plugin vor dem Veröffentlichen, mit denselben Regeln wie die Liste."),
+    ("check_title", "Check a plugin \u{b7} Glyph", "Plugin prüfen \u{b7} Glyph"),
+    ("check_from", "Check from", "Prüfen aus"),
+    ("check_repo", "GitHub repo", "GitHub-Repo"),
+    ("check_file", "File", "Datei"),
+    ("check_repo_label", "Repository", "Repo"),
+    ("check_repo_desc", "A link like github.com/you/glyph-theme, or you/glyph-theme. Add the folder if the plugin is not at the top of the repo.", "Ein Link wie github.com/du/glyph-theme oder du/glyph-theme. Gib den Ordner an, wenn das Plugin nicht ganz oben im Repo liegt."),
+    ("check_repo_ph", "github.com/you/glyph-theme", "github.com/du/glyph-theme"),
+    ("check_path_ph", "Folder (optional)", "Ordner (optional)"),
+    ("check_file_label", "glyph-plugin.json", "glyph-plugin.json"),
+    ("check_file_desc", "Paste the file or drop it here. Code and look files are only checked from a repo.", "Füg die Datei ein oder zieh sie hierher. Code und Look-Dateien werden nur aus einem Repo geprüft."),
+    ("check_file_ph", "Paste your glyph-plugin.json here", "Füg hier deine glyph-plugin.json ein"),
+    ("check_run", "Check", "Prüfen"),
+    ("check_running", "Checking\u{2026}", "Wird geprüft\u{2026}"),
+    ("check_rules_fail", "The plugin rules could not be loaded from GitHub: {e}", "Die Plugin-Regeln ließen sich nicht von GitHub laden: {e}"),
+    ("check_bad_repo", "That is no GitHub repository. Use a link like github.com/you/glyph-theme.", "Das ist kein GitHub-Repo. Nimm einen Link wie github.com/du/glyph-theme."),
+    ("check_bad_path", "The folder may only use letters, digits, ., _, - and /.", "Der Ordner darf nur Buchstaben, Ziffern, ., _, - und / enthalten."),
+    ("check_no_repo", "Repository not found. Is it public?", "Repo nicht gefunden. Ist es öffentlich?"),
+    ("check_empty", "Paste a glyph-plugin.json first.", "Füg zuerst eine glyph-plugin.json ein."),
+    ("check_ok", "Ready to publish", "Bereit zum Veröffentlichen"),
+    ("check_ok_desc", "Everything follows the plugin rules.", "Alles entspricht den Plugin-Regeln."),
+    ("check_bad", "Not ready yet", "Noch nicht bereit"),
+    ("check_bad_desc", "Problems to fix: {n}. The texts come straight from the rules, in English.", "Zu behebende Probleme: {n}. Die Texte kommen direkt aus den Regeln, auf Englisch."),
+    ("check_steps", "Checks", "Prüfungen"),
+    ("check_steps_desc", "The same checks the list runs on a pull request.", "Dieselben Prüfungen, die die Liste bei einem Pull Request macht."),
+    ("check_problems", "Problems", "Probleme"),
+    ("check_problems_desc", "Fix these in your repository, push, and check again.", "Behebe das in deinem Repo, pushe und prüf noch einmal."),
+    ("step_file", "glyph-plugin.json found", "glyph-plugin.json gefunden"),
+    ("step_json", "Valid JSON", "Gültiges JSON"),
+    ("step_rules", "Follows the plugin rules", "Entspricht den Plugin-Regeln"),
+    ("step_code", "Code (.wasm)", "Code (.wasm)"),
+    ("step_look", "Look files", "Look-Dateien"),
+    ("step_topic", "Topic glyph-plugin", "Topic glyph-plugin"),
+    ("step_topic_desc", "With this topic, the plugin shows up under Community.", "Mit diesem Topic erscheint das Plugin unter Community."),
+    ("step_listed", "Free id", "Freie ID"),
+    ("step_listed_desc", "No other listed plugin uses this id.", "Kein anderes gelistetes Plugin nutzt diese ID."),
+    ("res_ok", "Passed", "Bestanden"),
+    ("res_fail", "Failed", "Nicht bestanden"),
+    ("res_skip", "Not checked", "Nicht geprüft"),
+    ("res_none", "None", "Keine"),
+    ("res_missing", "Missing", "Fehlt"),
+    ("res_listed", "Listed already", "Schon gelistet"),
+    ("topic_missing", "Add the topic glyph-plugin to the repository (About > Topics on GitHub).", "Gib dem Repo das Topic glyph-plugin (auf GitHub unter About > Topics)."),
+    ("id_taken", "The id {id} is already listed for another repository. Pick another id.", "Die ID {id} ist schon für ein anderes Repo gelistet. Nimm eine andere ID."),
+    ("check_commit", "Checked commit", "Geprüfter Commit"),
+    ("submit", "Submit to the list", "Für die Liste einreichen"),
+    ("submit_update", "Update in the list", "In der Liste aktualisieren"),
+    ("submit_desc", "Opens GitHub with the file plugins/{id}.json for this commit, ready for a pull request on glyphmusic/plugins.", "Öffnet GitHub mit der Datei plugins/{id}.json für diesen Commit, bereit für einen Pull Request an glyphmusic/plugins."),
+    ("submit_file_note", "To submit it, check the plugin from its repository.", "Zum Einreichen prüf das Plugin aus seinem Repo."),
+    ("preview", "Preview", "Vorschau"),
+    ("preview_desc", "How the plugin shows up in the list.", "So erscheint das Plugin in der Liste."),
 ];
 
 /// The app's own Glyph icons the page draws (same files as `glyph-apps/assets/icons/ui`).
@@ -144,7 +204,7 @@ pub fn handle(req: &Request) -> Response {
         .replace("{{lang}}", l.code())
         .replace("{{canonical}}", &esc(&format!("https://glyph.my{}", req.path.trim_end_matches('/'))))
         .replace("{{all}}", &esc(pick("All plugins", "Alle Plugins")));
-    for key in ["page_title", "page_desc", "title", "sub", "checked", "community", "more", "publish"] {
+    for key in ["page_title", "page_desc", "title", "sub", "checked", "community", "more", "publish", "check"] {
         let (_, en, de) = STRINGS.iter().find(|s| s.0 == key).expect("string");
         html = html.replace(&format!("{{{{{key}}}}}"), &esc(pick(en, de)));
     }
@@ -164,17 +224,17 @@ mod tests {
         let h = harness(Default::default());
         let s = Server::from_arc(h.svc.clone());
         let get = |p: &str, lang: &str| Request::new(Method::Get, p, vec![("accept-language".into(), lang.into())], vec![], Some("1.2.3.4".into()));
-        for path in ["/plugins", "/plugins/", "/plugins/sakura"] {
+        for path in ["/plugins", "/plugins/", "/plugins/sakura", "/plugins/check"] {
             let r = block_on(s.handle(get(path, "en")));
             assert_eq!(r.status, 200, "{path}");
             let html = String::from_utf8_lossy(r.bytes().unwrap()).to_string();
             assert!(html.contains("glyph://plugin/") && html.contains("function glyphGlow") && html.contains("Install in Glyph"));
             assert!(!html.contains("/*PANEL*/") && !html.contains("/*STRINGS*/") && !html.contains("{{") && !html.contains("<!--TITLEBAR-->"));
             let csp = r.headers.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.clone()).unwrap();
-            assert!(csp.contains("https://raw.githubusercontent.com") && csp.contains("https://api.github.com"));
+            assert!(csp.contains("https://raw.githubusercontent.com") && csp.contains("https://api.github.com") && csp.contains("blob:"));
         }
         let de = String::from_utf8_lossy(block_on(s.handle(get("/plugins", "de-DE"))).bytes().unwrap()).to_string();
-        assert!(de.contains("In Glyph installieren") && de.contains(r#"<html lang="de">"#));
+        assert!(de.contains("In Glyph installieren") && de.contains("Plugin prüfen") && de.contains(r#"<html lang="de">"#));
         assert!(!owns("/plugins/Bad_Id") && !owns("/plugins/a/b") && owns("/plugins/lo-fi-2"));
         assert_eq!(block_on(s.handle(get("/plugins/../etc", "en"))).status, 404);
     }

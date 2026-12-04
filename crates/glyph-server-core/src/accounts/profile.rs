@@ -12,7 +12,9 @@
 //!   while `show_top` is on.
 //! - `PUT /v1/profile/now`: the song playing right now (`{"track": {...}}`,
 //!   `{"track": null}` when playback stops), kept a few minutes and only
-//!   while `show_recent` is on.
+//!   while `show_now` is on.
+//! - `PUT /v1/profile/artists`: the top artist names (`{"names": [...]}`),
+//!   kept only while `show_artists` is on.
 //! - `GET /v1/profiles/{handle}`: [`PublicProfile`].
 //! - `PUT|DELETE /v1/profiles/{handle}/follow`: follow a person or stop.
 //! - `GET /v1/profiles/{handle}/playlists/{id}`: one shown playlist with its songs.
@@ -39,6 +41,27 @@ const MAX_RECENT_BYTES: usize = 48 * 1024;
 pub const NOW_SCOPE: &str = "profile_now";
 /// The app sends the song again while it plays; after this it counts as stopped.
 const NOW_TTL: u64 = 10 * 60 * 1000;
+/// Sections a profile can show, in the default order.
+pub const SECTIONS: [&str; 5] = ["now", "playlists", "top", "recent", "artists"];
+/// Top artists kept.
+const MAX_ARTISTS: usize = 10;
+
+/// Known sections in the given order, without duplicates, then the missing ones.
+pub fn clean_sections(order: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in order {
+        if SECTIONS.contains(&s.as_str()) && !out.contains(s) {
+            out.push(s.clone());
+        }
+    }
+    for d in SECTIONS {
+        if !out.iter().any(|s| s == d) {
+            out.push(d.to_string());
+        }
+    }
+    out
+}
+
 /// Badges an admin can give.
 pub const GRANTED_BADGES: [&str; 3] = ["team", "plugin", "supporter"];
 /// Accounts made before this (2027-07-01 UTC) get the `early` badge.
@@ -51,6 +74,15 @@ pub struct ProfileSettings {
     pub show_recent: bool,
     /// The most played songs are shown.
     pub show_top: bool,
+    /// The song playing now is shown.
+    #[serde(default)]
+    pub show_now: bool,
+    /// The top artists are shown.
+    #[serde(default)]
+    pub show_artists: bool,
+    /// Order of the sections on the profile.
+    #[serde(default)]
+    pub sections: Vec<String>,
     /// Ids of the playlists shown on the profile.
     pub playlists: Vec<String>,
     /// sha256 of the picture / banner, if set.
@@ -69,6 +101,9 @@ pub struct ProfilePatch {
     pub public: Option<bool>,
     pub show_recent: Option<bool>,
     pub show_top: Option<bool>,
+    pub show_now: Option<bool>,
+    pub show_artists: Option<bool>,
+    pub sections: Option<Vec<String>>,
     pub playlists: Option<Vec<String>>,
     /// Replaces all links (empty values are dropped).
     pub links: Option<Vec<ProfileLink>>,
@@ -105,7 +140,7 @@ fn clean_link(l: &ProfileLink) -> Result<Option<ProfileLink>, ApiErr> {
         }
         name.to_string()
     };
-    Ok(Some(ProfileLink { kind: l.kind.clone(), value }))
+    Ok(Some(ProfileLink { kind: l.kind.clone(), value, plate: l.plate }))
 }
 
 fn valid_color(c: &str) -> bool {
@@ -159,6 +194,12 @@ pub struct PublicProfile {
     /// Profile colour, `#rrggbb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Top artist names (when the owner shows them).
+    #[serde(default)]
+    pub artists: Vec<String>,
+    /// Section order the owner picked.
+    #[serde(default)]
+    pub sections: Vec<String>,
 }
 
 /// Badges shown on a profile, in a fixed order.
@@ -180,6 +221,9 @@ fn settings_of(p: &Profile) -> ProfileSettings {
         public: p.public,
         show_recent: p.show_recent,
         show_top: p.show_top,
+        show_now: p.show_now,
+        show_artists: p.show_artists,
+        sections: clean_sections(&p.sections),
         playlists: p.playlists.clone(),
         avatar: p.avatar.clone(),
         banner: p.banner.clone(),
@@ -255,8 +299,25 @@ impl Accounts {
                     p.show_recent = v;
                     if !v {
                         p.recent = None;
+                    }
+                }
+                if let Some(v) = r.show_now {
+                    p.show_now = v;
+                    if !v {
                         self.store.mcp_delete(NOW_SCOPE, &a.user.id).await.map_err(store_err)?;
                     }
+                }
+                if let Some(v) = r.show_artists {
+                    p.show_artists = v;
+                    if !v {
+                        p.artists = None;
+                    }
+                }
+                if let Some(order) = r.sections {
+                    if order.len() > 16 {
+                        return Err(ApiErr::bad_request("too many sections"));
+                    }
+                    p.sections = clean_sections(&order);
                 }
                 if let Some(v) = r.show_top {
                     p.show_top = v;
@@ -302,7 +363,7 @@ impl Accounts {
                 }
                 let r: Now = json_body(req, 8 * 1024)?;
                 match r.track {
-                    Some(t) if t.is_object() && p.show_recent => {
+                    Some(t) if t.is_object() && p.show_now => {
                         let v = serde_json::json!({ "track": t, "at": now }).to_string();
                         self.store.mcp_put(NOW_SCOPE, &a.user.id, &v, now + NOW_TTL).await.map_err(store_err)?;
                         Ok(Response::json(200, &serde_json::json!({ "stored": true })))
@@ -313,6 +374,22 @@ impl Accounts {
                         Ok(Response::json(200, &serde_json::json!({ "stored": false })))
                     }
                 }
+            }
+            ("/v1/profile/artists", Method::Put) => {
+                self.limit(svc, &format!("prof-artists:{}", a.user.id), 30, 60).await?;
+                #[derive(Deserialize)]
+                struct Names {
+                    names: Vec<String>,
+                }
+                let r: Names = json_body(req, 8 * 1024)?;
+                if !p.show_artists {
+                    return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
+                }
+                let names: Vec<String> = r.names.iter().map(|n| n.trim().chars().take(120).collect::<String>()).filter(|n| !n.is_empty()).take(MAX_ARTISTS).collect();
+                p.artists = Some(serde_json::Value::from(names).to_string());
+                p.updated_at = now;
+                self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
+                Ok(Response::json(200, &serde_json::json!({ "stored": true })))
             }
             ("/v1/profile/recent" | "/v1/profile/top", Method::Put) => {
                 let top = path.ends_with("top");
@@ -376,7 +453,7 @@ impl Accounts {
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                 Ok(Response::json(200, &settings_of(&p)))
             }
-            ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/now" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
+            ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/now" | "/v1/profile/artists" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
             _ => Err(ApiErr::not_found("unknown endpoint")),
         }
     }
@@ -431,7 +508,7 @@ impl Accounts {
                     (Some(r), true) => serde_json::from_str(r).unwrap_or_default(),
                     _ => vec![],
                 };
-                let now = match open && p.show_recent {
+                let now = match open && p.show_now {
                     true => self.store.mcp_get(NOW_SCOPE, &user.id, now_ms).await.map_err(store_err)?.and_then(|v| serde_json::from_str(&v).ok()),
                     false => None,
                 };
@@ -457,6 +534,11 @@ impl Accounts {
                         follows,
                         links: if open { p.links.clone() } else { vec![] },
                         color: p.color.clone(),
+                        artists: match (&p.artists, open && p.show_artists) {
+                            (Some(a), true) => serde_json::from_str(a).unwrap_or_default(),
+                            _ => vec![],
+                        },
+                        sections: clean_sections(&p.sections),
                     },
                 ))
             }

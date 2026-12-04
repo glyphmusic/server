@@ -178,6 +178,14 @@ pub struct Profile {
     pub links: Vec<ProfileLink>,
     /// Profile colour, `#rrggbb`.
     pub color: Option<String>,
+    /// The song playing now is shown.
+    pub show_now: bool,
+    /// The top artists are shown.
+    pub show_artists: bool,
+    /// JSON array of the top artist names.
+    pub artists: Option<String>,
+    /// Section order the owner picked (`now`, `playlists`, `top`, `recent`, `artists`).
+    pub sections: Vec<String>,
     pub updated_at: u64,
 }
 
@@ -187,6 +195,9 @@ pub struct Profile {
 pub struct ProfileLink {
     pub kind: String,
     pub value: String,
+    /// The owner wants a light plate behind the site's icon (for dark logos).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plate: bool,
 }
 
 /// Kinds whose pushes must name the revision they replace (playlists, plain

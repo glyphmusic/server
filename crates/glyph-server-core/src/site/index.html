@@ -261,6 +261,9 @@ body {
 .step h2 { font-size: clamp(22px, 2.8vw, 30px); }
 
 /* Reveal on scroll. Headlines with data-decode resolve out of ASCII noise. */
+.dc { position: relative; }
+.dc.n { -webkit-text-fill-color: transparent; }
+.dc.n::after { content: attr(data-n); position: absolute; left: 0; top: 0; -webkit-text-fill-color: currentColor; }
 .js .rv { opacity: 0; transform: translateY(28px); transition: opacity .7s var(--ease), transform .7s var(--ease); transition-delay: var(--rd, 0ms); }
 .js .rv.in { opacity: 1; transform: none; }
 .kicker { margin-bottom: 14px; font-size: 13px; font-weight: 600; color: var(--pink); }
@@ -780,24 +783,39 @@ body {
 
   // Headlines resolve out of ASCII noise, left to right (the app's decode).
   const NOISE = "#+0:.@%";
+  // Each letter keeps its real glyph (invisible) so the layout never moves;
+  // the noise is drawn on top of it and swapped ~25 times a second.
   const decode = (el, dur = 900) => {
     if (reduce || el.dataset.done) return;
     el.dataset.done = "1";
-    const nodes = [];
-    const walk = n => n.childNodes.forEach(c => c.nodeType === 3 ? nodes.push([c, c.textContent]) : walk(c));
+    const texts = [];
+    const walk = n => n.childNodes.forEach(c => c.nodeType === 3 ? texts.push(c) : walk(c));
     walk(el);
-    const total = nodes.reduce((a, [, t]) => a + t.length, 0) || 1;
+    const cells = [];
+    for (const n of texts) {
+      const frag = document.createDocumentFragment();
+      for (const ch of n.textContent) {
+        if (/\s/.test(ch)) { frag.append(ch); continue; }
+        const s = document.createElement("span");
+        s.className = "dc n";
+        s.textContent = ch;
+        frag.append(s);
+        cells.push(s);
+      }
+      n.replaceWith(frag);
+    }
+    const total = cells.length || 1;
     const t0 = performance.now();
+    let last = 0;
     const tick = now => {
       const p = Math.min(1, (now - t0) / dur);
-      let i = 0;
-      for (const [n, t] of nodes) {
-        let out = "";
-        for (const ch of t) {
-          const start = (i++ / total) * 0.65;
-          out += ch === " " || ch === "\n" || p >= start + 0.35 ? ch : NOISE[(Math.random() * NOISE.length) | 0];
-        }
-        n.textContent = out;
+      if (p >= 1 || now - last > 40) {
+        last = now;
+        cells.forEach((s, i) => {
+          if (!s.classList.contains("n")) return;
+          if (p >= (i / total) * 0.65 + 0.35) s.classList.remove("n");
+          else s.dataset.n = NOISE[(Math.random() * NOISE.length) | 0];
+        });
       }
       if (p < 1) requestAnimationFrame(tick);
     };
