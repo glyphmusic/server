@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-protocol"
-version = "0.15.3"
+version = "0.16.0"
 dependencies = [
  "minisign-verify",
  "serde",
