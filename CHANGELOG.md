@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## 0.14.0 - 2026-12-05
+
+### Changed
+
+- **AI access requests close everywhere (`GET /v1/mcp/pull`)**: the answer now lists the ids of all access requests still open (`pending`). Apps that ask with `pending=1` get an answer right away when a request they show was answered elsewhere or ran out, so the prompt closes on every device.
+
 ## 0.13.4 - 2026-12-04
 
 ### Added

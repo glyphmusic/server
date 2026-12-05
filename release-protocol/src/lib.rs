@@ -1328,6 +1328,11 @@ pub mod mcp {
         /// the app asks the user and answers with [`Decision`].
         #[serde(default)]
         pub approvals: Vec<Approval>,
+        /// Ids of every access request still open (answered and expired
+        /// ones are gone). The app closes prompts that are not listed here,
+        /// on every device. `None` from older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pending: Option<Vec<String>>,
         /// When true, the server queued a synced or device-targeted plugin
         /// change that this device should sync right away.
         #[serde(default)]

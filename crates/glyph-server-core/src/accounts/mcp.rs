@@ -840,6 +840,7 @@ impl Accounts {
                     .get("seen")
                     .map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
                     .unwrap_or_default();
+                let wants_pending = req.query.get("pending").is_some_and(|v| v == "1");
                 loop {
                     let t = svc.rt.now_ms();
                     let mut calls: Vec<glyph_protocol::mcp::Call> = self
@@ -860,17 +861,23 @@ impl Accounts {
 
                     // Non-destructive read of pending OAuth approvals so a background phone
                     // never steals the prompt from the user's open desktop/web window.
-                    let approvals: Vec<glyph_protocol::mcp::Approval> = self
+                    let open: Vec<glyph_protocol::mcp::Approval> = self
                         .store
                         .mcp_list(&a.user.id, "approve:", t)
                         .await
                         .map_err(store_err)?
                         .into_iter()
                         .filter_map(|(_, v)| serde_json::from_str::<glyph_protocol::mcp::Approval>(&v).ok())
-                        .filter(|ap| !seen_approvals.iter().any(|s| s == &ap.id))
                         .collect();
+                    let pending: Vec<String> = open.iter().map(|ap| ap.id.clone()).collect();
+                    // A prompt the app shows was answered elsewhere or expired:
+                    // answer now so it closes on every device. Only for apps that
+                    // read `pending` (older ones would ask again right away).
+                    let closed = wants_pending && seen_approvals.iter().any(|s| !pending.contains(s));
+                    let approvals: Vec<glyph_protocol::mcp::Approval> =
+                        open.into_iter().filter(|ap| !seen_approvals.iter().any(|s| s == &ap.id)).collect();
                     let psync = !self.store.mcp_take(&a.user.id, &psync_key, t).await.map_err(store_err)?.is_empty();
-                    if !calls.is_empty() || !approvals.is_empty() || psync || t >= deadline {
+                    if !calls.is_empty() || !approvals.is_empty() || closed || psync || t >= deadline {
                         let access_state = if psync || !calls.is_empty() || t >= deadline {
                             self.saved_access_state(&a.user.id, t).await.ok().filter(|s| s.access.is_some() || s.enabled.is_some())
                         } else {
@@ -881,6 +888,7 @@ impl Accounts {
                             &glyph_protocol::mcp::PullResponse {
                                 calls,
                                 approvals,
+                                pending: Some(pending),
                                 plugin_sync: psync,
                                 access_state,
                             },
