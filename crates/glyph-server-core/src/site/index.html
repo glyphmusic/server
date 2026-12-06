@@ -34,7 +34,7 @@
 <style>
 /*PANEL*/
 /* Landing page in the app's look: plain black so everything reads, Inter,
-   rounded flat cards. Brand: the pink ASCII mark (hero, end) and logo; pink
+   rounded flat cards. Brand: the ASCII mark, white with pink glints like the app icon (hero, end) and logo; pink
    stays an accent (hero, buttons, "Just music."). Scroll: reveal, ASCII
    decode, typed search, pinned lyrics and the crossed-out list. */
 :root {
@@ -404,10 +404,10 @@ body {
 @keyframes glowPulse { 0% { transform: translate3d(-6%, 8px, 0) scale(.92); opacity: .65; } 100% { transform: translate3d(8%, -14px, 0) scale(1.16); opacity: 1; } }
 
 .endcap { text-align: center; padding: 0 0 64px; }
-.endcap .big-mark { display: block; width: clamp(120px, 14vw, 170px); height: auto; margin: 0 auto 26px; color: var(--pink); }
+.endcap .big-mark { display: block; width: clamp(120px, 14vw, 170px); height: auto; margin: 0 auto 26px; color: #f6f0f6; }
 .endcap .big-mark .mark { display: block; width: 100%; height: auto; }
 .endcap .big-mark path { transform-box: fill-box; transform-origin: center; }
-.endcap .big-mark .g { fill: #f6f0f6; }
+.endcap .big-mark .g { fill: var(--pink); }
 .js .endcap .big-mark path { transform: scale(0); transition: transform .45s cubic-bezier(.3, 1.5, .5, 1); transition-delay: var(--d, 0ms); }
 .js .endcap.in .big-mark path { transform: none; }
 .endcap h2 { font-size: clamp(32px, 4.4vw, 52px); margin-bottom: 26px; }

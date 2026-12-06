@@ -66,7 +66,7 @@ const NOTE_TINT = [
 ];
 
 // The brand mark (docs/BRAND.md, docs/brand/grid.txt): the note in big
-// characters on a square grid; the "0"s are white glints.
+// characters on a square grid, white like the app icon; the "0"s are pink glints.
 const MARK_ART = [
   "      :+#0#",
   "   :+##0###",
@@ -81,7 +81,7 @@ const MARK_ART = [
   "###0+  +#+ ",
   "+##+       ",
 ];
-const MARK_TINT = MARK_ART.map(l => l.replace(/0/g, "w").replace(/[^ w]/g, "p"));
+const MARK_TINT = MARK_ART.map(l => l.replace(/0/g, "p").replace(/[^ p]/g, "w"));
 
 // canvas: fills its CSS box; the note is drawn centred, rowH px per row.
 // `opts.mark`: draw the brand mark (square cells, bigger characters)

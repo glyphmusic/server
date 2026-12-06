@@ -156,6 +156,10 @@ enum Route {
     Lyrics,
     Similar,
     Chart,
+    CommunityCharts,
+    CommunityLike,
+    CommunityLikesSync,
+    CommunityPlay,
     Import,
     Cover,
     CoverImg,
@@ -186,6 +190,10 @@ fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/lyrics" => (Route::Lyrics, Method::Get),
         "/v1/similar" => (Route::Similar, Method::Get),
         "/v1/chart" => (Route::Chart, Method::Get),
+        "/v1/community/charts" => (Route::CommunityCharts, Method::Get),
+        "/v1/community/like" => (Route::CommunityLike, Method::Post),
+        "/v1/community/likes" => (Route::CommunityLikesSync, Method::Post),
+        "/v1/community/play" => (Route::CommunityPlay, Method::Post),
         "/v1/import/spotify" => (Route::Import, Method::Post),
         "/v1/cover" => (Route::Cover, Method::Post),
         "/v1/cover/img" => (Route::CoverImg, Method::Post),
@@ -1388,6 +1396,36 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 cache::put_json(&*svc.cache, key, &resp, ttl).await;
                 apply_track_image_quality(&mut resp.tracks, data_saver);
                 Ok(Response::json(200, &resp))
+            }
+            Route::CommunityCharts => {
+                let data_saver = is_data_saver(&req);
+                let limit = req
+                    .query
+                    .get("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(crate::community::DEFAULT_LIMIT);
+                let mut resp = crate::community::charts(svc, server.accounts.as_deref(), limit).await;
+                apply_track_image_quality(&mut resp.most_liked, data_saver);
+                apply_track_image_quality(&mut resp.most_played, data_saver);
+                Ok(Response::json(200, &resp))
+            }
+            Route::CommunityLike => {
+                let r: crate::community::CommunityLikeRequest = parse_body(&req)?;
+                let voter = resolve_follow_identity(server, svc, &req).await?;
+                crate::community::set_like(svc, server.accounts.as_deref(), &voter, r).await?;
+                Ok(Response::json(200, &serde_json::json!({})))
+            }
+            Route::CommunityLikesSync => {
+                let r: crate::community::CommunityLikesSyncRequest = parse_body(&req)?;
+                let voter = resolve_follow_identity(server, svc, &req).await?;
+                let resp = crate::community::sync_likes(svc, server.accounts.as_deref(), &voter, r).await?;
+                Ok(Response::json(200, &resp))
+            }
+            Route::CommunityPlay => {
+                let r: crate::community::CommunityPlayRequest = parse_body(&req)?;
+                let voter = resolve_follow_identity(server, svc, &req).await?;
+                crate::community::record_play(svc, server.accounts.as_deref(), &voter, r).await?;
+                Ok(Response::json(200, &serde_json::json!({})))
             }
             Route::Import => {
                 let body: serde_json::Value = parse_body(&req)?;

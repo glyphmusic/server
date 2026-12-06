@@ -16,6 +16,8 @@ pub(crate) struct SpTrack {
     pub external_urls: Option<ExtUrls>,
     #[serde(default)]
     pub explicit: Option<bool>,
+    #[serde(default)]
+    pub popularity: Option<u32>,
 }
 #[derive(Deserialize)]
 pub(crate) struct Named {
@@ -77,6 +79,7 @@ pub(crate) fn to_track(t: SpTrack) -> Option<Track> {
             glyph_protocol::ExplicitRating::Clean
         });
     }
+    out.popularity = t.popularity.map(|p| p.min(100));
     Some(out)
 }
 

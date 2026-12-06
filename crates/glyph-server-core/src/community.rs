@@ -1,0 +1,402 @@
+//! Community charts: most liked/saved songs and most listened-to songs across
+//! all Glyph listeners (both signed-in accounts and anonymous guests).
+//!
+//! Privacy model:
+//! - Uses the same salted/hashed `voter_hash` as `artist_follows` (`acc:<uid>`,
+//!   `id:<install>`, or `ip:<ip>` -> truncated SHA-256). No user id, handle,
+//!   or IP address is stored.
+//! - Each listener counts at most once per song in `community_likes`.
+//! - Plays are bucketed by UTC day and capped per listener per day so no single
+//!   listener can spam a song to the top.
+//! - Deleting a Glyph account removes all rows for that account's `voter_hash`.
+
+use crate::accounts::Accounts;
+use crate::artist::follow_voter_hash;
+use crate::availability::song_key_for_track;
+use crate::cache;
+use crate::error::ApiErr;
+use crate::traits::{RateDecision, Services};
+use glyph_protocol::Track;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Request body for `POST /v1/community/like`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommunityLikeRequest {
+    pub track: Track,
+    pub on: bool,
+}
+
+/// Request body for `POST /v1/community/likes` (sync the caller's liked songs).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommunityLikesSyncRequest {
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+}
+
+/// Response body for `POST /v1/community/likes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityLikesSyncResponse {
+    pub count: usize,
+}
+
+/// Request body for `POST /v1/community/play`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommunityPlayRequest {
+    pub track: Track,
+}
+
+/// Response body for `GET /v1/community/charts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommunityChartsResponse {
+    #[serde(default)]
+    pub most_liked: Vec<Track>,
+    #[serde(default)]
+    pub most_played: Vec<Track>,
+}
+
+const MAX_LIKES_SYNC: usize = 300;
+const LIKE_TOGGLES_PER_MIN: u32 = 60;
+const LIKES_SYNCS_PER_HOUR: u32 = 12;
+const PLAYS_PER_HOUR: u32 = 90;
+const MAX_PLAYS_PER_SONG_PER_DAY: u32 = 5;
+const RECENT_PLAY_WINDOW_DAYS: u64 = 30;
+const MS_PER_DAY: u64 = 86_400_000;
+const CHARTS_CACHE_KEY_PREFIX: &str = "community:charts:v1:";
+const CHARTS_CACHE_TTL_S: u64 = 300;
+const CHARTS_EMPTY_TTL_S: u64 = 60;
+pub const DEFAULT_LIMIT: usize = 20;
+pub const MAX_LIMIT: usize = 50;
+
+fn sanitize_track(mut track: Track) -> Option<(String, String)> {
+    track.title = track.title.trim().chars().take(200).collect();
+    track.artist = track.artist.trim().chars().take(200).collect();
+    track.id = track.id.trim().chars().take(200).collect();
+    if track.title.is_empty() || track.artist.is_empty() || track.id.is_empty() {
+        return None;
+    }
+    if track.id.starts_with("local:") || track.id.starts_with("file:") {
+        return None;
+    }
+    if let Some(album) = track.album.as_mut() {
+        let trimmed: String = album.trim().chars().take(200).collect();
+        if trimmed.is_empty() {
+            track.album = None;
+        } else {
+            *album = trimmed;
+        }
+    }
+    if let Some(cover) = track.cover_url.as_ref() {
+        let c = cover.trim();
+        if !(c.starts_with("https://") || c.starts_with("http://")) || c.len() > 1024 {
+            track.cover_url = None;
+        }
+    }
+    if let Some(link) = track.permalink.as_ref() {
+        let l = link.trim();
+        if !(l.starts_with("https://") || l.starts_with("http://")) || l.len() > 1024 {
+            track.permalink = None;
+        }
+    }
+    let key = song_key_for_track(&track)?;
+    let json = serde_json::to_string(&track).ok()?;
+    if json.len() > 4096 {
+        return None;
+    }
+    Some((key, json))
+}
+
+fn day_bucket(now_ms: u64) -> u64 {
+    now_ms / MS_PER_DAY
+}
+
+/// `POST /v1/community/like`: record or remove a Glyph like for one song.
+pub async fn set_like(
+    svc: &Services,
+    accounts: Option<&Accounts>,
+    voter_identity: &str,
+    req: CommunityLikeRequest,
+) -> Result<(), ApiErr> {
+    let Some((song_key, track_json)) = sanitize_track(req.track) else {
+        return Ok(());
+    };
+    let vh = follow_voter_hash(voter_identity);
+    if let RateDecision::Limited { retry_after_s } =
+        svc.limiter.check(&format!("community-like:{vh}"), LIKE_TOGGLES_PER_MIN, 60).await
+    {
+        return Err(ApiErr::rate_limited(retry_after_s));
+    }
+    if let Some(acc) = accounts {
+        let _ = acc
+            .store
+            .set_community_like(&song_key, &track_json, &vh, req.on, svc.rt.now_ms())
+            .await;
+    }
+    Ok(())
+}
+
+/// `POST /v1/community/likes`: replace the caller's counted liked songs.
+pub async fn sync_likes(
+    svc: &Services,
+    accounts: Option<&Accounts>,
+    voter_identity: &str,
+    req: CommunityLikesSyncRequest,
+) -> Result<CommunityLikesSyncResponse, ApiErr> {
+    let vh = follow_voter_hash(voter_identity);
+    if let RateDecision::Limited { retry_after_s } =
+        svc.limiter.check(&format!("community-likes-sync:{vh}"), LIKES_SYNCS_PER_HOUR, 3600).await
+    {
+        return Err(ApiErr::rate_limited(retry_after_s));
+    }
+    let mut seen = BTreeSet::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for track in req.tracks {
+        if entries.len() >= MAX_LIKES_SYNC {
+            break;
+        }
+        if let Some((key, json)) = sanitize_track(track) {
+            if seen.insert(key.clone()) {
+                entries.push((key, json));
+            }
+        }
+    }
+    let count = entries.len();
+    if let Some(acc) = accounts {
+        let _ = acc.store.sync_community_likes(&vh, &entries, svc.rt.now_ms()).await;
+    }
+    Ok(CommunityLikesSyncResponse { count })
+}
+
+/// `POST /v1/community/play`: record one completed/meaningful listen of a song.
+pub async fn record_play(
+    svc: &Services,
+    accounts: Option<&Accounts>,
+    voter_identity: &str,
+    req: CommunityPlayRequest,
+) -> Result<(), ApiErr> {
+    let Some((song_key, track_json)) = sanitize_track(req.track) else {
+        return Ok(());
+    };
+    let vh = follow_voter_hash(voter_identity);
+    if let RateDecision::Limited { retry_after_s } =
+        svc.limiter.check(&format!("community-play:{vh}"), PLAYS_PER_HOUR, 3600).await
+    {
+        return Err(ApiErr::rate_limited(retry_after_s));
+    }
+    if let Some(acc) = accounts {
+        let now = svc.rt.now_ms();
+        let _ = acc
+            .store
+            .record_community_play(
+                &song_key,
+                &track_json,
+                &vh,
+                day_bucket(now),
+                MAX_PLAYS_PER_SONG_PER_DAY,
+                now,
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// `GET /v1/community/charts`: most liked and most listened-to songs on Glyph.
+pub async fn charts(
+    svc: &std::sync::Arc<Services>,
+    accounts: Option<&Accounts>,
+    limit: usize,
+) -> CommunityChartsResponse {
+    let limit = limit.clamp(1, MAX_LIMIT);
+    let cache_key = format!("{CHARTS_CACHE_KEY_PREFIX}{limit}");
+    if let Some(hit) = cache::get_json::<CommunityChartsResponse>(&*svc.cache, &cache_key).await {
+        return hit;
+    }
+    let Some(acc) = accounts else {
+        return CommunityChartsResponse::default();
+    };
+    let since_day = day_bucket(svc.rt.now_ms()).saturating_sub(RECENT_PLAY_WINDOW_DAYS);
+    let liked_rows = acc.store.community_most_liked(limit).await.unwrap_or_default();
+    let played_rows = acc.store.community_most_played(since_day, limit).await.unwrap_or_default();
+
+    let mut most_liked: Vec<Track> = liked_rows
+        .into_iter()
+        .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
+        .collect();
+    let mut most_played: Vec<Track> = played_rows
+        .into_iter()
+        .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
+        .collect();
+
+    crate::rating::apply_cached_ratings(svc, &mut most_liked).await;
+    crate::rating::apply_cached_ratings(svc, &mut most_played).await;
+
+    let resp = CommunityChartsResponse { most_liked, most_played };
+    let ttl = if resp.most_liked.is_empty() && resp.most_played.is_empty() {
+        CHARTS_EMPTY_TTL_S
+    } else {
+        CHARTS_CACHE_TTL_S
+    };
+    cache::put_json(&*svc.cache, &cache_key, &resp, ttl).await;
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::{store::MemStore, Accounts, Entropy};
+    use crate::config::Secrets;
+    use crate::testutil::harness;
+    use futures::executor::block_on;
+    use glyph_protocol::ProviderId;
+    use std::sync::Arc;
+
+    struct DummyRng;
+    impl Entropy for DummyRng {
+        fn fill(&self, dst: &mut [u8]) {
+            dst.fill(7);
+        }
+    }
+
+    fn sample_track(id: &str, title: &str, artist: &str) -> Track {
+        Track {
+            id: id.into(),
+            source: ProviderId::Deezer,
+            title: title.into(),
+            artist: artist.into(),
+            album: Some("Album".into()),
+            duration_ms: Some(180_000),
+            cover_url: Some("https://cdn.example.com/c.jpg".into()),
+            isrc: None,
+            permalink: None,
+            external_ids: Default::default(),
+            explicit: false,
+            explicit_rating: None,
+            popularity: None,
+        }
+    }
+
+    fn test_accounts() -> Accounts {
+        Accounts {
+            store: Arc::new(MemStore::default()),
+            blobs: None,
+            cache_blobs: None,
+            entropy: Arc::new(DummyRng),
+            origin: "https://glyph.test".into(),
+            extra_origins: Vec::new(),
+            rp_id: None,
+            push: None,
+        }
+    }
+
+    #[test]
+    fn likes_count_signed_in_and_anonymous_once_each_and_support_unlike() {
+        let h = harness(Secrets::default());
+        let acc = test_accounts();
+        let t1 = sample_track("1", "Starlight", "Muse");
+        let t2 = sample_track("2", "Midnight City", "M83");
+
+        // User 1 (account) + Guest 1 (anonymous install id) like t1; duplicate from User 1 stays 1.
+        block_on(set_like(&h.svc, Some(&acc), "acc:u1", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
+        block_on(set_like(&h.svc, Some(&acc), "acc:u1", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
+        block_on(set_like(&h.svc, Some(&acc), "id:guest1", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
+        // Guest 2 likes t2.
+        block_on(set_like(&h.svc, Some(&acc), "id:guest2", CommunityLikeRequest { track: t2.clone(), on: true })).unwrap();
+
+        let resp = block_on(charts(&h.svc, Some(&acc), 10));
+        assert_eq!(resp.most_liked.len(), 2);
+        assert_eq!(resp.most_liked[0].title, "Starlight");
+        assert_eq!(resp.most_liked[1].title, "Midnight City");
+
+        // Guest 1 unlikes t1 -> now t1 has 1 like, t2 has 1 like; then Guest 3 likes t2 -> t2 wins.
+        block_on(set_like(&h.svc, Some(&acc), "id:guest1", CommunityLikeRequest { track: t1.clone(), on: false })).unwrap();
+        block_on(set_like(&h.svc, Some(&acc), "id:guest3", CommunityLikeRequest { track: t2.clone(), on: true })).unwrap();
+
+        // Use a different limit key to bypass the 300s test cache entry.
+        let resp2 = block_on(charts(&h.svc, Some(&acc), 12));
+        assert_eq!(resp2.most_liked[0].title, "Midnight City");
+    }
+
+    #[test]
+    fn sync_likes_replaces_list_and_skips_local_tracks() {
+        let h = harness(Secrets::default());
+        let acc = test_accounts();
+        let t1 = sample_track("1", "Song A", "Artist A");
+        let t2 = sample_track("2", "Song B", "Artist B");
+        let local = sample_track("local:123", "Local File", "Me");
+
+        let r = block_on(sync_likes(
+            &h.svc,
+            Some(&acc),
+            "id:guest1",
+            CommunityLikesSyncRequest { tracks: vec![t1.clone(), local] },
+        ))
+        .unwrap();
+        assert_eq!(r.count, 1);
+
+        // Replace with t2 only.
+        let r2 = block_on(sync_likes(
+            &h.svc,
+            Some(&acc),
+            "id:guest1",
+            CommunityLikesSyncRequest { tracks: vec![t2.clone()] },
+        ))
+        .unwrap();
+        assert_eq!(r2.count, 1);
+
+        let c = block_on(charts(&h.svc, Some(&acc), 10));
+        assert_eq!(c.most_liked.len(), 1);
+        assert_eq!(c.most_liked[0].title, "Song B");
+    }
+
+    #[test]
+    fn plays_cap_per_day_and_exclude_unavailable_tracks() {
+        let h = harness(Secrets::default());
+        let acc = test_accounts();
+        let t1 = sample_track("1", "Heavy Rotation", "Band");
+        let t2 = sample_track("2", "Crowd Favorite", "Singer");
+
+        // One listener spams t1 10 times today -> capped at 5.
+        for _ in 0..10 {
+            block_on(record_play(&h.svc, Some(&acc), "id:spammer", CommunityPlayRequest { track: t1.clone() })).unwrap();
+        }
+        // Six distinct listeners each play t2 once -> 6 > 5, so t2 wins!
+        for i in 0..6 {
+            block_on(record_play(
+                &h.svc,
+                Some(&acc),
+                &format!("id:listener{i}"),
+                CommunityPlayRequest { track: t2.clone() },
+            ))
+            .unwrap();
+        }
+
+        let c = block_on(charts(&h.svc, Some(&acc), 10));
+        assert_eq!(c.most_played.len(), 2);
+        assert_eq!(c.most_played[0].title, "Crowd Favorite");
+        assert_eq!(c.most_played[1].title, "Heavy Rotation");
+
+        // Mark t2 unavailable -> excluded from community charts.
+        let key2 = song_key_for_track(&t2).unwrap();
+        block_on(acc.store.set_track_unavailable(&key2, Some("no_source"), h.svc.rt.now_ms())).unwrap();
+        let c2 = block_on(charts(&h.svc, Some(&acc), 12));
+        assert_eq!(c2.most_played.len(), 1);
+        assert_eq!(c2.most_played[0].title, "Heavy Rotation");
+    }
+
+    #[test]
+    fn delete_community_for_voter_clears_likes_and_plays() {
+        let h = harness(Secrets::default());
+        let acc = test_accounts();
+        let t1 = sample_track("1", "Fade Out", "Radiohead");
+
+        block_on(set_like(&h.svc, Some(&acc), "acc:u42", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
+        block_on(record_play(&h.svc, Some(&acc), "acc:u42", CommunityPlayRequest { track: t1.clone() })).unwrap();
+
+        let vh = crate::artist::account_voter_hash("u42");
+        block_on(acc.store.delete_community_for_voter(&vh)).unwrap();
+
+        let c = block_on(charts(&h.svc, Some(&acc), 10));
+        assert!(c.most_liked.is_empty());
+        assert!(c.most_played.is_empty());
+    }
+}

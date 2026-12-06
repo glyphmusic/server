@@ -357,6 +357,53 @@ pub trait AccountStore: MaybeSendSync {
     async fn clear_track_unavailable(&self, _song_key: &str) -> StoreResult<()> {
         Ok(())
     }
+
+    // ---- Aggregate Glyph community charts (most liked & most played).
+
+    /// Records or removes a like for `song_key` by `voter_hash` and stores `track_json`.
+    async fn set_community_like(
+        &self,
+        _song_key: &str,
+        _track_json: &str,
+        _voter_hash: &str,
+        _on: bool,
+        _now: u64,
+    ) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Replaces `voter_hash`'s liked songs with `tracks` (`(song_key, track_json)`).
+    async fn sync_community_likes(
+        &self,
+        _voter_hash: &str,
+        _tracks: &[(String, String)],
+        _now: u64,
+    ) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Records one play of `song_key` by `voter_hash` in `day_bucket` (capped at `max_per_day`).
+    async fn record_community_play(
+        &self,
+        _song_key: &str,
+        _track_json: &str,
+        _voter_hash: &str,
+        _day_bucket: u64,
+        _max_per_day: u32,
+        _now: u64,
+    ) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Top `limit` most-liked tracks as raw `track_json` strings (excluding unavailable tracks).
+    async fn community_most_liked(&self, _limit: usize) -> StoreResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Top `limit` most-played tracks as raw `track_json` strings (preferring plays on/after `since_day`).
+    async fn community_most_played(&self, _since_day: u64, _limit: usize) -> StoreResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Removes all community likes and plays belonging to `voter_hash`.
+    async fn delete_community_for_voter(&self, _voter_hash: &str) -> StoreResult<()> {
+        Ok(())
+    }
 }
 
 /// Binary objects (cover images).
@@ -389,6 +436,9 @@ struct Mem {
     /// (follower, followee) -> since.
     user_follows: BTreeMap<(String, String), u64>,
     unavailable_tracks: BTreeMap<String, (Option<String>, u64)>,
+    community_tracks: BTreeMap<String, (String, u64)>,
+    community_likes: BTreeMap<(String, String), u64>,
+    community_plays: BTreeMap<(String, String, u64), (u32, u64)>,
 }
 
 /// Device limit of accounts nobody configured.
@@ -821,6 +871,110 @@ impl AccountStore for MemStore {
 
     async fn clear_track_unavailable(&self, song_key: &str) -> StoreResult<()> {
         self.m.lock().unwrap().unavailable_tracks.remove(song_key);
+        Ok(())
+    }
+
+    async fn set_community_like(
+        &self,
+        song_key: &str,
+        track_json: &str,
+        voter_hash: &str,
+        on: bool,
+        now: u64,
+    ) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        if on {
+            m.community_tracks.insert(song_key.to_string(), (track_json.to_string(), now));
+            m.community_likes.insert((song_key.to_string(), voter_hash.to_string()), now);
+        } else {
+            m.community_likes.remove(&(song_key.to_string(), voter_hash.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn sync_community_likes(
+        &self,
+        voter_hash: &str,
+        tracks: &[(String, String)],
+        now: u64,
+    ) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        m.community_likes.retain(|(_, v), _| v != voter_hash);
+        for (song_key, track_json) in tracks {
+            m.community_tracks.insert(song_key.clone(), (track_json.clone(), now));
+            m.community_likes.insert((song_key.clone(), voter_hash.to_string()), now);
+        }
+        Ok(())
+    }
+
+    async fn record_community_play(
+        &self,
+        song_key: &str,
+        track_json: &str,
+        voter_hash: &str,
+        day_bucket: u64,
+        max_per_day: u32,
+        now: u64,
+    ) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        m.community_tracks.insert(song_key.to_string(), (track_json.to_string(), now));
+        let entry = m
+            .community_plays
+            .entry((song_key.to_string(), voter_hash.to_string(), day_bucket))
+            .or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1).min(max_per_day);
+        entry.1 = now;
+        Ok(())
+    }
+
+    async fn community_most_liked(&self, limit: usize) -> StoreResult<Vec<String>> {
+        let m = self.m.lock().unwrap();
+        let mut counts: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for ((k, _), &ts) in &m.community_likes {
+            if m.unavailable_tracks.contains_key(k.as_str()) {
+                continue;
+            }
+            let e = counts.entry(k.as_str()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = e.1.max(ts);
+        }
+        let mut ranked: Vec<(&str, u64, u64)> = counts.into_iter().map(|(k, (c, ts))| (k, c, ts)).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        Ok(ranked
+            .into_iter()
+            .filter_map(|(k, _, _)| m.community_tracks.get(k).map(|(j, _)| j.clone()))
+            .take(limit)
+            .collect())
+    }
+
+    async fn community_most_played(&self, since_day: u64, limit: usize) -> StoreResult<Vec<String>> {
+        let m = self.m.lock().unwrap();
+        let mut counts: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+        for ((k, _, day), &(cnt, ts)) in &m.community_plays {
+            if m.unavailable_tracks.contains_key(k.as_str()) {
+                continue;
+            }
+            let e = counts.entry(k.as_str()).or_insert((0, 0, 0));
+            if *day >= since_day {
+                e.0 += u64::from(cnt);
+            }
+            e.1 += u64::from(cnt);
+            e.2 = e.2.max(ts);
+        }
+        let mut ranked: Vec<(&str, u64, u64, u64)> =
+            counts.into_iter().map(|(k, (r, t, ts))| (k, r, t, ts)).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.3.cmp(&a.3)));
+        Ok(ranked
+            .into_iter()
+            .filter_map(|(k, _, _, _)| m.community_tracks.get(k).map(|(j, _)| j.clone()))
+            .take(limit)
+            .collect())
+    }
+
+    async fn delete_community_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        m.community_likes.retain(|(_, v), _| v != voter_hash);
+        m.community_plays.retain(|(_, v, _), _| v != voter_hash);
         Ok(())
     }
 }

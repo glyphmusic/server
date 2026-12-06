@@ -95,6 +95,8 @@ pub fn owns(path: &str) -> bool {
     path.is_empty() || path == "/download" || path == "/changelog" || path == "/privacy" || plugins::owns(path) || shot(path).is_some() || file(path).is_some()
 }
 
+pub(crate) const ICON_PNG: &[u8] = include_bytes!("site/icon-256.png");
+
 /// Files at fixed paths: (path, content type, cache seconds, bytes). Text
 /// files have `{ORIGIN}` replaced by the origin the request came to.
 const FILES: &[(&str, &str, u32, &[u8])] = &[
@@ -106,7 +108,7 @@ const FILES: &[(&str, &str, u32, &[u8])] = &[
     ("/og.png", "image/png", 86400, include_bytes!("site/og.png")),
     ("/favicon.ico", "image/x-icon", 604800, include_bytes!("site/glyph.ico")),
     ("/icon.png", "image/png", 604800, include_bytes!("site/icon-512.png")),
-    ("/apple-touch-icon.png", "image/png", 604800, include_bytes!("site/icon-256.png")),
+    ("/apple-touch-icon.png", "image/png", 604800, ICON_PNG),
 ];
 
 /// `Some(address)` when an HTML page of the site (`/`, `/download`,

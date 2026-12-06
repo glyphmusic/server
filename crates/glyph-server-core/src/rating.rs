@@ -27,10 +27,13 @@ const MAX_LOOKUPS: usize = 10;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_LOOKUPS: usize = 20;
 
-const PARALLEL: usize = 5;
+const PARALLEL: usize = 8;
 /// The search only ends after the lookups: all of them together.
 const TOTAL_TIMEOUT_MS: u64 = 6_000;
-const LYRICS_TIMEOUT_MS: u64 = 2_500;
+/// Tight budget for interactive `/v1/search` streaming so rating never stalls search.
+const SEARCH_TOTAL_TIMEOUT_MS: u64 = 1_000;
+const SEARCH_MAX_LOOKUPS: usize = 6;
+const LYRICS_TIMEOUT_MS: u64 = 1_200;
 /// A rating hardly changes; a song no source knows may be added later.
 const FOUND_TTL_S: u64 = 90 * DAY;
 const MISSING_TTL_S: u64 = 7 * DAY;
@@ -364,6 +367,109 @@ pub async fn apply_cached_ratings(svc: &Arc<Services>, tracks: &mut [Track]) {
             }
         }
     }
+}
+
+/// Fast rating pass for interactive `/v1/search`: applies cached ratings to all
+/// tracks immediately, and only runs bounded network lookups for truly unrated
+/// (`ExplicitRating::Unknown`) tracks within a tight 1 s budget.
+pub async fn rate_unknown_for_search(svc: &Arc<Services>, tracks: &[Track]) -> Vec<Track> {
+    let mut rated = Vec::new();
+    let mut uncached_unknown: Vec<&Track> = Vec::new();
+
+    let candidates: Vec<(usize, String)> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.rating() != ExplicitRating::Explicit)
+        .map(|(i, t)| (i, key(t)))
+        .collect();
+    let cache_checks: Vec<_> = candidates
+        .into_iter()
+        .map(|(i, k)| {
+            let svc = Arc::clone(svc);
+            async move { (i, cache::get_json::<RatingEntry>(&*svc.cache, &k).await) }
+        })
+        .collect();
+    let checked: Vec<_> = stream::iter(cache_checks).buffer_unordered(16).collect().await;
+    for (i, hit) in checked {
+        let t = &tracks[i];
+        match hit {
+            Some(entry) => {
+                if let Some(updated) = apply(t, &entry) {
+                    rated.push(updated);
+                }
+            }
+            None if t.explicit_unknown() => uncached_unknown.push(t),
+            None => {}
+        }
+    }
+
+    let todo: Vec<Track> = uncached_unknown.into_iter().take(SEARCH_MAX_LOOKUPS).cloned().collect();
+    if todo.is_empty() {
+        return rated;
+    }
+
+    let pending: Vec<_> = todo
+        .into_iter()
+        .map(|t| {
+            let svc = Arc::clone(svc);
+            async move {
+                let k = key(&t);
+                let entry = look_up_fast(&svc, &t).await?;
+                let ttl = if entry.rating == ExplicitRating::Unknown { MISSING_TTL_S } else { FOUND_TTL_S };
+                cache::put_json(&*svc.cache, &k, &entry, ttl).await;
+                apply(&t, &entry)
+            }
+        })
+        .collect();
+    let mut lookups = stream::iter(pending).buffer_unordered(PARALLEL);
+    let collect = async {
+        while let Some(r) = lookups.next().await {
+            rated.extend(r);
+        }
+    };
+    let _ = with_timeout(&*svc.rt, SEARCH_TOTAL_TIMEOUT_MS, collect).await;
+    rated
+}
+
+/// Fast catalog-first lookup for search: skips slow LRCLIB lyrics call when
+/// Deezer or Apple/iTunes already resolved a rating.
+async fn look_up_fast(svc: &Services, t: &Track) -> Option<RatingEntry> {
+    if title_marks_explicit(&t.title) {
+        return Some(RatingEntry { deezer_id: None, rating: ExplicitRating::Explicit });
+    }
+    let need_deezer = !t.sources().contains(&ProviderId::Deezer) || t.explicit_rating == Some(ExplicitRating::Unknown);
+    let dz_fut = async {
+        if need_deezer { lookup_deezer(svc, t).await } else { Ok(None) }
+    };
+    let itunes_fut = providers::itunes::rate_track(svc, t);
+    let (dz_res, it_res) = futures::join!(dz_fut, itunes_fut);
+
+    let mut any_ok = false;
+    let mut deezer_id: Option<String> = None;
+    let mut rating = ExplicitRating::Unknown;
+    if let Ok(hit) = dz_res {
+        any_ok = true;
+        if let Some((id, r)) = hit {
+            deezer_id = Some(id);
+            rating = rating.merge(r);
+        }
+    }
+    if let Ok(hit) = it_res {
+        any_ok = true;
+        if let Some(r) = hit {
+            rating = rating.merge(r);
+        }
+    }
+    if rating != ExplicitRating::Unknown {
+        return Some(RatingEntry { deezer_id, rating });
+    }
+    if let Ok(lr) = lookup_lyrics_rating(svc, t).await {
+        any_ok = true;
+        if let Some(r) = lr {
+            rating = rating.merge(r);
+        }
+    }
+    any_ok.then_some(RatingEntry { deezer_id, rating })
 }
 
 /// Rates tracks in `tracks` using the shared cache + multi-source lookups

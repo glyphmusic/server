@@ -122,6 +122,7 @@ pub(crate) fn new_track(id: impl Into<String>, source: ProviderId, title: &str, 
         external_ids: BTreeMap::new(),
         explicit: false,
         explicit_rating: None,
+        popularity: None,
     }
 }
 

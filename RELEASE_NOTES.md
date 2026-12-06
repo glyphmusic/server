@@ -1,5 +1,5 @@
-# Glyph server 0.14.0 - 2026-12-05
+# Glyph server 0.14.2 - 2026-12-06
 
-- **AI access requests close everywhere**: `GET /v1/mcp/pull` now lists the ids of all open access requests, so apps close a prompt on every device once it was answered or ran out (needs app 0.16.0).
+- **Community charts**: aggregates the most saved and most played songs across all Glyph listeners (`GET /v1/community/charts`, `POST /v1/community/like`, `POST /v1/community/likes`, `POST /v1/community/play`). Needs D1 migration `0024_community_charts.sql`.
 
 See CHANGELOG.md for the complete changes.

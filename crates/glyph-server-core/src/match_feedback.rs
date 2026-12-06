@@ -2,7 +2,7 @@
 //!
 //! When a listener clicks "Not the right one" on a song:
 //! 1. `/v1/match/alternatives` searches enabled full-playback sources and
-//!    returns ranked replacement candidates with 30-second preview URLs.
+//!    returns ranked replacement candidates with streamable audio URLs.
 //! 2. `/v1/match/report` stores the listener's vote (keyed by a hashed voter
 //!    identity) without changing the global mapping for everyone else.
 //! 3. Only once enough distinct listeners agree on the same replacement
@@ -38,7 +38,8 @@ const VOTE_MAX_AGE_MS: u64 = 90 * DAY * 1000;
 const MAX_STORED_VOTES: usize = 100;
 const REPORTS_PER_HOUR: u32 = 30;
 const MAX_ALTERNATIVES: usize = 15;
-const ALT_TIMEOUT_MS: u64 = 6_000;
+const ALT_TIMEOUT_MS: u64 = 3_500;
+const ALT_STRAGGLER_GRACE_MS: u64 = 650;
 const DURATION_SLACK_MS: u64 = 35_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,8 +217,19 @@ pub async fn alternatives(
     }
 
     let mut raw: Vec<Candidate> = Vec::new();
-    while let Some(batch) = tasks.next().await {
-        raw.extend(batch);
+    while !tasks.is_empty() {
+        let next = if raw.len() >= 5 {
+            match with_timeout(&*svc.rt, ALT_STRAGGLER_GRACE_MS, tasks.next()).await {
+                Some(item) => item,
+                None => break,
+            }
+        } else {
+            tasks.next().await
+        };
+        match next {
+            Some(batch) => raw.extend(batch),
+            None => break,
+        }
     }
 
     let mut seen: HashSet<(ProviderId, String)> = HashSet::new();

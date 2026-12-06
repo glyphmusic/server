@@ -21,6 +21,8 @@ pub(crate) struct DzTrack {
     /// 2 = unknown, 3 = edited/clean, 4/7 = partially explicit, 6 = no advice.
     #[serde(default, deserialize_with = "de_u64_lenient")]
     pub explicit_content_lyrics: Option<u64>,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub rank: Option<u64>,
 }
 #[derive(Deserialize)]
 pub(crate) struct DzArtist {
@@ -61,6 +63,7 @@ pub(crate) fn to_candidate(t: DzTrack) -> Candidate {
     out.duration_ms = t.duration.map(|s| s * 1000);
     out.permalink = t.link;
     out.isrc = t.isrc.filter(|s| !s.is_empty());
+    out.popularity = t.rank.filter(|&r| r > 0).map(|r| ((r.min(1_000_000) as f64) / 10_000.0).round() as u32);
     match (t.explicit_lyrics, t.explicit_content_lyrics) {
         (Some(true), _) | (_, Some(1 | 4 | 7)) => out.set_rating(glyph_protocol::ExplicitRating::Explicit),
         (_, Some(2 | 6)) => out.set_rating(glyph_protocol::ExplicitRating::Unknown),

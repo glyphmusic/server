@@ -66,7 +66,13 @@ async fn search_provider_page_opts(svc: &Services, id: ProviderId, q: &str, page
         // temporary extractor failure. It must not suppress another lookup.
         if (!retry_empty && id != ProviderId::YouTube) || !hit.is_empty() { return Ok(hit); }
     }
-    let timeout = if id == ProviderId::YouTube { svc.config.provider_timeout_ms.max(22_000) } else { svc.config.provider_timeout_ms };
+    let timeout = match id {
+        ProviderId::YouTube if svc.config.ytdlp_path.is_some() => svc.config.provider_timeout_ms.max(22_000),
+        ProviderId::YouTube => svc.config.provider_timeout_ms.min(4_500),
+        ProviderId::Archive | ProviderId::Jamendo => svc.config.provider_timeout_ms.min(2_000),
+        ProviderId::Audius => svc.config.provider_timeout_ms.min(2_500),
+        _ => svc.config.provider_timeout_ms,
+    };
     let res = match with_timeout(&*svc.rt, timeout, providers::search(svc, id, q, page)).await {
         Some(r) => r,
         None => Err(ProviderError::Timeout),
@@ -87,10 +93,48 @@ pub fn search_stream(svc: Arc<Services>, q: String) -> BoxStream<SearchEvent> {
     search_stream_page(svc, q, 0)
 }
 
+/// Rolling 6-hour time window for recent search demand ("hot right now").
+const DEMAND_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
+const DEMAND_TTL_S: u64 = 12 * 60 * 60;
+
+/// Records a search query in the current 6-hour demand window and returns its
+/// recent count (current + previous bucket weighted).
+async fn bump_query_demand(svc: &Services, q: &str) -> u32 {
+    let qk = query_key(q);
+    if qk.len() < 2 {
+        return 0;
+    }
+    let bucket = svc.rt.now_ms() / DEMAND_WINDOW_MS;
+    let cur_key = format!("demand:q:{bucket}:{qk}");
+    let prev_key = format!("demand:q:{}:{qk}", bucket.saturating_sub(1));
+    let cur = cache::get_json::<u32>(&*svc.cache, &cur_key).await.unwrap_or(0).saturating_add(1);
+    cache::put_json(&*svc.cache, &cur_key, &cur, DEMAND_TTL_S).await;
+    let prev = cache::get_json::<u32>(&*svc.cache, &prev_key).await.unwrap_or(0);
+    cur.saturating_add(prev / 2)
+}
+
+/// Boosts popularity of tracks that match a query currently experiencing high
+/// search demand in the rolling time window.
+fn apply_demand_boost(tracks: &mut [glyph_protocol::Track], q_norm: &str, demand: u32) {
+    if demand < 3 || q_norm.is_empty() {
+        return;
+    }
+    // Logarithmic boost: 3 searches -> +6, 10 -> +12, 30 -> +18, 100+ -> +25.
+    let boost = (((demand as f32).ln() * 5.5).round() as u32).clamp(4, 25);
+    for t in tracks.iter_mut() {
+        let title = plain_words(&t.title);
+        if title == q_norm || title.starts_with(q_norm) || q_norm.contains(&title) && title.len() >= 4 {
+            let base = t.popularity.unwrap_or(50);
+            t.popularity = Some(base.saturating_add(boost).min(100));
+        }
+    }
+}
+
 /// [`search_stream`] for result page `page`; later pages ask only the
 /// providers that can page.
 pub fn search_stream_page(svc: Arc<Services>, q: String, page: usize) -> BoxStream<SearchEvent> {
     let futs = FuturesUnordered::new();
+    let q_norm = query_key(&q);
     let alt = (page == 0)
         .then(|| glyph_protocol::taste::split_artist_query(&q).map(|s| s.alt_query))
         .flatten()
@@ -111,36 +155,45 @@ pub fn search_stream_page(svc: Arc<Services>, q: String, page: usize) -> BoxStre
             }));
         }
     }
-    let state = (futs, Merger::default(), false, false);
-    let s = futures::stream::unfold(state, move |(mut futs, mut merger, rated, done)| {
+    let state = (futs, Merger::default(), false, false, None::<u32>);
+    let s = futures::stream::unfold(state, move |(mut futs, mut merger, rated, done, mut demand)| {
         let svc = svc.clone();
+        let q = q.clone();
+        let q_norm = q_norm.clone();
         async move {
             if done {
                 return None;
             }
+            if page == 0 && demand.is_none() {
+                demand = Some(bump_query_demand(&svc, &q).await);
+            }
+            let d = demand.unwrap_or(0);
             loop {
                 match futs.next().await {
-                    // Before the end: ask Deezer about the YouTube songs nothing
-                    // rated yet (see `rating`); each answer replaces its song.
+                    // Before the end: fast rating pass (cached ratings for all,
+                    // bounded 1 s lookup only for unrated tracks).
                     None if !rated => {
-                        let tracks = crate::rating::rate_unknown(&svc, &merger.seen).await;
+                        let tracks = crate::rating::rate_unknown_for_search(&svc, &merger.seen).await;
                         if tracks.is_empty() {
-                            return Some((SearchEvent::Done, (futs, merger, true, true)));
+                            return Some((SearchEvent::Done, (futs, merger, true, true, demand)));
                         }
-                        return Some((SearchEvent::Results { provider: ProviderId::Deezer, tracks }, (futs, merger, true, false)));
+                        return Some((SearchEvent::Results { provider: ProviderId::Deezer, tracks }, (futs, merger, true, false, demand)));
                     }
-                    None => return Some((SearchEvent::Done, (futs, merger, true, true))),
+                    None => return Some((SearchEvent::Done, (futs, merger, true, true, demand))),
                     Some((provider, Ok(cands))) => {
-                        let tracks = merger.absorb(cands.into_iter().map(|c| c.track).collect());
+                        let mut tracks = merger.absorb(cands.into_iter().map(|c| c.track).collect());
                         if tracks.is_empty() {
                             continue;
                         }
-                        return Some((SearchEvent::Results { provider, tracks }, (futs, merger, rated, false)));
+                        if page == 0 && d >= 3 {
+                            apply_demand_boost(&mut tracks, &q_norm, d);
+                        }
+                        return Some((SearchEvent::Results { provider, tracks }, (futs, merger, rated, false, demand)));
                     }
                     Some((provider, Err(e))) => {
                         return Some((
                             SearchEvent::ProviderError { provider, message: e.to_string() },
-                            (futs, merger, rated, false),
+                            (futs, merger, rated, false, demand),
                         ));
                     }
                 }
@@ -266,5 +319,15 @@ mod tests {
         let _ = block_on(search_provider(&h.svc, ProviderId::Audius, "Song"));
         let _ = block_on(search_provider(&h.svc, ProviderId::Audius, "song!"));
         assert_eq!(h.http.call_count("audius.co"), 1);
+    }
+
+    #[test]
+    fn ampersand_normalizes_to_and_and_demand_boosts_popularity() {
+        assert_eq!(query_key("Black & Yellow"), query_key("Black and Yellow"));
+        let mut t = track("1", ProviderId::Deezer, "Believer", "Imagine Dragons", 204);
+        t.popularity = Some(60);
+        let mut tracks = vec![t];
+        apply_demand_boost(&mut tracks, "believer", 25);
+        assert!(tracks[0].popularity.unwrap() > 60);
     }
 }

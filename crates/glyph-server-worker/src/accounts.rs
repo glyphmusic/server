@@ -1012,6 +1012,151 @@ impl AccountStore for D1Store {
             .await
             .map(|_| ())
     }
+
+    async fn set_community_like(
+        &self,
+        song_key: &str,
+        track_json: &str,
+        voter_hash: &str,
+        on: bool,
+        now: u64,
+    ) -> StoreResult<()> {
+        if on {
+            let stmts = vec![
+                self.stmt(
+                    "INSERT INTO community_tracks (song_key, track_json, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(song_key) DO UPDATE SET track_json = excluded.track_json, updated_at = excluded.updated_at",
+                    &[s(song_key), s(track_json), n(now)],
+                )?,
+                self.stmt(
+                    "INSERT INTO community_likes (song_key, voter_hash, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(song_key, voter_hash) DO UPDATE SET updated_at = excluded.updated_at",
+                    &[s(song_key), s(voter_hash), n(now)],
+                )?,
+            ];
+            self.batch(stmts).await.map(|_| ())
+        } else {
+            self.run(
+                "DELETE FROM community_likes WHERE song_key = ?1 AND voter_hash = ?2",
+                &[s(song_key), s(voter_hash)],
+            )
+            .await
+            .map(|_| ())
+        }
+    }
+
+    async fn sync_community_likes(
+        &self,
+        voter_hash: &str,
+        tracks: &[(String, String)],
+        now: u64,
+    ) -> StoreResult<()> {
+        #[derive(serde::Serialize)]
+        struct Entry<'a> {
+            k: &'a str,
+            t: &'a str,
+        }
+        let mut stmts = vec![self.stmt("DELETE FROM community_likes WHERE voter_hash = ?1", &[s(voter_hash)])?];
+        if !tracks.is_empty() {
+            let items: Vec<Entry<'_>> = tracks.iter().map(|(k, t)| Entry { k, t }).collect();
+            let payload = serde_json::to_string(&items).map_err(|_| StoreError("encode failed".into()))?;
+            stmts.push(self.stmt(
+                "INSERT INTO community_tracks (song_key, track_json, updated_at)
+                 SELECT json_extract(value, '$.k'), json_extract(value, '$.t'), ?2
+                 FROM json_each(?1)
+                 WHERE json_extract(value, '$.k') IS NOT NULL AND json_extract(value, '$.t') IS NOT NULL
+                 ON CONFLICT(song_key) DO UPDATE SET track_json = excluded.track_json, updated_at = excluded.updated_at",
+                &[s(&payload), n(now)],
+            )?);
+            stmts.push(self.stmt(
+                "INSERT OR REPLACE INTO community_likes (song_key, voter_hash, updated_at)
+                 SELECT json_extract(value, '$.k'), ?2, ?3
+                 FROM json_each(?1)
+                 WHERE json_extract(value, '$.k') IS NOT NULL",
+                &[s(&payload), s(voter_hash), n(now)],
+            )?);
+        }
+        self.batch(stmts).await.map(|_| ())
+    }
+
+    async fn record_community_play(
+        &self,
+        song_key: &str,
+        track_json: &str,
+        voter_hash: &str,
+        day_bucket: u64,
+        max_per_day: u32,
+        now: u64,
+    ) -> StoreResult<()> {
+        let stmts = vec![
+            self.stmt(
+                "INSERT INTO community_tracks (song_key, track_json, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(song_key) DO UPDATE SET track_json = excluded.track_json, updated_at = excluded.updated_at",
+                &[s(song_key), s(track_json), n(now)],
+            )?,
+            self.stmt(
+                "INSERT INTO community_plays (song_key, voter_hash, day_bucket, play_count, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(song_key, voter_hash, day_bucket) DO UPDATE SET
+                   play_count = MIN(community_plays.play_count + 1, ?5),
+                   updated_at = excluded.updated_at",
+                &[s(song_key), s(voter_hash), n(day_bucket), n(now), n(u64::from(max_per_day))],
+            )?,
+        ];
+        self.batch(stmts).await.map(|_| ())
+    }
+
+    async fn community_most_liked(&self, limit: usize) -> StoreResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct R {
+            track_json: String,
+        }
+        let rows = self
+            .all::<R>(
+                "SELECT t.track_json
+                 FROM community_likes l
+                 JOIN community_tracks t ON t.song_key = l.song_key
+                 LEFT JOIN unavailable_tracks u ON u.song_key = l.song_key
+                 WHERE u.song_key IS NULL
+                 GROUP BY l.song_key
+                 ORDER BY COUNT(l.voter_hash) DESC, MAX(l.updated_at) DESC
+                 LIMIT ?1",
+                &[n(limit as u64)],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.track_json).collect())
+    }
+
+    async fn community_most_played(&self, since_day: u64, limit: usize) -> StoreResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct R {
+            track_json: String,
+        }
+        let rows = self
+            .all::<R>(
+                "SELECT t.track_json
+                 FROM community_plays p
+                 JOIN community_tracks t ON t.song_key = p.song_key
+                 LEFT JOIN unavailable_tracks u ON u.song_key = p.song_key
+                 WHERE u.song_key IS NULL
+                 GROUP BY p.song_key
+                 ORDER BY SUM(CASE WHEN p.day_bucket >= ?1 THEN p.play_count ELSE 0 END) DESC,
+                          SUM(p.play_count) DESC,
+                          MAX(p.updated_at) DESC
+                 LIMIT ?2",
+                &[n(since_day), n(limit as u64)],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.track_json).collect())
+    }
+
+    async fn delete_community_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
+        let stmts = vec![
+            self.stmt("DELETE FROM community_likes WHERE voter_hash = ?1", &[s(voter_hash)])?,
+            self.stmt("DELETE FROM community_plays WHERE voter_hash = ?1", &[s(voter_hash)])?,
+        ];
+        self.batch(stmts).await.map(|_| ())
+    }
 }
 
 impl D1Store {

@@ -127,9 +127,9 @@ impl Cache for CacheApi {
         }) {
             return Some(v);
         }
-        // Ephemeral circuit-breakers and 15m provider search caches stay in isolate
-        // memory to avoid 12+ Cache API HTTP subrequests during a parallel /v1/search.
-        if key.starts_with("skip:") || key.starts_with("search:") {
+        // Ephemeral circuit-breakers, demand counters, and provider search caches stay
+        // in isolate memory to avoid 12+ Cache API HTTP subrequests during /v1/search.
+        if key.starts_with("skip:") || key.starts_with("search:") || key.starts_with("demand:") {
             return None;
         }
         let cache = worker::Cache::default();
@@ -138,21 +138,28 @@ impl Cache for CacheApi {
         if bytes.len() <= 65_536 {
             FAST_CACHE.with(|c| {
                 let mut m = c.borrow_mut();
-                if m.len() >= 128 { m.retain(|_, (exp, _)| *exp > now); }
-                if m.len() < 128 { m.insert(key.to_string(), (now + 300_000, bytes.clone())); }
+                if m.len() >= 1024 { m.retain(|_, (exp, _)| *exp > now); }
+                if m.len() < 1024 { m.insert(key.to_string(), (now + 300_000, bytes.clone())); }
             });
         }
         Some(bytes)
     }
     async fn put(&self, key: &str, value: Vec<u8>, ttl_s: u64) {
         let now = self.rt.now_ms();
-        let in_mem_only = key.starts_with("skip:") || key.starts_with("search:");
+        let in_mem_only = key.starts_with("skip:") || key.starts_with("search:") || key.starts_with("demand:");
         if value.len() <= 65_536 {
             let mem_ttl_ms = if in_mem_only { ttl_s * 1000 } else { ttl_s.min(300) * 1000 };
             FAST_CACHE.with(|c| {
                 let mut m = c.borrow_mut();
-                if m.len() >= 128 { m.retain(|_, (exp, _)| *exp > now); }
-                if m.len() >= 128 { m.clear(); }
+                if m.len() >= 1024 { m.retain(|_, (exp, _)| *exp > now); }
+                if m.len() >= 1024 {
+                    // Evict the oldest 256 entries instead of wiping the whole cache.
+                    let mut by_exp: Vec<(String, u64)> = m.iter().map(|(k, (exp, _))| (k.clone(), *exp)).collect();
+                    by_exp.sort_by_key(|(_, exp)| *exp);
+                    for (k, _) in by_exp.into_iter().take(256) {
+                        m.remove(&k);
+                    }
+                }
                 m.insert(key.to_string(), (now + mem_ttl_ms, value.clone()));
             });
         }
@@ -919,6 +926,35 @@ async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worke
             }
         };
     }
+    // Edge-cache full NDJSON /v1/search responses (3 min TTL) on public servers:
+    // 1 subrequest on cache hit returns the whole search in ~50 ms across all isolates.
+    let public_search = !server.services().config.require_account && server.services().config.server_bearer_hash.is_none();
+    let search_edge_key = (public_search && request.path == "/v1/search" && matches!(method, Method::Get))
+        .then(|| {
+            let q = request.query.get("q").map(|s| glyph_server_core::search::query_key(s)).unwrap_or_default();
+            let page = request.query.get("page").unwrap_or("0");
+            let ds = request.header("x-glyph-data-saver").unwrap_or("");
+            (!q.is_empty()).then(|| CacheApi::url(&format!("search-ndjson:v1:{q}:p{page}:ds{ds}")))
+        })
+        .flatten();
+    if let Some(ck) = &search_edge_key {
+        let cache = worker::Cache::default();
+        if let Ok(Some(mut hit)) = cache.get(ck.clone(), false).await {
+            if let Ok(bytes) = hit.bytes().await {
+                if !bytes.is_empty() {
+                    let headers = Headers::new();
+                    headers.set("content-type", "application/x-ndjson; charset=utf-8")?;
+                    headers.set("cache-control", "no-store")?;
+                    headers.set("x-content-type-options", "nosniff")?;
+                    headers.set("x-glyph-protocol", &glyph_protocol::PROTOCOL_VERSION.to_string())?;
+                    headers.set("access-control-allow-origin", "*")?;
+                    headers.set("x-glyph-cache", "hit")?;
+                    return Ok(worker::Response::from_bytes(bytes)?.with_status(200).with_headers(headers));
+                }
+            }
+        }
+    }
+
     let path = request.path.clone();
     let resp = server.handle(request).await;
     if let Some((_, live)) = resp.headers.iter().find(|(k, _)| k == glyph_server_core::accounts::playback::LIVE_HEADER) {
@@ -936,7 +972,44 @@ async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worke
 
     let out = match resp.body {
         Body::Bytes(b) => worker::Response::from_bytes(b)?,
-        Body::Stream(s) => worker::Response::from_stream(s.map(|chunk| Ok::<Vec<u8>, worker::Error>(chunk)))?,
+        Body::Stream(s) => {
+            if let (Some(ck), 200) = (search_edge_key, resp.status) {
+                let buf = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::with_capacity(8192)));
+                let buf_done = buf.clone();
+                let (done_tx, done_rx) = futures::channel::oneshot::channel::<Vec<u8>>();
+                let done_tx = std::rc::Rc::new(std::cell::RefCell::new(Some(done_tx)));
+                ctx.wait_until(async move {
+                    if let Ok(bytes) = done_rx.await {
+                        if !bytes.is_empty() && bytes.len() <= 512_000 {
+                            if let Ok(r) = worker::Response::from_bytes(bytes) {
+                                let h = Headers::new();
+                                let _ = h.set("cache-control", "public, max-age=180");
+                                let _ = h.set("content-type", "application/x-ndjson; charset=utf-8");
+                                let _ = worker::Cache::default().put(ck, r.with_headers(h)).await;
+                            }
+                        }
+                    }
+                });
+                let tee = s.map(move |chunk| {
+                    let has_done = chunk.windows(14).any(|w| w == b"\"event\":\"done\"");
+                    {
+                        let mut b = buf_done.borrow_mut();
+                        if b.len() + chunk.len() <= 512_000 {
+                            b.extend_from_slice(&chunk);
+                        }
+                        if has_done {
+                            if let Some(tx) = done_tx.borrow_mut().take() {
+                                let _ = tx.send(b.clone());
+                            }
+                        }
+                    }
+                    Ok::<Vec<u8>, worker::Error>(chunk)
+                });
+                worker::Response::from_stream(tee)?
+            } else {
+                worker::Response::from_stream(s.map(|chunk| Ok::<Vec<u8>, worker::Error>(chunk)))?
+            }
+        }
     };
     let headers = Headers::new();
     for (k, v) in &resp.headers {

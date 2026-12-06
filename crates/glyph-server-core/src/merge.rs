@@ -49,7 +49,13 @@ fn alnum_words(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_space = true;
     for c in s.chars() {
-        if c.is_alphanumeric() {
+        if c == '&' {
+            if !last_space {
+                out.push(' ');
+            }
+            out.push_str("and ");
+            last_space = true;
+        } else if c.is_alphanumeric() {
             for lc in c.to_lowercase() {
                 fold_char(lc, &mut out);
             }
@@ -350,6 +356,10 @@ pub fn merge_into(primary: &mut Track, other: &Track) {
     prefer_cover(&mut primary.cover_url, &other.cover_url);
     fill!(isrc);
     fill!(permalink);
+    primary.popularity = match (primary.popularity, other.popularity) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
 }
 
 /// Merge duplicates in one list; the best-ranked provider's copy stays primary.

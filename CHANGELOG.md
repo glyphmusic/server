@@ -1,5 +1,17 @@
 ﻿# Changelog
 
+## 0.14.2 - 2026-12-06
+
+### Added
+
+- **Community charts (`GET /v1/community/charts`, `POST /v1/community/like`, `POST /v1/community/likes`, `POST /v1/community/play`)**: aggregates the most saved and most played songs across all Glyph listeners using a hashed voter id (signed-in accounts and anonymous guests without an account), with daily per-listener play caps, unavailable-track filtering, and cleanup on account deletion. Needs D1 migration `0024_community_charts.sql`.
+
+## 0.14.1 - 2026-12-05
+
+### Changed
+
+- **New logo on the website**: glyph.my shows the new Glyph icon (white note with pink dots) in the browser tab, the header, the big note on the landing page and the shared playlist pages.
+
 ## 0.14.0 - 2026-12-05
 
 ### Changed
