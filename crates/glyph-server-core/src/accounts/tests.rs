@@ -1778,6 +1778,88 @@ fn mcp_sessions_claim_rename_and_revoke() {
 }
 
 #[test]
+fn glyph_id_identity_scope_and_service_list() {
+    let t = setup();
+    let (s, _, _) = sign_up(&t, "glyphid");
+
+    // The public catalog names the first-party surfaces.
+    let (st, catalog) = call(&t, Method::Get, "/v1/services", serde_json::Value::Null, None);
+    assert_eq!(st, 200, "{catalog}");
+    let names: Vec<&str> = catalog["services"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+    assert!(names.contains(&"web") && names.contains(&"ai"), "{catalog}");
+    assert!(catalog["scopes"].as_array().unwrap().iter().any(|s| s["id"] == "identity"));
+
+    // A third-party app registers for the identity scope only.
+    let (st, reg) = call(
+        &t,
+        Method::Post,
+        "/oauth/register",
+        serde_json::json!({"client_name": "Example App", "redirect_uris": ["https://example.app/cb"], "scope": "identity"}),
+        None,
+    );
+    assert_eq!((st, reg["scope"].as_str()), (201, Some("identity")), "{reg}");
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let verifier = "glyph-id-verifier-1234567890-abcdef";
+    let challenge = b64(&Sha256::digest(verifier.as_bytes()));
+    let auth_url = format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri=https%3A%2F%2Fexample.app%2Fcb&response_type=code&code_challenge={challenge}&code_challenge_method=S256&scope=identity"
+    );
+    let auth_res = block_on(t.s.handle(Request::new(Method::Get, &auth_url, vec![], vec![], Some("1.2.3.4".into()))));
+    assert_eq!(auth_res.status, 200);
+    let html = String::from_utf8(auth_res.bytes().unwrap_or_default().to_vec()).unwrap();
+    assert!(html.contains("Your Glyph ID"), "permission page must explain the scope");
+    let marker = "#mcp-connect=";
+    let at = html.find(marker).expect("missing approval link") + marker.len();
+    let auth_id: String = html[at..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let (st, approval) = call(&t, Method::Post, "/v1/mcp/oauth/claim", serde_json::json!({"id": auth_id}), Some(&s.access_token));
+    assert_eq!((st, approval["client"].as_str()), (200, Some("Example App")));
+    assert_eq!(call(&t, Method::Post, "/v1/mcp/approve", serde_json::json!({"id": auth_id, "allow": true}), Some(&s.access_token)).0, 200);
+    let (_, polled) = call(&t, Method::Get, &format!("/oauth/authorize/poll?id={auth_id}"), serde_json::Value::Null, None);
+    let redir = url::Url::parse(polled["redirect"].as_str().unwrap()).unwrap();
+    let code = redir.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("code", &code)
+        .append_pair("redirect_uri", "https://example.app/cb")
+        .append_pair("client_id", &client_id)
+        .append_pair("code_verifier", verifier)
+        .finish()
+        .into_bytes();
+    let tok_res = block_on(t.s.handle(Request::new(Method::Post, "/oauth/token", vec![], form_body, Some("1.2.3.4".into()))));
+    assert_eq!(tok_res.status, 200);
+    let tok: serde_json::Value = serde_json::from_slice(tok_res.bytes().unwrap_or_default()).unwrap();
+    assert_eq!(tok["scope"].as_str(), Some("identity"));
+    let access = tok["access_token"].as_str().unwrap().to_string();
+
+    // userinfo identifies the account without revealing the account id.
+    let (st, me) = call(&t, Method::Get, "/oauth/userinfo", serde_json::Value::Null, Some(&access));
+    assert_eq!(st, 200, "{me}");
+    assert_eq!(me["preferred_username"].as_str(), Some("glyphid"));
+    assert_eq!(me["scope"].as_str(), Some("identity"));
+    let sub = me["sub"].as_str().unwrap();
+    assert_eq!(sub.len(), 64);
+    assert!(!sub.contains(&s.account.id), "the subject must not expose the account id");
+
+    // identity alone cannot drive the AI relay.
+    assert_eq!(call(&t, Method::Post, "/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}), Some(&access)).0, 401);
+
+    // The account page lists the grant with its scope.
+    let (st, list) = call(&t, Method::Get, "/v1/account/services", serde_json::Value::Null, Some(&s.access_token));
+    assert_eq!(st, 200, "{list}");
+    let row = list.as_array().unwrap().iter().find(|x| x["client_id"] == client_id).expect("grant missing");
+    assert_eq!(row["scopes"][0], "identity");
+    let sid = row["id"].as_str().unwrap().to_string();
+
+    // Revoking the grant kills the token and clears the row.
+    let revoke = url::form_urlencoded::Serializer::new(String::new()).append_pair("token", &access).finish().into_bytes();
+    let rev = block_on(t.s.handle(Request::new(Method::Post, "/oauth/revoke", vec![], revoke, Some("1.2.3.4".into()))));
+    assert_eq!(rev.status, 200);
+    assert_eq!(call(&t, Method::Get, "/oauth/userinfo", serde_json::Value::Null, Some(&access)).0, 401);
+    let (_, list) = call(&t, Method::Get, "/v1/account/services", serde_json::Value::Null, Some(&s.access_token));
+    assert!(!list.as_array().unwrap().iter().any(|x| x["id"] == sid.as_str()), "{list}");
+}
+
+#[test]
 fn mcp_access_is_saved_merged_and_checked() {
     let t = setup();
     let (s, _, _) = sign_up(&t, "mcpaccess");

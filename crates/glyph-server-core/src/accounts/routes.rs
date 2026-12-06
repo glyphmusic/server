@@ -64,6 +64,34 @@ impl Accounts {
         if path == "/v1/favicon" {
             return self.favicon(svc, req).await;
         }
+        if path == "/v1/services" {
+            if m != Method::Get {
+                return Err(method());
+            }
+            return Ok(Response::json(200, &services::catalog()));
+        }
+        if path == "/v1/account/services" || path.starts_with("/v1/account/services/") {
+            let a = self.auth(svc, req).await?;
+            if path == "/v1/account/services" {
+                if m != Method::Get {
+                    return Err(method());
+                }
+                return Ok(Response::json(200, &self.service_sessions(&a.user.id, now).await?));
+            }
+            let sid = path.trim_start_matches("/v1/account/services/");
+            if sid.is_empty() || sid.contains('/') {
+                return Err(ApiErr::not_found("no such service"));
+            }
+            return match m {
+                Method::Delete => {
+                    if !self.revoke_service_session(&a.user.id, sid, now).await? {
+                        return Err(ApiErr::not_found("no such service"));
+                    }
+                    Ok(Response::json(200, &serde_json::json!({})))
+                }
+                _ => Err(method()),
+            };
+        }
         if path == "/v1/profile" || path.starts_with("/v1/profile/") || path.starts_with("/v1/profiles/") {
             return self.profile_route(svc, req, path).await;
         }

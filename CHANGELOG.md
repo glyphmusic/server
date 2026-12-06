@@ -1,5 +1,17 @@
 ﻿# Changelog
 
+## Unreleased
+
+### Added
+
+- **Glyph ID (`/id`)**: one page for the whole account: profile, signed-in devices, connected apps, storage use and the sync state. It signs in with the normal pairing code (approve it under **Settings › Account → Add a device**) and shares the web player's browser session. No migration.
+- **OAuth scopes, `GET /oauth/userinfo` and `POST /oauth/revoke`**: apps can now sign in with Glyph through the existing OAuth 2.1 + PKCE issuer, ask for `identity` or `mcp`, identify the account by a stable pairwise subject, and have their grant revoked. `glyph` remains the old name of `mcp`; clients without a scope keep `mcp`. The issuer and the approval flow keep working when the AI relay is turned off.
+- **Service catalog and connected apps (`GET /v1/services`, `GET /v1/account/services`, `DELETE /v1/account/services/{id}`)**: the first-party Glyph surfaces are listed from code, and every OAuth app or manual token on an account can be inspected and revoked on `/id`.
+
+### Changed
+
+- **The site's Log in link** now opens `/id` instead of the web player's account settings.
+
 ## 0.14.3 - 2026-12-06
 
 ### Added

@@ -36,6 +36,7 @@ pub const STATUS_URL: &str = "https://status.glyph.my";
 /// `None` for the docs).
 const PAGES: &[(&str, &str, Option<&str>)] = &[
     ("home", "Home", Some("/")),
+    ("id", "Glyph ID", Some("/id")),
     ("download", "Download", Some("/download")),
     ("plugins", "Plugins", Some("/plugins")),
     ("changelog", "Changelog", Some("/changelog")),
@@ -90,9 +91,13 @@ pub const NOTE_JS: &str = include_str!("site/note.js");
 /// CSP for the site's HTML pages: inline script and style, the web font.
 pub const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline'; connect-src https://api.github.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+/// The Glyph ID page talks to the same origin (`/v1/...`) and loads the
+/// account's profile picture from this server; nothing else.
+pub const ID_CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
 /// Paths owned by this module (`path` without its trailing `/`).
 pub fn owns(path: &str) -> bool {
-    path.is_empty() || path == "/download" || path == "/changelog" || path == "/privacy" || plugins::owns(path) || shot(path).is_some() || file(path).is_some()
+    path.is_empty() || path == "/id" || path == "/download" || path == "/changelog" || path == "/privacy" || plugins::owns(path) || shot(path).is_some() || file(path).is_some()
 }
 
 pub(crate) const ICON_PNG: &[u8] = include_bytes!("site/icon-256.png");
@@ -118,7 +123,7 @@ const FILES: &[(&str, &str, u32, &[u8])] = &[
 pub fn moved_page(req: &Request, share_origin: Option<&str>) -> Option<String> {
     let share = share_origin?.trim_end_matches('/');
     let path = req.path.trim_end_matches('/');
-    let page = path.is_empty() || path == "/download" || path == "/changelog" || path == "/privacy" || plugins::owns(path) || web::owns(path);
+    let page = path.is_empty() || path == "/id" || path == "/download" || path == "/changelog" || path == "/privacy" || plugins::owns(path) || web::owns(path);
     let host = req.header("host").unwrap_or("").to_ascii_lowercase();
     let same = share.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(&host));
     (page && req.method == Method::Get && !req.local && !host.is_empty() && !same).then(|| format!("{share}{}", if path.is_empty() { "/" } else { path }))
@@ -187,6 +192,13 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
             headers.push(("access-control-allow-origin".into(), "*".into()));
         }
         return Ok(Response { status: 200, headers, body: Body::Bytes(body) });
+    }
+    if req.path.trim_end_matches('/') == "/id" {
+        // The page signs in through the same device pairing as Glyph Web and
+        // keeps its session in the web player's localStorage, so the two stay
+        // in step. Everything else is fetched from the account API.
+        let html = panel_page(include_str!("site/id.html"), "id", "", DOCS_URL);
+        return Ok(html_response_csp(200, html, "no-store", ID_CSP, false));
     }
     if req.path.trim_end_matches('/') == "/changelog" {
         let releases = changelog::releases();
@@ -275,7 +287,7 @@ mod tests {
         let html = String::from_utf8_lossy(r.bytes().unwrap()).to_string();
         assert_eq!(r.status, 200);
         assert!(html.contains("function glyphNote") && html.contains("--pink") && !html.contains("/*NOTE*/") && !html.contains("<!--MSITE-->") && html.contains("id=\"menu\""));
-        assert!(html.contains(r#"href="/web/#settings/account""#));
+        assert!(html.contains(r#"href="/id""#));
         assert!(!html.contains("<!--MARK-->") && html.contains(r#"<a class="logo" href="/" aria-label="Glyph home"><svg class="mark sm""#));
         assert!(html.contains("glyph.web.account") && html.contains(r#"location.replace("/web/")"#));
         assert_eq!(block_on(s.handle(get("/shots/home.webp"))).status, 404);
@@ -294,6 +306,12 @@ mod tests {
         let pv_html = String::from_utf8_lossy(pv.bytes().unwrap()).to_string();
         assert_eq!(pv.status, 200);
         assert!(pv_html.contains("support@glyph.my") && pv_html.contains("end-to-end encrypted") && !pv_html.contains("/*PANEL*/") && !pv_html.contains("<!--TITLEBAR-->") && !pv_html.contains("/*GLOW*/"));
+        let id = block_on(s.handle(get("/id")));
+        let id_html = String::from_utf8_lossy(id.bytes().unwrap()).to_string();
+        assert_eq!(id.status, 200);
+        assert!(id_html.contains("Glyph ID") && id_html.contains("glyph.web.account") && id_html.contains("Signed-in devices") && id_html.contains("Connected apps") && id_html.contains("pair-code") && !id_html.contains("/*PANEL*/") && !id_html.contains("<!--TITLEBAR-->"));
+        let csp = id.headers.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v).unwrap();
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
     }
 
     #[test]
