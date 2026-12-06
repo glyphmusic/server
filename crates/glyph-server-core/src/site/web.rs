@@ -19,7 +19,7 @@ pub const INDEX: &str = "index.html";
 /// hosts (Audius content nodes are run by many operators), so `media-src` and
 /// `img-src` allow any HTTPS host; scripts, frames and API calls are pinned:
 /// this origin, YouTube's IFrame API and its privacy embed host.
-pub const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com https://s.ytimg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src https: blob:; connect-src 'self' https://status.glyph.my; frame-src https://www.youtube-nocookie.com https://www.youtube.com; font-src 'self' data:; manifest-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
+pub const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com https://s.ytimg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src https: blob:; connect-src 'self' https://status.glyph.my wss://status.glyph.my; frame-src https://www.youtube-nocookie.com https://www.youtube.com; font-src 'self' data:; manifest-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
 
 /// What a request under [`PREFIX`] gets.
 #[derive(Debug, Clone, PartialEq, Eq)]

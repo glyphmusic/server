@@ -259,6 +259,22 @@ pub fn sniff_image(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+pub fn sniff_background(b: &[u8]) -> Option<&'static str> {
+    if let Some(ct) = sniff_image(b) {
+        return Some(ct);
+    }
+    if b.len() >= 12
+        && &b[4..8] == b"ftyp"
+        && !matches!(&b[8..12], b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"M4A " | b"M4B ")
+    {
+        return Some("video/mp4");
+    }
+    if b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return Some("video/webm");
+    }
+    None
+}
+
 fn to_wire(i: Item) -> SyncItem {
     SyncItem {
         value: if i.deleted { None } else { i.value.and_then(|v| serde_json::from_str(&v).ok()) },

@@ -1,5 +1,7 @@
-# Glyph server 0.14.2 - 2026-12-06
+# Glyph server 0.14.3 - 2026-12-06
 
-- **Community charts**: aggregates the most saved and most played songs across all Glyph listeners (`GET /v1/community/charts`, `POST /v1/community/like`, `POST /v1/community/likes`, `POST /v1/community/play`). Needs D1 migration `0024_community_charts.sql`.
+- **Search relevance feedback (`POST /v1/search/pick`)**: anonymous aggregate search pick ranking. Needs D1 migration `0025_search_picks.sql`.
+- **Community charts opt-out (`POST /v1/community/clear`)**: clear previous community chart counts on opt-out.
+- **Animated background sync & snapshots**: supports GIF, MP4, and WebM backgrounds, Jam improvements, and refreshed web, error, protocol, and changelog snapshots.
 
 See CHANGELOG.md for the complete changes.

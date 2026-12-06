@@ -358,6 +358,25 @@ pub trait AccountStore: MaybeSendSync {
         Ok(())
     }
 
+    // ---- Anonymous aggregate search-click relevance feedback ("satisfied clicks").
+
+    /// Records a satisfied listen or early skip for `(query_key, song_key)`.
+    async fn record_search_pick(
+        &self,
+        _query_key: &str,
+        _song_key: &str,
+        _satisfied_delta: f64,
+        _skipped_delta: f64,
+        _now: u64,
+    ) -> StoreResult<()> {
+        Ok(())
+    }
+
+    /// Top tracks picked and listened to for `query_key`.
+    async fn search_picks_for_query(&self, _query_key: &str, _limit: usize) -> StoreResult<Vec<SearchPickStat>> {
+        Ok(Vec::new())
+    }
+
     // ---- Aggregate Glyph community charts (most liked & most played).
 
     /// Records or removes a like for `song_key` by `voter_hash` and stores `track_json`.
@@ -439,6 +458,18 @@ struct Mem {
     community_tracks: BTreeMap<String, (String, u64)>,
     community_likes: BTreeMap<(String, String), u64>,
     community_plays: BTreeMap<(String, String, u64), (u32, u64)>,
+    /// (query_key, song_key) -> SearchPickStat.
+    search_picks: BTreeMap<(String, String), SearchPickStat>,
+}
+
+/// Aggregate search-click listen stats for one song under a query.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SearchPickStat {
+    pub song_key: String,
+    pub satisfied: f64,
+    pub skipped: f64,
+    pub voters: u32,
+    pub updated_at: u64,
 }
 
 /// Device limit of accounts nobody configured.
@@ -872,6 +903,45 @@ impl AccountStore for MemStore {
     async fn clear_track_unavailable(&self, song_key: &str) -> StoreResult<()> {
         self.m.lock().unwrap().unavailable_tracks.remove(song_key);
         Ok(())
+    }
+
+    async fn record_search_pick(
+        &self,
+        query_key: &str,
+        song_key: &str,
+        satisfied_delta: f64,
+        skipped_delta: f64,
+        now: u64,
+    ) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        let key = (query_key.to_string(), song_key.to_string());
+        let entry = m.search_picks.entry(key).or_insert_with(|| SearchPickStat {
+            song_key: song_key.to_string(),
+            satisfied: 0.0,
+            skipped: 0.0,
+            voters: 0,
+            updated_at: now,
+        });
+        let age_ms = now.saturating_sub(entry.updated_at) as f64;
+        let decay = (1.0 - age_ms / 2_419_200_000.0).max(0.15);
+        entry.satisfied = entry.satisfied * decay + satisfied_delta;
+        entry.skipped = entry.skipped * decay + skipped_delta;
+        entry.voters = entry.voters.saturating_add(1);
+        entry.updated_at = now;
+        Ok(())
+    }
+
+    async fn search_picks_for_query(&self, query_key: &str, limit: usize) -> StoreResult<Vec<SearchPickStat>> {
+        let m = self.m.lock().unwrap();
+        let mut out: Vec<SearchPickStat> = m
+            .search_picks
+            .iter()
+            .filter(|((qk, _), _)| qk == query_key)
+            .map(|(_, st)| st.clone())
+            .collect();
+        out.sort_by(|a, b| b.satisfied.partial_cmp(&a.satisfied).unwrap_or(std::cmp::Ordering::Equal));
+        out.truncate(limit);
+        Ok(out)
     }
 
     async fn set_community_like(

@@ -1013,6 +1013,69 @@ impl AccountStore for D1Store {
             .map(|_| ())
     }
 
+    async fn record_search_pick(
+        &self,
+        query_key: &str,
+        song_key: &str,
+        satisfied_delta: f64,
+        skipped_delta: f64,
+        now: u64,
+    ) -> StoreResult<()> {
+        self.run(
+            "INSERT INTO search_picks (query_key, song_key, satisfied, skipped, voters, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(query_key, song_key) DO UPDATE SET
+               satisfied = search_picks.satisfied * MAX(0.15, 1.0 - CAST(MAX(0, ?5 - search_picks.updated_at) AS REAL) / 2419200000.0) + ?3,
+               skipped = search_picks.skipped * MAX(0.15, 1.0 - CAST(MAX(0, ?5 - search_picks.updated_at) AS REAL) / 2419200000.0) + ?4,
+               voters = search_picks.voters + 1,
+               updated_at = ?5",
+            &[
+                s(query_key),
+                s(song_key),
+                JsValue::from_f64(satisfied_delta),
+                JsValue::from_f64(skipped_delta),
+                n(now),
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn search_picks_for_query(
+        &self,
+        query_key: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<glyph_server_core::accounts::store::SearchPickStat>> {
+        #[derive(Deserialize)]
+        struct Row {
+            song_key: String,
+            satisfied: f64,
+            skipped: f64,
+            voters: u32,
+            updated_at: u64,
+        }
+        let rows: Vec<Row> = self
+            .all(
+                "SELECT song_key, satisfied, skipped, voters, updated_at
+                 FROM search_picks
+                 WHERE query_key = ?1
+                 ORDER BY satisfied DESC
+                 LIMIT ?2",
+                &[s(query_key), n(limit as u64)],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| glyph_server_core::accounts::store::SearchPickStat {
+                song_key: r.song_key,
+                satisfied: r.satisfied,
+                skipped: r.skipped,
+                voters: r.voters,
+                updated_at: r.updated_at,
+            })
+            .collect())
+    }
+
     async fn set_community_like(
         &self,
         song_key: &str,

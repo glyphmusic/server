@@ -738,8 +738,8 @@ impl Accounts {
         }
     }
 
-    /// `PUT|GET|DELETE /v1/sync/backgrounds/{name}`: the user's synced background pictures
-    /// (`<16 lowercase hex>.<png|jpg|webp>`, content-addressed by the first 8 bytes of SHA-256).
+    /// `PUT|GET|DELETE /v1/sync/backgrounds/{name}`: the user's synced backgrounds
+    /// (`<16 lowercase hex>.<png|jpg|webp|gif|mp4|webm>`, content-addressed by the first 8 bytes of SHA-256).
     pub(super) async fn own_background(&self, svc: &Arc<Services>, req: &Request, name: &str) -> Result<Response, ApiErr> {
         let Some(blobs) = &self.blobs else { return Err(ApiErr::not_found("background storage disabled")) };
         let a = self.auth(svc, req).await?;
@@ -748,7 +748,7 @@ impl Accounts {
         };
         let valid = stem.len() == 16
             && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            && matches!(ext, "png" | "jpg" | "webp");
+            && matches!(ext, "png" | "jpg" | "webp" | "gif" | "mp4" | "webm");
         if !valid {
             return Err(ApiErr::bad_request("invalid background name"));
         }
@@ -763,10 +763,8 @@ impl Accounts {
                 if expected_stem != stem {
                     return Err(ApiErr::bad_request("background hash does not match"));
                 }
-                let ct = sniff_image(&req.body).ok_or_else(|| ApiErr::bad_request("JPEG, PNG or WebP only"))?;
-                if !matches!(ct, "image/png" | "image/jpeg" | "image/webp") {
-                    return Err(ApiErr::bad_request("JPEG, PNG or WebP only"));
-                }
+                let ct = sniff_background(&req.body)
+                    .ok_or_else(|| ApiErr::bad_request("PNG, JPEG, WebP, GIF, MP4 or WebM only"))?;
                 if blobs.get(&key).await.map_err(store_err)?.is_none()
                     && self.used_bytes(&a.user.id).await? + req.body.len() as u64 > account_limit(svc)
                 {

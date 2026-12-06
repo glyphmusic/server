@@ -1,5 +1,17 @@
 ﻿# Changelog
 
+## 0.14.3 - 2026-12-06
+
+### Added
+
+- **Search relevance feedback (`POST /v1/search/pick`)**: records anonymous aggregate satisfied and skipped search picks to improve search ranking. Needs D1 migration `0025_search_picks.sql`.
+- **Community charts opt-out (`POST /v1/community/clear`)**: lets listeners clear their previous community chart counts.
+
+### Changed
+
+- **Animated background sync (`PUT|GET|DELETE /v1/sync/backgrounds/{name}`)**: now accepts GIF, MP4, and WebM files in addition to PNG, JPEG, and WebP.
+- **Jam and web/error/protocol snapshots**: Jam session improvements and refreshed web player, error codes, protocol, and changelog snapshots.
+
 ## 0.14.2 - 2026-12-06
 
 ### Added

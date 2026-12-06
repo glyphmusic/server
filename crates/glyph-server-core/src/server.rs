@@ -9,7 +9,7 @@ use crate::merge::plain_words;
 use crate::params::Query;
 use crate::providers::{self, lastfm, lrclib};
 use crate::resolver;
-use crate::search::{encode_event, search_stream_page};
+use crate::search::{encode_event, search_stream_page_with_picks};
 use crate::traits::{boxed_stream, BoxStream, Method, RateDecision, Services};
 use futures::StreamExt;
 use glyph_protocol::{
@@ -152,6 +152,7 @@ fn base_headers(content_type: &str) -> Vec<(String, String)> {
 enum Route {
     Health,
     Search,
+    SearchPick,
     Resolve,
     Lyrics,
     Similar,
@@ -160,6 +161,7 @@ enum Route {
     CommunityLike,
     CommunityLikesSync,
     CommunityPlay,
+    CommunityClear,
     Import,
     Cover,
     CoverImg,
@@ -186,6 +188,7 @@ fn route(path: &str) -> Option<(Route, Method)> {
     Some(match path.trim_end_matches('/') {
         "/v1/health" => (Route::Health, Method::Get),
         "/v1/search" => (Route::Search, Method::Get),
+        "/v1/search/pick" => (Route::SearchPick, Method::Post),
         "/v1/resolve" => (Route::Resolve, Method::Post),
         "/v1/lyrics" => (Route::Lyrics, Method::Get),
         "/v1/similar" => (Route::Similar, Method::Get),
@@ -194,6 +197,7 @@ fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/community/like" => (Route::CommunityLike, Method::Post),
         "/v1/community/likes" => (Route::CommunityLikesSync, Method::Post),
         "/v1/community/play" => (Route::CommunityPlay, Method::Post),
+        "/v1/community/clear" => (Route::CommunityClear, Method::Post),
         "/v1/import/spotify" => (Route::Import, Method::Post),
         "/v1/cover" => (Route::Cover, Method::Post),
         "/v1/cover/img" => (Route::CoverImg, Method::Post),
@@ -1058,7 +1062,7 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 let data_saver = is_data_saver(&req);
                 // `page` (0-based) loads further results while scrolling.
                 let page = req.query.get("page").and_then(|p| p.parse::<usize>().ok()).unwrap_or(0).min(20);
-                let stream = search_stream_page(svc.clone(), q, page).map(move |mut e| {
+                let stream = search_stream_page_with_picks(svc.clone(), server.accounts.clone(), q, page).map(move |mut e| {
                     if let glyph_protocol::SearchEvent::Results { tracks, .. } = &mut e {
                         apply_track_image_quality(tracks, data_saver);
                     }
@@ -1069,6 +1073,17 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                     headers: base_headers("application/x-ndjson; charset=utf-8"),
                     body: Body::Stream(boxed_stream(stream)),
                 })
+            }
+            Route::SearchPick => {
+                let r: glyph_protocol::SearchPickRequest = parse_body(&req)?;
+                let voter = req
+                    .header(INSTALL_ID_HEADER)
+                    .filter(|id| !id.is_empty() && id.len() <= 64)
+                    .map(|id| format!("id:{id}"))
+                    .or_else(|| req.limit_ip().map(|ip| format!("ip:{ip}")))
+                    .unwrap_or_else(|| "anon".into());
+                let recorded = crate::search::record_pick(server.accounts.as_deref(), svc, &voter, r).await;
+                Ok(Response::json(200, &serde_json::json!({ "recorded": recorded })))
             }
             Route::Resolve => {
                 let r: crate::trust::Claimed<ResolveRequest> = parse_body::<ResolveRequest>(&req)?.into();
@@ -1425,6 +1440,11 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                 let r: crate::community::CommunityPlayRequest = parse_body(&req)?;
                 let voter = resolve_follow_identity(server, svc, &req).await?;
                 crate::community::record_play(svc, server.accounts.as_deref(), &voter, r).await?;
+                Ok(Response::json(200, &serde_json::json!({})))
+            }
+            Route::CommunityClear => {
+                let voter = resolve_follow_identity(server, svc, &req).await?;
+                crate::community::clear_voter(svc, server.accounts.as_deref(), &voter).await?;
                 Ok(Response::json(200, &serde_json::json!({})))
             }
             Route::Import => {

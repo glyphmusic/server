@@ -1507,6 +1507,98 @@ fn jam_push_budget_ends_in_one_fallback() {
 }
 
 #[test]
+fn jam_ends_after_host_is_idle_for_ten_minutes() {
+    use glyph_protocol::jam::{IDLE_TIMEOUT_MS, LIVE_CLOSE_ENDED};
+    let none = serde_json::Value::Null;
+    let push = Arc::new(RecPush::default());
+    let t = setup_with(Some(push.clone()));
+    t.s.update_config(|c| c.rate_limit_per_min = 1000);
+    let (host, _, _) = sign_up(&t, "idle_h");
+    let (ana, _, _) = sign_up(&t, "idle_a");
+    let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
+    let code = v["code"].as_str().unwrap().to_string();
+    let at = |p: &str| format!("/v1/jam/{code}{p}");
+    assert_eq!(live(&t, &code, &host.access_token, true).0, 200);
+    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ana.access_token)).0, 200);
+    push.take();
+
+    // Still alive just before 10 minutes.
+    t.h.rt.advance(IDLE_TIMEOUT_MS - 1);
+    assert_eq!(call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ana.access_token)).0, 200);
+
+    // At 10 minutes with no host activity (and no takeover), the jam ends.
+    t.h.rt.advance(1);
+    let (s, v) = call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&host.access_token));
+    assert_eq!((s, v["code"].as_str()), (404, Some("jam_ended")));
+    let sent = push.take();
+    assert!(sent.iter().any(|(_, to, _, close)| to == &jam::To::All && *close == Some(LIVE_CLOSE_ENDED)));
+    assert_eq!(block_on(t.s.handle(Request::new(Method::Get, &format!("/jam/{code}"), vec![], vec![], None))).status, 404);
+    let admin = block_on(t.s.accounts.as_ref().unwrap().admin_jams(t.h.rt.now_ms())).unwrap();
+    assert!(admin.jams.is_empty());
+}
+
+#[test]
+fn jam_removes_idle_guests_while_keeping_active_ones() {
+    use glyph_protocol::jam::{HANDOVER_MS, IDLE_TIMEOUT_MS, LIVE_CLOSE_REMOVED};
+    let none = serde_json::Value::Null;
+    let push = Arc::new(RecPush::default());
+    let t = setup_with(Some(push.clone()));
+    t.s.update_config(|c| c.rate_limit_per_min = 1000);
+    let (host, _, _) = sign_up(&t, "idle_h2");
+    let (ana, _, _) = sign_up(&t, "idle_a2");
+    let (ben, _, _) = sign_up(&t, "idle_b2");
+    let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
+    let code = v["code"].as_str().unwrap().to_string();
+    let at = |p: &str| format!("/v1/jam/{code}{p}");
+    assert_eq!(live(&t, &code, &host.access_token, true).0, 200);
+    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ana.access_token)).0, 200);
+    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ben.access_token)).0, 200);
+    // Drain initial join ops.
+    assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).0, 200);
+    push.take();
+
+    // Advance past 10 minutes in 3-minute steps: host polls /ops and ana syncs /time,
+    // while ben's app is closed (no requests at all).
+    let step = 3 * 60 * 1000;
+    for _ in 0..3 {
+        t.h.rt.advance(step);
+        assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Get, &at("/time"), none.clone(), Some(&ana.access_token)).0, 200);
+    }
+    // 9 minutes elapsed: ben is still in.
+    assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).1["ops"].as_array().unwrap().len(), 0);
+    push.take();
+
+    // Past 10 minutes: host's /ops prunes ben and immediately receives Op::Leave.
+    t.h.rt.advance(60 * 1000 + 1);
+    let (s, v) = call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token));
+    assert_eq!(s, 200);
+    let ops = v["ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 1, "{v}");
+    assert_eq!((ops[0]["from"].as_str(), ops[0]["op"]["op"].as_str()), (Some("idle_b2"), Some("leave")));
+    let sent = push.take();
+    assert!(sent.iter().any(|(_, to, _, close)| to == &jam::To::Member("idle_b2".into()) && *close == Some(LIVE_CLOSE_REMOVED)));
+
+    // Ben gets not_in_jam on state fetch, ana is still in, and ben is not banned so can rejoin.
+    let (s, v) = call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ben.access_token));
+    assert_eq!((s, v["code"].as_str()), (403, Some("not_in_jam")));
+    assert_eq!(call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ana.access_token)).0, 200);
+    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ben.access_token)).0, 200);
+
+    // Host goes offline, ana claims after HANDOVER_MS, and the old host is removed
+    // 10 minutes after they actually went offline.
+    t.h.rt.advance(HANDOVER_MS + 1);
+    let fresh = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": ana.refresh_token}), None).1;
+    let ana_tok = fresh["access_token"].as_str().unwrap().to_string();
+    assert_eq!(call(&t, Method::Post, &at("/claim"), none.clone(), Some(&ana_tok)).0, 200);
+    t.h.rt.advance(IDLE_TIMEOUT_MS - HANDOVER_MS);
+    let fresh_h = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": host.refresh_token}), None).1;
+    let host_tok = fresh_h["access_token"].as_str().unwrap().to_string();
+    let (s, v) = call(&t, Method::Get, &at("?rev=0"), none, Some(&host_tok));
+    assert_eq!((s, v["code"].as_str()), (403, Some("not_in_jam")));
+}
+
+#[test]
 fn jam_position_updates_are_small() {
     use glyph_protocol::jam::Live;
     let none = serde_json::Value::Null;

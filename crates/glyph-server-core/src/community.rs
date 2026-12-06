@@ -59,6 +59,7 @@ const MAX_LIKES_SYNC: usize = 300;
 const LIKE_TOGGLES_PER_MIN: u32 = 60;
 const LIKES_SYNCS_PER_HOUR: u32 = 12;
 const PLAYS_PER_HOUR: u32 = 90;
+const CLEARS_PER_HOUR: u32 = 12;
 const MAX_PLAYS_PER_SONG_PER_DAY: u32 = 5;
 const RECENT_PLAY_WINDOW_DAYS: u64 = 30;
 const MS_PER_DAY: u64 = 86_400_000;
@@ -196,6 +197,24 @@ pub async fn record_play(
                 now,
             )
             .await;
+    }
+    Ok(())
+}
+
+/// `POST /v1/community/clear`: remove all counted likes and plays for the caller (opt-out).
+pub async fn clear_voter(
+    svc: &Services,
+    accounts: Option<&Accounts>,
+    voter_identity: &str,
+) -> Result<(), ApiErr> {
+    let vh = follow_voter_hash(voter_identity);
+    if let RateDecision::Limited { retry_after_s } =
+        svc.limiter.check(&format!("community-clear:{vh}"), CLEARS_PER_HOUR, 3600).await
+    {
+        return Err(ApiErr::rate_limited(retry_after_s));
+    }
+    if let Some(acc) = accounts {
+        let _ = acc.store.delete_community_for_voter(&vh).await;
     }
     Ok(())
 }
@@ -394,6 +413,22 @@ mod tests {
 
         let vh = crate::artist::account_voter_hash("u42");
         block_on(acc.store.delete_community_for_voter(&vh)).unwrap();
+
+        let c = block_on(charts(&h.svc, Some(&acc), 10));
+        assert!(c.most_liked.is_empty());
+        assert!(c.most_played.is_empty());
+    }
+
+    #[test]
+    fn clear_voter_endpoint_removes_counted_likes_and_plays() {
+        let h = harness(Secrets::default());
+        let acc = test_accounts();
+        let t1 = sample_track("1", "Opt Out Song", "Artist");
+
+        block_on(set_like(&h.svc, Some(&acc), "acc:u99", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
+        block_on(record_play(&h.svc, Some(&acc), "acc:u99", CommunityPlayRequest { track: t1.clone() })).unwrap();
+
+        block_on(clear_voter(&h.svc, Some(&acc), "acc:u99")).unwrap();
 
         let c = block_on(charts(&h.svc, Some(&acc), 10));
         assert!(c.most_liked.is_empty());

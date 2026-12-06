@@ -17,8 +17,10 @@
 //! * `ban:<user id>`, `deny:<user id>`: removed / not let in;
 //! * `op:<ms>:<rand>`: requests waiting for the host (taken by `/ops`).
 //!
-//! Host and members must be signed in. A jam ends when the host ends it or
-//! after [`MAX_AGE_MS`]; a host has at most one jam at a time. When the
+//! Host and members must be signed in. A jam ends when the host ends it,
+//! after [`IDLE_TIMEOUT_MS`] without the host (and no takeover), or after
+//! [`MAX_AGE_MS`]; a host has at most one jam at a time. A member with no
+//! connected client for [`IDLE_TIMEOUT_MS`] leaves automatically. When the
 //! host's app is gone for [`HANDOVER_MS`], a member may take over.
 //!
 //! * `POST   /v1/jam`              start (host), answers the first state
@@ -45,8 +47,8 @@
 use super::*;
 use glyph_protocol::jam::{
     AdmitRequest, JoinResponse, KickRequest, Live, Member, Now, Op, OpFrom, OpsResponse, State, TimeResponse,
-    CODE_ALPHABET, CODE_LEN, HANDOVER_MS, HOST_TIMEOUT_MS, LIVE_CLOSE_AGAIN, LIVE_CLOSE_ENDED, LIVE_CLOSE_REMOVED,
-    MAX_AFTER, MAX_AGE_MS, MAX_FEED, MAX_MEMBERS, MAX_QUEUE, OPS_WAIT_MS, WAIT_MS,
+    CODE_ALPHABET, CODE_LEN, HANDOVER_MS, HOST_TIMEOUT_MS, IDLE_TIMEOUT_MS, LIVE_CLOSE_AGAIN, LIVE_CLOSE_ENDED,
+    LIVE_CLOSE_REMOVED, MAX_AFTER, MAX_AGE_MS, MAX_FEED, MAX_MEMBERS, MAX_QUEUE, OPS_WAIT_MS, WAIT_MS,
 };
 
 /// Host -> code of the running jam.
@@ -58,6 +60,10 @@ const POLL_MS: u64 = 1000;
 const KNOCK_TTL: u64 = 10 * MIN;
 /// After a takeover, no other one for this long.
 const CLAIM_COOLDOWN: u64 = MIN;
+/// Member presence is written to the store at most this often (ms).
+const MEMBER_SEEN_REFRESH_MS: u64 = 2 * MIN;
+/// How often the host's `/ops` sweep checks for idle members (ms).
+const PRUNE_EVERY_MS: u64 = MIN;
 /// The host's own clock estimate is trusted this far off the server's.
 const MAX_CLOCK_SKEW: u64 = 10 * SEC;
 /// Pushes and `/live` connections per UTC day, all jams together. Durable
@@ -140,6 +146,9 @@ struct Who {
     id: String,
     #[serde(default)]
     avatar: Option<String>,
+    /// Last sign of life of this member (ms; 0 for legacy entries).
+    #[serde(default)]
+    seen: u64,
 }
 
 fn scope(code: &str) -> String {
@@ -197,6 +206,21 @@ impl Accounts {
         self.jam_get(code, "meta", now).await?.ok_or_else(ended)
     }
 
+    /// Loads the jam's metadata, ending the jam if the host has been
+    /// disconnected for [`IDLE_TIMEOUT_MS`] without a takeover.
+    async fn jam_active_meta(&self, svc: Option<&Services>, code: &str, now: u64) -> Result<Meta, ApiErr> {
+        let meta = self.jam_meta(code, now).await?;
+        let last_seen = self.jam_last_seen(code, &meta, now).await?;
+        if now.saturating_sub(last_seen) >= IDLE_TIMEOUT_MS {
+            self.jam_end(code, &meta.host_id).await?;
+            if let Some(svc) = svc {
+                self.jam_push(svc, code, To::All, None, Some(LIVE_CLOSE_ENDED)).await;
+            }
+            return Err(ended());
+        }
+        Ok(meta)
+    }
+
     /// The published state, with a newer position from `/now`.
     async fn jam_state(&self, code: &str, now: u64) -> Result<State, ApiErr> {
         let mut s: State = self.jam_get(code, "state", now).await?.ok_or_else(ended)?;
@@ -221,6 +245,79 @@ impl Accounts {
 
     async fn jam_is_member(&self, code: &str, handle: &str, now: u64) -> Result<bool, ApiErr> {
         self.jam_has(code, &format!("member:{handle}"), now).await
+    }
+
+    /// Removes a member who has had no connected client for [`IDLE_TIMEOUT_MS`].
+    /// Unlike a kick, they are not banned and can join again later.
+    async fn jam_evict_idle_member(&self, svc: &Services, code: &str, meta: &Meta, handle: &str, now: u64) -> Result<(), ApiErr> {
+        self.store.mcp_delete(&scope(code), &format!("member:{handle}")).await.map_err(store_err)?;
+        self.jam_op(svc, code, meta, handle, Op::Leave, None, now).await?;
+        self.jam_push(svc, code, To::Member(handle.to_string()), None, Some(LIVE_CLOSE_REMOVED)).await;
+        Ok(())
+    }
+
+    /// Ensures `handle` is an active member and refreshes their presence
+    /// timestamp (at most once every [`MEMBER_SEEN_REFRESH_MS`]). Evicts them
+    /// if they were inactive for [`IDLE_TIMEOUT_MS`].
+    async fn jam_touch_member(&self, svc: &Services, code: &str, meta: &Meta, handle: &str, now: u64) -> Result<(), ApiErr> {
+        let key = format!("member:{handle}");
+        let Some(mut who) = self.jam_get::<Who>(code, &key, now).await? else {
+            return Err(not_member());
+        };
+        if who.seen > 0 && now.saturating_sub(who.seen) >= IDLE_TIMEOUT_MS {
+            self.jam_evict_idle_member(svc, code, meta, handle, now).await?;
+            return Err(not_member());
+        }
+        if who.seen == 0 || now.saturating_sub(who.seen) >= MEMBER_SEEN_REFRESH_MS {
+            who.seen = now;
+            self.jam_put(code, &key, &serde_json::to_string(&who).unwrap_or_default(), meta).await?;
+        }
+        Ok(())
+    }
+
+    /// Refreshes presence if `handle` is a member; non-members are left alone.
+    /// Evicts a member who already timed out.
+    async fn jam_touch_if_member(&self, svc: &Services, code: &str, meta: &Meta, handle: &str, now: u64) -> Result<(), ApiErr> {
+        let key = format!("member:{handle}");
+        let Some(mut who) = self.jam_get::<Who>(code, &key, now).await? else {
+            return Ok(());
+        };
+        if who.seen > 0 && now.saturating_sub(who.seen) >= IDLE_TIMEOUT_MS {
+            self.jam_evict_idle_member(svc, code, meta, handle, now).await?;
+            return Err(not_member());
+        }
+        if who.seen == 0 || now.saturating_sub(who.seen) >= MEMBER_SEEN_REFRESH_MS {
+            who.seen = now;
+            self.jam_put(code, &key, &serde_json::to_string(&who).unwrap_or_default(), meta).await?;
+        }
+        Ok(())
+    }
+
+    /// Periodically removes guests who have had no connected client for
+    /// [`IDLE_TIMEOUT_MS`], queuing `Op::Leave` so the host drops them.
+    async fn jam_prune_idle_members(&self, svc: &Services, code: &str, meta: &Meta, now: u64) -> Result<(), ApiErr> {
+        let last = self
+            .store
+            .mcp_get(&scope(code), "pruned", now)
+            .await
+            .map_err(store_err)?
+            .and_then(|v| v.parse::<u64>().ok());
+        if last.is_some_and(|t| now.saturating_sub(t) < PRUNE_EVERY_MS) {
+            return Ok(());
+        }
+        self.jam_put(code, "pruned", &now.to_string(), meta).await?;
+        let entries = self.store.mcp_list(&scope(code), "member:", now).await.map_err(store_err)?;
+        for (key, val) in entries {
+            let Some(handle) = key.strip_prefix("member:") else { continue };
+            if handle == meta.host {
+                continue;
+            }
+            let Ok(who) = serde_json::from_str::<Who>(&val) else { continue };
+            if who.seen > 0 && now.saturating_sub(who.seen) >= IDLE_TIMEOUT_MS {
+                self.jam_evict_idle_member(svc, code, meta, handle, now).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The host showed a sign of life.
@@ -338,7 +435,7 @@ impl Accounts {
             let now = svc.rt.now_ms();
             let code = glyph_protocol::jam::normalize_code(code);
             let host = match &code {
-                Some(code) => self.jam_meta(code, now).await.ok().map(|m| m.host),
+                Some(code) => self.jam_active_meta(Some(svc), code, now).await.ok().map(|m| m.host),
                 None => None,
             };
             return Ok(crate::share::jam_page(code.as_deref().unwrap_or_default(), host.as_deref(), lang));
@@ -373,7 +470,7 @@ impl Accounts {
                 ..Default::default()
             };
             self.jam_put(&code, "meta", &serde_json::to_string(&meta).unwrap_or_default(), &meta).await?;
-            let who = Who { id: a.user.id.clone(), avatar };
+            let who = Who { id: a.user.id.clone(), avatar, seen: now };
             self.jam_put(&code, &format!("member:{me}"), &serde_json::to_string(&who).unwrap_or_default(), &meta).await?;
             self.jam_publish(&code, &state, &meta, now).await?;
             self.store.mcp_put(HOSTS, &a.user.id, &code, now + MAX_AGE_MS).await.map_err(store_err)?;
@@ -381,12 +478,12 @@ impl Accounts {
         }
 
         let (code, action) = split(path).ok_or_else(|| ApiErr::not_found("no jam with this code"))?;
-        let meta = self.jam_meta(&code, now).await?;
+        let meta = self.jam_active_meta(Some(svc), &code, now).await?;
         let host = meta.host_id == a.user.id;
         match (action, m) {
             ("", Method::Get) => {
-                if !host && !self.jam_is_member(&code, &me, now).await? {
-                    return Err(not_member());
+                if !host {
+                    self.jam_touch_member(svc, &code, &meta, &me, now).await?;
                 }
                 let since: u64 = req.query.get("rev").and_then(|r| r.parse().ok()).unwrap_or(0);
                 let deadline = now + WAIT_MS;
@@ -409,13 +506,30 @@ impl Accounts {
                 self.jam_push(svc, &code, To::All, None, Some(LIVE_CLOSE_ENDED)).await;
                 Ok(ok())
             }
-            ("time", Method::Get) => Ok(Response::json(200, &TimeResponse { server_ms: svc.rt.now_ms() })),
+            ("time", Method::Get) => {
+                if !host {
+                    self.jam_touch_if_member(svc, &code, &meta, &me, now).await?;
+                }
+                Ok(Response::json(200, &TimeResponse { server_ms: svc.rt.now_ms() }))
+            }
             ("join", Method::Post) => {
                 self.limit(svc, &format!("jam-join:{}", a.user.id), 120, 3600).await?;
                 let state = self.jam_state(&code, now).await?;
-                if host || self.jam_is_member(&code, &me, now).await? {
+                if host {
                     let state = self.jam_view(svc, &code, &meta, &state).await?;
                     return Ok(Response::json(200, &JoinResponse { state: Some(state), waiting: false }));
+                }
+                if let Some(mut existing) = self.jam_get::<Who>(&code, &format!("member:{me}"), now).await? {
+                    if existing.seen > 0 && now.saturating_sub(existing.seen) >= IDLE_TIMEOUT_MS {
+                        self.jam_evict_idle_member(svc, &code, &meta, &me, now).await?;
+                    } else {
+                        if existing.seen == 0 || now.saturating_sub(existing.seen) >= MEMBER_SEEN_REFRESH_MS {
+                            existing.seen = now;
+                            self.jam_put(&code, &format!("member:{me}"), &serde_json::to_string(&existing).unwrap_or_default(), &meta).await?;
+                        }
+                        let state = self.jam_view(svc, &code, &meta, &state).await?;
+                        return Ok(Response::json(200, &JoinResponse { state: Some(state), waiting: false }));
+                    }
                 }
                 if self.jam_has(&code, &format!("ban:{}", a.user.id), now).await? {
                     return Err(ApiErr::new(403, "jam_removed", "the host removed you from this jam"));
@@ -427,7 +541,7 @@ impl Accounts {
                     return Err(ApiErr::new(409, "jam_full", "this jam is full"));
                 }
                 let avatar = self.jam_avatar(&a.user.id).await;
-                let who = serde_json::to_string(&Who { id: a.user.id.clone(), avatar: avatar.clone() }).unwrap_or_default();
+                let who = serde_json::to_string(&Who { id: a.user.id.clone(), avatar: avatar.clone(), seen: now }).unwrap_or_default();
                 if state.approve_joins {
                     // Knock once; asking again only waits.
                     let key = format!("knock:{me}");
@@ -456,8 +570,8 @@ impl Accounts {
                 Ok(ok())
             }
             ("op", Method::Post) => {
-                if !host && !self.jam_is_member(&code, &me, now).await? {
-                    return Err(not_member());
+                if !host {
+                    self.jam_touch_member(svc, &code, &meta, &me, now).await?;
                 }
                 self.limit(svc, &format!("jam-op:{}", a.user.id), 120, 60).await?;
                 let op: Op = json_body(req, 64 * 1024)?;
@@ -472,6 +586,7 @@ impl Accounts {
                     return Err(host_only());
                 }
                 self.jam_seen(&code, &meta, now).await?;
+                self.jam_prune_idle_members(svc, &code, &meta, now).await?;
                 // A host on push only picks up what is there.
                 let wait = if req.query.get("wait").is_some_and(|w| w == "0") { 0 } else { OPS_WAIT_MS };
                 let deadline = now + wait;
@@ -578,7 +693,8 @@ impl Accounts {
                 self.store.mcp_delete(&scope(&code), &key).await.map_err(store_err)?;
                 if r.allow {
                     let avatar = w.avatar.clone();
-                    self.jam_put(&code, &format!("member:{handle}"), &serde_json::to_string(&w).unwrap_or_default(), &meta).await?;
+                    let member = Who { id: w.id, avatar: w.avatar, seen: now };
+                    self.jam_put(&code, &format!("member:{handle}"), &serde_json::to_string(&member).unwrap_or_default(), &meta).await?;
                     self.jam_op(svc, &code, &meta, &handle, Op::Join, avatar, now).await?;
                 } else {
                     self.store.mcp_put(&scope(&code), &format!("deny:{}", w.id), "1", (now + KNOCK_TTL).min(meta.created + MAX_AGE_MS)).await.map_err(store_err)?;
@@ -589,10 +705,9 @@ impl Accounts {
                 if host {
                     return Ok(Response::json(200, &self.jam_view(svc, &code, &meta, &self.jam_state(&code, now).await?).await?));
                 }
-                if !self.jam_is_member(&code, &me, now).await? {
-                    return Err(not_member());
-                }
-                let offline = now.saturating_sub(self.jam_last_seen(&code, &meta, now).await?);
+                self.jam_touch_member(svc, &code, &meta, &me, now).await?;
+                let old_seen = self.jam_last_seen(&code, &meta, now).await?;
+                let offline = now.saturating_sub(old_seen);
                 if offline < HANDOVER_MS || now.saturating_sub(meta.claimed) < CLAIM_COOLDOWN {
                     return Err(ApiErr::new(409, "host_online", "the host is still here"));
                 }
@@ -601,7 +716,10 @@ impl Accounts {
                 self.jam_put(&code, "meta", &serde_json::to_string(&new).unwrap_or_default(), &new).await?;
                 self.store.mcp_delete(HOSTS, &meta.host_id).await.map_err(store_err)?;
                 self.store.mcp_put(HOSTS, &a.user.id, &code, meta.created + MAX_AGE_MS).await.map_err(store_err)?;
-                // The old host stays a member and can come back as a guest.
+                // The old host stays a member and can come back as a guest,
+                // with their idle timer anchored to when they actually went offline.
+                let old_who = Who { id: meta.host_id.clone(), avatar: meta.avatar.clone(), seen: old_seen };
+                self.jam_put(&code, &format!("member:{}", meta.host), &serde_json::to_string(&old_who).unwrap_or_default(), &new).await?;
                 let mut s = self.jam_state(&code, now).await?;
                 s.host = me.clone();
                 s.rev += 1;
@@ -616,8 +734,8 @@ impl Accounts {
                 Ok(Response::json(200, &self.jam_view(svc, &code, &new, &s).await?))
             }
             ("live", Method::Get) => {
-                if !host && !self.jam_is_member(&code, &me, now).await? {
-                    return Err(not_member());
+                if !host {
+                    self.jam_touch_member(svc, &code, &meta, &me, now).await?;
                 }
                 if self.push.is_none() {
                     return Err(ApiErr::new(404, "jam_push_off", "this server does not push; ask instead"));
@@ -628,6 +746,9 @@ impl Accounts {
                 self.limit(svc, &format!("jam-live:{}", a.user.id), 60, 3600).await?;
                 if !self.jam_push_budget(svc, now).await {
                     return Err(ApiErr::new(503, "jam_push_busy", "no pushes until tomorrow; ask instead"));
+                }
+                if host {
+                    self.jam_seen(&code, &meta, now).await?;
                 }
                 self.jam_put(&code, "live", "1", &meta).await?;
                 let role = if host { "host" } else { "guest" };
@@ -648,8 +769,12 @@ impl Accounts {
                 continue;
             }
             let Some(meta) = self.jam_get::<Meta>(&code, "meta", now).await? else { continue };
-            let Ok(state) = self.jam_state(&code, now).await else { continue };
             let last_seen = self.jam_last_seen(&code, &meta, now).await?;
+            if now.saturating_sub(last_seen) >= IDLE_TIMEOUT_MS {
+                let _ = self.jam_end(&code, &meta.host_id).await;
+                continue;
+            }
+            let Ok(state) = self.jam_state(&code, now).await else { continue };
             let host_online = now.saturating_sub(last_seen) < HOST_TIMEOUT_MS;
             let mut members: Vec<String> = state.members.iter().map(|m| m.handle.clone()).collect();
             if members.is_empty() {

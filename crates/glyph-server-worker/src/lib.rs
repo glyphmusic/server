@@ -129,7 +129,7 @@ impl Cache for CacheApi {
         }
         // Ephemeral circuit-breakers, demand counters, and provider search caches stay
         // in isolate memory to avoid 12+ Cache API HTTP subrequests during /v1/search.
-        if key.starts_with("skip:") || key.starts_with("search:") || key.starts_with("demand:") {
+        if key.starts_with("skip:") || key.starts_with("search:") || key.starts_with("demand:") || key.starts_with("picks:q:") {
             return None;
         }
         let cache = worker::Cache::default();
@@ -146,7 +146,7 @@ impl Cache for CacheApi {
     }
     async fn put(&self, key: &str, value: Vec<u8>, ttl_s: u64) {
         let now = self.rt.now_ms();
-        let in_mem_only = key.starts_with("skip:") || key.starts_with("search:") || key.starts_with("demand:");
+        let in_mem_only = key.starts_with("skip:") || key.starts_with("search:") || key.starts_with("demand:") || key.starts_with("picks:q:");
         if value.len() <= 65_536 {
             let mem_ttl_ms = if in_mem_only { ttl_s * 1000 } else { ttl_s.min(300) * 1000 };
             FAST_CACHE.with(|c| {
