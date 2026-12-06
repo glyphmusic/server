@@ -549,11 +549,36 @@ fn refresh_rotates_and_access_expires() {
     assert_eq!(s, 200);
     let s2: Session = serde_json::from_value(v).unwrap();
     assert_eq!(s2.device_id, s1.device_id);
-    // The old refresh token is used up.
+    // An in-flight request still carrying the just-rotated access token succeeds
+    // during the short grace overlap instead of stranding the client.
+    let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s1.access_token));
+    assert_eq!(s, 200);
+    // A lost refresh response can be retried once during the short grace window.
+    let (s, v) = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": s1.refresh_token}), None);
+    assert_eq!(s, 200);
+    let s3: Session = serde_json::from_value(v).unwrap();
+    assert_eq!(s3.device_id, s1.device_id);
+    // Once consumed, the old refresh token is rejected immediately.
     let (s, _) = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": s1.refresh_token}), None);
     assert_eq!(s, 401);
-    let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s2.access_token));
+    // After the grace windows expire, rotated tokens are rejected while the current one works.
+    t.h.rt.advance(PREV_ACCESS_TTL.max(PREV_REFRESH_TTL) + 1);
+    let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s1.access_token));
+    assert_eq!(s, 401);
+    let (s, _) = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": s2.refresh_token}), None);
+    assert_eq!(s, 401);
+    let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s3.access_token));
     assert_eq!(s, 200);
+    // Signing out immediately revokes both the current token and any grace tokens.
+    let (s, v) = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": s3.refresh_token}), None);
+    assert_eq!(s, 200);
+    let s4: Session = serde_json::from_value(v).unwrap();
+    let (s, _) = call(&t, Method::Post, "/v1/devices/self/signout", serde_json::Value::Null, Some(&s4.access_token));
+    assert_eq!(s, 200);
+    assert_eq!(call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s3.access_token)).0, 401);
+    assert_eq!(call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s4.access_token)).0, 401);
+    assert_eq!(call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": s3.refresh_token}), None).0, 401);
+    assert_eq!(call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": s4.refresh_token}), None).0, 401);
 }
 
 #[test]

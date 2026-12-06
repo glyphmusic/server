@@ -452,10 +452,39 @@ impl Accounts {
         }
     }
 
+    async fn lookup_grace_device(&self, scope: &str, token_hash: &str, now: u64) -> Result<Option<Device>, ApiErr> {
+        let Ok(Some(val)) = self.store.mcp_get(scope, token_hash, now).await else {
+            return Ok(None);
+        };
+        let Some((user_id, device_id)) = val.split_once(':') else {
+            return Ok(None);
+        };
+        let devices = self.store.devices(user_id).await.map_err(store_err)?;
+        Ok(devices.into_iter().find(|d| d.id == device_id))
+    }
+
+    async fn device_by_access_or_grace(&self, token_hash: &str, now: u64) -> Result<Option<Device>, ApiErr> {
+        if let Some(d) = self.store.device_by_access(token_hash).await.map_err(store_err)? {
+            return Ok(Some(d));
+        }
+        self.lookup_grace_device(PREV_ACCESS_SCOPE, token_hash, now).await
+    }
+
+    async fn device_by_refresh_or_grace(&self, token_hash: &str, now: u64) -> Result<Option<Device>, ApiErr> {
+        if let Some(d) = self.store.device_by_refresh(token_hash).await.map_err(store_err)? {
+            return Ok(Some(d));
+        }
+        let d = self.lookup_grace_device(PREV_REFRESH_SCOPE, token_hash, now).await?;
+        if d.is_some() {
+            let _ = self.store.mcp_delete(PREV_REFRESH_SCOPE, token_hash).await;
+        }
+        Ok(d)
+    }
+
     async fn auth(&self, svc: &Services, req: &Request) -> Result<Authed, ApiErr> {
         let token = req.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).ok_or_else(unauthorized)?;
         let now = svc.rt.now_ms();
-        let device = self.store.device_by_access(&hash(token.trim())).await.map_err(store_err)?.ok_or_else(unauthorized)?;
+        let device = self.device_by_access_or_grace(&hash(token.trim()), now).await?.ok_or_else(unauthorized)?;
         if device.access_exp <= now {
             return Err(ApiErr::new(401, "token_expired", "refresh the access token"));
         }
@@ -620,6 +649,14 @@ fn redirect(to: &str, cache: &str) -> Response {
 const REMEMBER_SCOPE: &str = "_remember";
 const REMEMBER_COOKIE: &str = "glyph_remember";
 const REMEMBER_TTL: u64 = 90 * DAY;
+
+/// Short overlap after `/v1/account/token/refresh` rotates tokens: in-flight
+/// requests carrying the previous access token keep succeeding, and a lost
+/// refresh response can be retried once without stranding the device.
+const PREV_ACCESS_SCOPE: &str = "_prev_access";
+const PREV_REFRESH_SCOPE: &str = "_prev_refresh";
+pub const PREV_ACCESS_TTL: u64 = 2 * MIN;
+pub const PREV_REFRESH_TTL: u64 = 60 * SEC;
 
 /// HttpOnly cookie sent only to the sign-in endpoints of this server.
 fn remember_cookie(req: &Request, token: &str, max_age_s: u64) -> String {
@@ -879,7 +916,7 @@ impl Accounts {
             return Err(unauthorized());
         }
         let now = svc.rt.now_ms();
-        let device = self.store.device_by_access(&hash(token)).await.map_err(store_err)?.ok_or_else(unauthorized)?;
+        let device = self.device_by_access_or_grace(&hash(token), now).await?.ok_or_else(unauthorized)?;
         if device.access_exp <= now {
             return Err(ApiErr::new(401, "token_expired", "refresh the access token"));
         }

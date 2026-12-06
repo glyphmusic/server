@@ -500,10 +500,12 @@ impl Accounts {
             ("/v1/account/token/refresh", Method::Post) => {
                 self.limit(svc, &format!("acct-refresh:{ip}"), 30, 60).await?;
                 let r: RefreshRequest = json_body(req, 4096)?;
-                let mut d = self.store.device_by_refresh(&hash(r.refresh_token.trim())).await.map_err(store_err)?
+                let mut d = self.device_by_refresh_or_grace(&hash(r.refresh_token.trim()), now).await?
                     .filter(|d| d.refresh_exp > now)
                     .ok_or_else(unauthorized)?;
                 let user = self.store.user(&d.user_id).await.map_err(store_err)?.ok_or_else(unauthorized)?;
+                let prev_access_hash = d.access_hash.clone();
+                let prev_refresh_hash = d.refresh_hash.clone();
                 let access = self.token("ga_");
                 let refresh = self.token("gr_");
                 d.access_hash = hash(&access);
@@ -513,6 +515,9 @@ impl Accounts {
                 d.last_seen = now;
                 if req.approximate_location.is_some() { d.approximate_location = req.approximate_location.clone(); }
                 self.store.put_device(&d).await.map_err(store_err)?;
+                let owner = format!("{}:{}", d.user_id, d.id);
+                let _ = self.store.mcp_put(PREV_ACCESS_SCOPE, &prev_access_hash, &owner, now + PREV_ACCESS_TTL).await;
+                let _ = self.store.mcp_put(PREV_REFRESH_SCOPE, &prev_refresh_hash, &owner, now + PREV_REFRESH_TTL).await;
                 Ok(Response::json(
                     200,
                     &Session { access_token: access, refresh_token: refresh, access_expires_in_s: ACCESS_TTL / SEC, device_id: d.id, account: account_of(&user) },
