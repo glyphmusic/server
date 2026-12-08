@@ -19,11 +19,11 @@
     { "id": "FS", "name": "Local Files & Storage", "description": "Disk access, permissions, local audio files, and cache storage." },
     { "id": "MOB", "name": "Android & Wear OS", "description": "Android native bridge, WebView, background service, Keystore, and Wear OS." },
     { "id": "WEB", "name": "Web Player", "description": "Browser playback restrictions, web client errors, and web-only limits." },
-    { "id": "BRW", "name": "Glyph Browser", "description": "Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync." },
     { "id": "MCP", "name": "AI Assistants (MCP)", "description": "Model Context Protocol local server, cloud relay, OAuth, and tool execution." },
     { "id": "SRV", "name": "Server", "description": "HTTP API, storage, proxy streaming, and operator policy errors returned by a Glyph server." },
     { "id": "CMP", "name": "Companion", "description": "Glyph Companion resolver container, r-dlp auto-updates, and internal proxy routes." },
-    { "id": "RDLP", "name": "r-dlp Resolver", "description": "YouTube direct-stream resolver CLI and JSON-lines worker errors." }
+    { "id": "RDLP", "name": "r-dlp Resolver", "description": "YouTube direct-stream resolver CLI and JSON-lines worker errors." },
+    { "id": "BRW", "name": "Glyph Browser", "description": "Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync." }
   ],
   "codes": [
     {
@@ -1672,7 +1672,6 @@
       "what_to_do": "Restart Glyph or the Companion service.",
       "when_to_report": "Open an issue in glyphmusic/r-dlp with the details."
     },
-
     {
       "code": "GX-BRW-001", "area": "BRW", "title": "Page failed to load", "i18n_key": "browser.page.load_failed",
       "what_happened": "Glyph Browser could not create or navigate the webview for the requested page.",

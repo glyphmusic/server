@@ -40,8 +40,6 @@ pub enum Area {
     Mob,
     /// Web Player: Browser playback restrictions, web client errors, and web-only limits.
     Web,
-    /// Glyph Browser: Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync.
-    Brw,
     /// AI Assistants (MCP): Model Context Protocol local server, cloud relay, OAuth, and tool execution.
     Mcp,
     /// Server: HTTP API, storage, proxy streaming, and operator policy errors returned by a Glyph server.
@@ -50,6 +48,8 @@ pub enum Area {
     Cmp,
     /// r-dlp Resolver: YouTube direct-stream resolver CLI and JSON-lines worker errors.
     Rdlp,
+    /// Glyph Browser: Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync.
+    Brw,
 }
 
 impl Area {
@@ -71,11 +71,11 @@ impl Area {
         Area::Fs,
         Area::Mob,
         Area::Web,
-        Area::Brw,
         Area::Mcp,
         Area::Srv,
         Area::Cmp,
         Area::Rdlp,
+        Area::Brw,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -97,11 +97,11 @@ impl Area {
             Area::Fs => "FS",
             Area::Mob => "MOB",
             Area::Web => "WEB",
-            Area::Brw => "BRW",
             Area::Mcp => "MCP",
             Area::Srv => "SRV",
             Area::Cmp => "CMP",
             Area::Rdlp => "RDLP",
+            Area::Brw => "BRW",
         }
     }
 
@@ -124,11 +124,11 @@ impl Area {
             Area::Fs => "Local Files & Storage",
             Area::Mob => "Android & Wear OS",
             Area::Web => "Web Player",
-            Area::Brw => "Glyph Browser",
             Area::Mcp => "AI Assistants (MCP)",
             Area::Srv => "Server",
             Area::Cmp => "Companion",
             Area::Rdlp => "r-dlp Resolver",
+            Area::Brw => "Glyph Browser",
         }
     }
 
@@ -151,11 +151,11 @@ impl Area {
             Area::Fs => "Disk access, permissions, local audio files, and cache storage.",
             Area::Mob => "Android native bridge, WebView, background service, Keystore, and Wear OS.",
             Area::Web => "Browser playback restrictions, web client errors, and web-only limits.",
-            Area::Brw => "Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync.",
             Area::Mcp => "Model Context Protocol local server, cloud relay, OAuth, and tool execution.",
             Area::Srv => "HTTP API, storage, proxy streaming, and operator policy errors returned by a Glyph server.",
             Area::Cmp => "Glyph Companion resolver container, r-dlp auto-updates, and internal proxy routes.",
             Area::Rdlp => "YouTube direct-stream resolver CLI and JSON-lines worker errors.",
+            Area::Brw => "Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync.",
         }
     }
 
@@ -178,11 +178,11 @@ impl Area {
             "FS" => Some(Area::Fs),
             "MOB" => Some(Area::Mob),
             "WEB" => Some(Area::Web),
-            "BRW" => Some(Area::Brw),
             "MCP" => Some(Area::Mcp),
             "SRV" => Some(Area::Srv),
             "CMP" => Some(Area::Cmp),
             "RDLP" => Some(Area::Rdlp),
+            "BRW" => Some(Area::Brw),
             _ => None,
         }
     }
