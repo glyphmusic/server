@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.4 - 2026-12-08
 
 ### Added
 
@@ -16,6 +16,9 @@
 
 ### Changed
 
+- **Deleted playlists are removed after 7 days**: a deleted playlist and its old versions are now deleted for good after 7 days, so they no longer take up space on your account.
+- **Tidier settings list**: the pages are now in clear groups: Preferences, Account & connections, Library & data, and Application. Notifications moved to Preferences.
+- **Softer background picture by default**: the blur of your own background picture now starts at 40 % instead of 22 % on new installs. Existing settings keep their value.
 - **Admin Jam rooms show less**: only how many are active and how long each has been on; no code, host, people or song.
 - **Cleaner scrollbar in lists**: only the bar itself shows now, without the grey track and the pink dot for the playing song. "Scroll to playing song" is still in the menus.
 - **Moving cover background is on by default** on the computer. Switch it off with the palette button above the lyrics or in Settings > Appearance.
@@ -25,8 +28,11 @@
 - **New icon for "Select songs"**: a checklist, so it no longer looks like "Add to Library" on the phone.
 - **Bigger video player**: in video mode on the computer the player now grows with the window instead of stopping at a fixed size.
 
+- **Test builds** (`scripts/build-android.ps1 -Test`, `scripts/build-desktop-test.ps1`): "Glyph Test" installs next to the normal app with its own data and icon and talks only to the test server `debug.glyph.my`.
+
 ### Fixed
 
+- **Artist hover card keeps its banner and text**: the banner and description in the small card over an artist name no longer vanish while it is open, and they load again when you hover a second time.
 - Turning plugin sync on or off no longer shows a message reading `mcp.plugins.sync`.
 - **Music videos load again**: videos showed "Video could not be loaded" (GX-PLAY-020) for every song when signed in, because the server's video stream failed. The app now gets the video straight from YouTube on this device (up to 1080p) and uses the server only as a fallback. Expired video links are refreshed once by themselves before the error shows.
 

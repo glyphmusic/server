@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.4 - 2026-12-08
 
 ### Added
 
@@ -11,10 +11,15 @@
 - **OAuth 2.1 discovery & consent (`GET /.well-known/openid-configuration`, `GET /oauth/authorize`, `GET /oauth/userinfo`, `POST /oauth/revoke`)**: apps can sign in with Glyph through the OAuth 2.1 + PKCE issuer, ask for `identity` or `mcp`, approve directly via **Approve in Glyph ID** (`id.glyph.my/#oauth=<id>`) alongside backwards-compatible Glyph Web and `@handle` device approval, identify the account by a stable pairwise subject, and revoke grants. `glyph` remains the old name of `mcp`; clients without a scope keep `mcp`. The issuer and approval flow keep working when the AI relay is turned off.
 - **Delete an app's data (`DELETE /v1/account/data`, body `{ "app": "music" | "browser" | "all", "confirm_handle" }`)**: removes the synced data of Glyph Music (library, playlists, settings, pictures, plugins) or Glyph Browser (bookmarks), or both, and keeps the Glyph ID. Devices drop their copy on their next sync. No migration.
 - **Glyph ID pages**: the account hub is split into pages (Overview, Devices, Connected apps, Security, Apps & data, `#devices` etc.); Apps & data shows whether you are signed in to Glyph Music and Glyph Browser and lets you delete their data; the pages work on phones.
+- **Glyph Browser stays hidden until its release**: its page, links, downloads and catalog entry are in the site but only show with the Worker variable `SITE_BROWSER = "1"` (on for the test copy). On `glyph.my` there is no `browser.glyph.my` route, no Browser link and no Browser download yet, and `/browser` answers 404. No migration.
+- **Test copy (`debug.glyph.my`, `wrangler deploy --env debug`)**: its own Worker, database, KV and upload bucket; it only lets in Glyph test builds (they carry its access key, `GLYPH_SERVER_BEARER`) and has higher limits.
+- **`RATE_LIMIT_SCALE` (Worker variable, default 1)**: multiplies the fixed per-action account limits (sign-in, Jam, profile, ...), for test servers. No migration.
 - **Product & service catalog (`GET /v1/services`, `GET /v1/account/services`, `DELETE /v1/account/services/{id}`)**: lists first-party Glyph products (`music`, `browser`, `web`, `id`) and services (`plugins`, `jam`, `docs`, `errors`, `share`, `ai`) with canonical subdomain URLs on `*.glyph.my` and local paths on self-hosted servers.
 
 ### Changed
 
+- **Website in the app's look**: every page uses the app's font (Figtree, served at `/fonts/figtree.ttf`) and its filled icons, error pages show the status as a small pill instead of `[ 404 ]`, shared lists read "7 songs · 11:50", icon boxes are rounded squares, the ASCII background is blurred like in the app, and the landing page has new product pictures. No migration.
+- **One sitemap per host (`/sitemap.xml`)**: `glyph.my`, `music.glyph.my`, `browser.glyph.my` and `id.glyph.my` each list only their own pages, so no page is listed twice or under the wrong host; `llms.txt` is no longer in the sitemap. `api.glyph.my`, other `*.glyph.my` hosts that repeat glyph.my and the test copy (`*.debug.glyph.my`) block all crawlers in `robots.txt` and have no sitemap (404). Self-hosted servers list their own pages. No migration.
 - **`GET /admin/v1/jams` returns only `created_at` per room**: no code, host, members or track anymore. Older apps need the update to show this card. No migration.
 - **No template artist pictures**: `GET /v1/artist` and `POST /v1/artists/meta` skip YouTube's "no picture" avatars (a flat coloured square with one letter) and take the next real picture instead. No migration.
 - **Faster artist pages**: `GET /v1/artist` answers from the stored page at once; checking for new releases, indexing more albums and re-reading song ratings and similar-artist badges now run after the answer (Workers `waitUntil`, a Tokio task on self-hosted servers), and ratings/badges are re-read at most every 6 hours instead of on every request (~120 fewer cache reads per page view).
