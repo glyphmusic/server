@@ -60,6 +60,9 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
   // is about listening, so the field looks like it does while music plays.
   const level = 1, density = 0.83, threshold = 0.42, dotLevel = 0.32;
   const gctx = glowEl.getContext("2d"), actx = asciiEl.getContext("2d");
+  // ASCII glyphs go on their own layer so the blur is applied once per frame
+  // instead of once per tiny glyph pixel.
+  const layer = document.createElement("canvas"), lctx = layer.getContext("2d");
   const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   let W = 0, H = 0, dpr = 1, iw = 0, ih = 0, samples = [], img = null, t0 = performance.now();
 
@@ -68,6 +71,7 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
     iw = Math.max(2, Math.ceil(W / PITCH)); ih = Math.max(2, Math.ceil(H / PITCH));
     glowEl.width = iw; glowEl.height = ih;
     asciiEl.width = W * dpr; asciiEl.height = H * dpr;
+    layer.width = asciiEl.width; layer.height = asciiEl.height;
     img = gctx.createImageData(iw, ih);
     samples = new Array(iw * ih);
   }
@@ -93,12 +97,9 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
     }
     gctx.putImageData(img, 0, 0);
 
-    actx.clearRect(0, 0, asciiEl.width, asciiEl.height);
+    lctx.clearRect(0, 0, layer.width, layer.height);
     const p = dpr, sample = (lx, ly) => samples[Math.min(ih - 1, ly / PITCH | 0) * iw + Math.min(iw - 1, lx / PITCH | 0)];
     const cols = W / CW | 0, rows = (H / CH | 0) + 1;
-    // The app's background blur (bg_blur 40 % -> 16 px) on the ASCII layer;
-    // the titlebar dots below stay crisp.
-    actx.filter = `blur(${16 * dpr}px)`;
     for (let row = 0; row < rows; row++) {
       const ly = row * CH;
       if (ly < titlebarH || ly + CH > H) continue;
@@ -109,16 +110,21 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
         if (dv < threshold) continue;
         const idx = Math.min(RAMP_LEN - 1, Math.max(1, Math.round(Math.min(dv, 1) * (RAMP_LEN - 1))));
         const cc = lighten(c, 0.3);
-        actx.fillStyle = `rgba(${cc[0] * 255 | 0},${cc[1] * 255 | 0},${cc[2] * 255 | 0},${(0.16 + 0.16 * Math.min(dv, 1)) * level})`;
+        lctx.fillStyle = `rgba(${cc[0] * 255 | 0},${cc[1] * 255 | 0},${cc[2] * 255 | 0},${(0.16 + 0.16 * Math.min(dv, 1)) * level})`;
         const ox = Math.floor((lx + (CW - 5) / 2) * dpr), oy = Math.floor((ly + (CH - 7) / 2) * dpr);
         const g = FONT[idx];
         for (let ry = 0; ry < 7; ry++) {
           const bits = g[ry];
           if (!bits) continue;
-          for (let rx = 0; rx < 5; rx++) if (bits & (16 >> rx)) actx.fillRect(ox + rx * p, oy + ry * p, p, p);
+          for (let rx = 0; rx < 5; rx++) if (bits & (16 >> rx)) lctx.fillRect(ox + rx * p, oy + ry * p, p, p);
         }
       }
     }
+    // The app's background blur (bg_blur 40 % -> 16 px) on the ASCII layer;
+    // the titlebar dots below stay crisp.
+    actx.clearRect(0, 0, asciiEl.width, asciiEl.height);
+    actx.filter = `blur(${16 * dpr}px)`;
+    actx.drawImage(layer, 0, 0);
     // Titlebar dot grid: 2 px dots, 4 px pitch, glow colour along the top.
     actx.filter = "none";
     const floor = hex(0x0c1a6b), dotsY = titlebarH / 4 | 0, d = Math.max(1, Math.round(2 * dpr));
