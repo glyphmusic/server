@@ -782,8 +782,10 @@ mod tests {
         impl crate::Runtime for FastRt {
             fn now_ms(&self) -> u64 { 0 }
             async fn sleep(&self, ms: u64) {
-                // Let retry backoffs complete immediately while keeping timeouts pending.
-                if ms >= 3_000 { futures::future::pending::<()>().await; }
+                // Let retry backoffs (at most 1.6 s) complete immediately while
+                // keeping timeouts pending. The shortest one is Audius search
+                // with 2.5 s.
+                if ms >= 2_000 { futures::future::pending::<()>().await; }
             }
         }
         // Succeeds on attempt 4 of 5.

@@ -2157,7 +2157,8 @@ mod tests {
         impl crate::Runtime for FastRt {
             fn now_ms(&self) -> u64 { 0 }
             async fn sleep(&self, ms: u64) {
-                if ms >= 3_000 { futures::future::pending::<()>().await; }
+                // Keep timeouts pending; the shortest one is Audius search with 2.5 s.
+                if ms >= 2_000 { futures::future::pending::<()>().await; }
             }
         }
         let h = harness(Default::default());
