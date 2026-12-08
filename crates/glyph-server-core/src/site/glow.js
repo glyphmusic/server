@@ -96,6 +96,9 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
     actx.clearRect(0, 0, asciiEl.width, asciiEl.height);
     const p = dpr, sample = (lx, ly) => samples[Math.min(ih - 1, ly / PITCH | 0) * iw + Math.min(iw - 1, lx / PITCH | 0)];
     const cols = W / CW | 0, rows = (H / CH | 0) + 1;
+    // The app's background blur (bg_blur 40 % -> 16 px) on the ASCII layer;
+    // the titlebar dots below stay crisp.
+    actx.filter = `blur(${16 * dpr}px)`;
     for (let row = 0; row < rows; row++) {
       const ly = row * CH;
       if (ly < titlebarH || ly + CH > H) continue;
@@ -117,6 +120,7 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
       }
     }
     // Titlebar dot grid: 2 px dots, 4 px pitch, glow colour along the top.
+    actx.filter = "none";
     const floor = hex(0x0c1a6b), dotsY = titlebarH / 4 | 0, d = Math.max(1, Math.round(2 * dpr));
     for (let i = 0; i < W / 4; i++) {
       const lx = i * 4 + 1, [b, c] = sample(lx, 6), tint = lerp(floor, c, smooth(0, 0.6, b));

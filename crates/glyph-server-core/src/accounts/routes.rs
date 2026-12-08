@@ -26,8 +26,12 @@ impl Accounts {
             if m != Method::Get {
                 return Err(method());
             }
-            let _ = id;
-            return Ok(page());
+            // Official hosts show it on the Glyph ID host (older apps still open api.*).
+            if let Some(id_origin) = crate::site::id_origin(req).filter(|_| crate::site::site_host(req) != crate::site::SiteHost::Id) {
+                let q = req.query.get("action").filter(|a| a.bytes().all(|b| b.is_ascii_lowercase())).map(|a| format!("?action={a}")).unwrap_or_default();
+                return Ok(redirect(&format!("{id_origin}/account/login/{id}{q}"), "no-store"));
+            }
+            return Ok(page(req));
         }
         if let Some(hash_hex) = path.strip_prefix("/v1/covers/") {
             if m != Method::Get {
@@ -63,6 +67,38 @@ impl Accounts {
         }
         if path == "/v1/favicon" {
             return self.favicon(svc, req).await;
+        }
+        if path == "/v1/services" {
+            if m != Method::Get {
+                return Err(method());
+            }
+            // The test copy (debug.glyph.my) keeps local paths, so its links stay on the test hosts.
+            let official = !crate::site::is_debug_host(req)
+                && !self.origin.contains("debug.glyph.my")
+                && (crate::site::is_official_host(req) || self.origin.contains("glyph.my"));
+            return Ok(Response::json(200, &services::catalog_for(official)));
+        }
+        if path == "/v1/account/services" || path.starts_with("/v1/account/services/") {
+            let a = self.auth(svc, req).await?;
+            if path == "/v1/account/services" {
+                if m != Method::Get {
+                    return Err(method());
+                }
+                return Ok(Response::json(200, &self.service_sessions(&a.user.id, now).await?));
+            }
+            let sid = path.trim_start_matches("/v1/account/services/");
+            if sid.is_empty() || sid.contains('/') {
+                return Err(ApiErr::not_found("no such service"));
+            }
+            return match m {
+                Method::Delete => {
+                    if !self.revoke_service_session(&a.user.id, sid, now).await? {
+                        return Err(ApiErr::not_found("no such service"));
+                    }
+                    Ok(Response::json(200, &serde_json::json!({})))
+                }
+                _ => Err(method()),
+            };
         }
         if path == "/v1/profile" || path.starts_with("/v1/profile/") || path.starts_with("/v1/profiles/") {
             return self.profile_route(svc, req, path).await;
@@ -135,7 +171,7 @@ impl Accounts {
                 Ok(Response::json(
                     200,
                     &LoginStartResponse {
-                        url: format!("{}/account/login/{login_id}", self.origin.trim_end_matches('/')),
+                        url: format!("{}/account/login/{login_id}", crate::site::id_origin(req).unwrap_or_else(|| self.origin.trim_end_matches('/').to_string())),
                         login_id,
                         poll_secret,
                         user_code: login.user_code,
@@ -409,7 +445,7 @@ impl Accounts {
                 self.store.put_login(&login).await.map_err(store_err)?;
                 Ok(Response::json(
                     200,
-                    &LinkStartResponse { url: format!("{}/account/login/{login_id}", self.origin.trim_end_matches('/')), expires_in_s: LOGIN_TTL / SEC },
+                    &LinkStartResponse { url: format!("{}/account/login/{login_id}", crate::site::id_origin(req).unwrap_or_else(|| self.origin.trim_end_matches('/').to_string())), expires_in_s: LOGIN_TTL / SEC },
                 ))
             }
             ("/v1/account/login/password", Method::Post) | ("/v1/account/login/password_register", Method::Post) => {
@@ -574,6 +610,43 @@ impl Accounts {
                 let _ = self.store.delete_community_for_voter(&vh).await;
                 Ok(Response::json(200, &serde_json::json!({})))
             }
+            ("/v1/account/data", Method::Delete) => {
+                // Deletes the synced data of one Glyph app (or of all of them) and keeps
+                // the account. Tombstones go out, so every signed-in device drops its copy too.
+                let a = self.auth(svc, req).await?;
+                let r: DeleteDataRequest = json_body(req, 1024)?;
+                if r.confirm_handle.trim().trim_start_matches('@').to_ascii_lowercase() != a.user.handle {
+                    return Err(ApiErr::bad_request("confirm_handle does not match"));
+                }
+                let app = DataApp::parse(&r.app).ok_or_else(|| ApiErr::bad_request("app must be music, browser or all"))?;
+                let live = self.store.items_since(&a.user.id, 0, 1_000_000).await.map_err(store_err)?;
+                let tombs: Vec<Item> = live
+                    .into_iter()
+                    .filter(|i| !i.deleted && app.owns(&i.kind))
+                    .map(|i| Item {
+                        updated_at: now.max(i.updated_at + 1),
+                        device_id: a.device.id.clone(),
+                        value: None,
+                        deleted: true,
+                        ..i
+                    })
+                    .collect();
+                let mut deleted = 0u32;
+                for chunk in tombs.chunks(MAX_PUSH_ITEMS) {
+                    let (accepted, _) = self.store.push_items(&a.user.id, chunk).await.map_err(store_err)?;
+                    deleted += accepted.iter().filter(|ok| **ok).count() as u32;
+                }
+                if app.music() {
+                    if let Some(b) = &self.blobs {
+                        for dir in ["covers", "backgrounds", "plugins"] {
+                            b.delete_prefix(&format!("users/{}/{dir}/", a.user.id)).await.map_err(store_err)?;
+                        }
+                    }
+                    let _ = self.store.mcp_list(&super::plugins::plugin_scope(&a.user.id), "", now).await;
+                    let _ = self.store.mcp_list(&super::plugins::plugin_blob_scope(&a.user.id), "", now).await;
+                }
+                Ok(Response::json(200, &serde_json::json!({ "deleted": deleted })))
+            }
             ("/v1/devices", Method::Get) => {
                 let a = self.auth(svc, req).await?;
                 let devices = self.store.devices(&a.user.id).await.map_err(store_err)?;
@@ -673,7 +746,7 @@ impl Accounts {
                 r.headers.push(("content-disposition".into(), "attachment; filename=\"glyph-export.json\"".into()));
                 Ok(r)
             }
-            (p, _) if matches!(p, "/v1/account" | "/v1/devices" | "/v1/sync/push" | "/v1/sync/pull" | "/v1/sync/export" | "/v1/account/recovery_code")
+            (p, _) if matches!(p, "/v1/account" | "/v1/account/data" | "/v1/devices" | "/v1/sync/push" | "/v1/sync/pull" | "/v1/sync/export" | "/v1/account/recovery_code")
                 || p.starts_with("/v1/account/login/") || p.starts_with("/v1/account/passkey/") || p.starts_with("/v1/account/password") || p.starts_with("/v1/account/link/")
                 || p == "/v1/account/recover" || p == "/v1/account/token/refresh" =>
             {
@@ -816,4 +889,46 @@ impl Accounts {
 /// Space one account may use, in bytes (`account_max_mb`, decimal MB).
 pub(super) fn account_limit(svc: &Services) -> u64 {
     u64::from(svc.config.account_max_mb) * 1_000_000
+}
+
+#[derive(serde::Deserialize)]
+struct DeleteDataRequest {
+    app: String,
+    confirm_handle: String,
+}
+
+/// Which app's synced data `DELETE /v1/account/data` removes. Glyph Browser only
+/// syncs bookmarks; everything else (except the account's key ring) is Glyph Music.
+#[derive(Clone, Copy, PartialEq)]
+enum DataApp {
+    Music,
+    Browser,
+    All,
+}
+
+const BROWSER_KINDS: &[&str] = &["browser_bookmark"];
+
+impl DataApp {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "music" => Some(Self::Music),
+            "browser" => Some(Self::Browser),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+    fn music(self) -> bool {
+        self != Self::Browser
+    }
+    fn owns(self, kind: &str) -> bool {
+        if kind == glyph_protocol::sync_kind::KEYRING {
+            return false;
+        }
+        let browser = BROWSER_KINDS.contains(&kind);
+        match self {
+            Self::Music => !browser,
+            Self::Browser => browser,
+            Self::All => true,
+        }
+    }
 }

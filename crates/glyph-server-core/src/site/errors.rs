@@ -6,13 +6,13 @@
 //! on self-hosted servers and Cloudflare Workers alike.
 //!
 //! Endpoints (relative to `https://errors.glyph.my` or `/errors`):
-//! * `/` — interactive HTML directory (or Markdown/JSON via `Accept` header)
-//! * `/llms.txt` — concise llmstxt.org directory of areas, endpoints and MCP
-//! * `/llms-full.txt` — every error code in one clean Markdown document
-//! * `/errors.json`, `/search.json` — structured JSON catalog (CORS `*`)
-//! * `/gx-play-012`, `/gx-play-012.md`, `/gx-play-012.json` — single code view
-//! * `/area/play`, `/area/play.md`, `/area/play.json` — all codes in one area
-//! * `/mcp` (and `/errors/mcp`) — public Streamable HTTP MCP server (no auth)
+//! * `/` - interactive HTML directory (or Markdown/JSON via `Accept` header)
+//! * `/llms.txt` - concise llmstxt.org directory of areas, endpoints and MCP
+//! * `/llms-full.txt` - every error code in one clean Markdown document
+//! * `/errors.json`, `/search.json` - structured JSON catalog (CORS `*`)
+//! * `/gx-play-012`, `/gx-play-012.md`, `/gx-play-012.json` - single code view
+//! * `/area/play`, `/area/play.md`, `/area/play.json` - all codes in one area
+//! * `/mcp` (and `/errors/mcp`) - public Streamable HTTP MCP server (no auth)
 //!   with `lookup_error`, `search_errors`, and `list_error_areas`.
 
 use crate::server::{Body, Request, Response};
@@ -27,10 +27,10 @@ const MAX_LIMIT: usize = 25;
 
 const MCP_INSTRUCTIONS: &str = "Glyph error code directory (GX-AREA-NNN, e.g. GX-PLAY-012 or gx-sync-003). \
 When a user reports a Glyph error code, call lookup_error with the code. \
-When a user describes a symptom without a code, call search_errors with a few English keywords (and optional area like PLAY, SYNC, AUTH, JAM, IMP, UPD, PLG, SRV, MCP). \
-Use list_error_areas to browse the 21 areas or list every code in one area. Cite the code and its URL.";
+When a user describes a symptom without a code, call search_errors with a few English keywords (and optional area like PLAY, SYNC, AUTH, JAM, IMP, UPD, PLG, BRW, SRV, MCP). \
+Use list_error_areas to browse all areas or list every code in one area. Cite the code and its URL.";
 
-const ERRORS_CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const ERRORS_CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 fn host(req: &Request) -> String {
     req.header("host")
@@ -134,6 +134,7 @@ fn area_related_doc(area: Area) -> (&'static str, &'static str) {
         Area::Fs => ("using-glyph/local-files", "Local files"),
         Area::Mob => ("using-glyph/mobile", "Android app"),
         Area::Web => ("using-glyph/web-player", "Web player"),
+        Area::Brw => ("browser/troubleshooting", "Glyph Browser"),
         Area::Mcp => ("using-glyph/ai-assistants", "AI assistants (MCP)"),
         Area::Srv => ("help/server", "Your own server help"),
         Area::Cmp => ("self-hosting/companion", "YouTube companion"),
@@ -172,7 +173,7 @@ fn spec_markdown(spec: &ErrorSpec, origin: &str) -> String {
     format!(
         "# {code}{status}\n\n\
          **{title}**\n\n\
-         - **Area:** `{area}` — {area_name}\n\
+         - **Area:** `{area}` - {area_name}\n\
          - **What happened:** {what}\n\
          - **What you can do:** {todo}\n\
          - **When to open an issue:** {report}\n\
@@ -192,7 +193,7 @@ fn spec_markdown(spec: &ErrorSpec, origin: &str) -> String {
 
 fn area_markdown(area: Area, origin: &str) -> String {
     let mut out = format!(
-        "# {} — {}\n\n> {}\n\nSource: {}/area/{}.md\n",
+        "# {} - {}\n\n> {}\n\nSource: {}/area/{}.md\n",
         area.as_str(),
         area.name(),
         area.description(),
@@ -260,7 +261,7 @@ fn llms_txt(origin: &str) -> String {
         let count = CATALOG.iter().filter(|s| s.area == *area).count();
         let slug = area.as_str().to_ascii_lowercase();
         out.push_str(&format!(
-            "- [{id} — {name}]({origin}/area/{slug}.md) ({count} codes): {desc}\n",
+            "- [{id} - {name}]({origin}/area/{slug}.md) ({count} codes): {desc}\n",
             id = area.as_str(),
             name = area.name(),
             desc = area.description(),
@@ -346,12 +347,13 @@ fn render_shell(title: &str, desc: &str, base: &str, site: &str, docs: &str, md_
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>{title} — Glyph error codes</title>
+<title>{title} - Glyph error codes</title>
 <meta name="description" content="{desc}">
 <link rel="alternate" type="text/markdown" href="{md_href}">
 <link rel="alternate" type="application/json" href="{base}/errors.json">
 <link rel="help" type="text/markdown" href="{base}/llms.txt" title="llms.txt">
 <meta name="theme-color" content="#030303">
+<link rel="icon" type="image/svg+xml" href="/favicon-music.svg">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -367,7 +369,7 @@ fn render_shell(title: &str, desc: &str, base: &str, site: &str, docs: &str, md_
 <div class="win">
 <aside class="nav" id="menu" aria-label="Error areas">
   <div class="mhead"><!--MBACK--><h2>Error codes</h2><span class="sp"></span></div>
-  <label class="search"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><path d="M20.5 20.5l-4.2-4.2"/></svg><input id="err-q" type="search" placeholder="Filter code or text" aria-label="Filter error codes" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
+  <label class="search"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm1.4 3.1a.95.95 0 0 0-.3 1.88 2.65 2.65 0 0 1 1.92 1.92.95.95 0 1 0 1.84-.48 4.55 4.55 0 0 0-3.3-3.3.95.95 0 0 0-.16-.02Z"/><path stroke-width="2.6" d="M15.6 15.6L20.5 20.5"/></svg><input id="err-q" type="search" placeholder="Filter code or text" aria-label="Filter error codes" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
   <div class="list">{nav}</div>
   <!--MSITE-->
 </aside>
@@ -430,7 +432,7 @@ fn render_shell(title: &str, desc: &str, base: &str, site: &str, docs: &str, md_
         base = escape(base),
         docs = escape(docs),
     );
-    crate::site::panel_page(&raw, "docs", site, docs).replace("/*GLOW*/", crate::share::GLOW_JS)
+    crate::site::panel_page(&raw, "errors", site, docs).replace("/*GLOW*/", crate::share::GLOW_JS)
 }
 
 fn render_nav(base: &str, active_area: Option<Area>) -> String {
@@ -483,14 +485,14 @@ fn render_card(spec: &ErrorSpec, base: &str) -> String {
 fn render_directory_html(base: &str, site: &str, docs: &str, origin: &str, filter_area: Option<Area>) -> String {
     let (title, lead, md_href) = match filter_area {
         Some(a) => (
-            format!("{} — {}", a.as_str(), a.name()),
+            format!("{} - {}", a.as_str(), a.name()),
             a.description().to_string(),
             format!("{base}/area/{}.md", a.as_str().to_ascii_lowercase()),
         ),
         None => (
             "Error codes".to_string(),
             format!(
-                "All {} Glyph error codes across {} areas — readable by humans and AI agents via Markdown, JSON, llms.txt, and MCP.",
+                "All {} Glyph error codes across {} areas: readable by humans and AI agents via Markdown, JSON, llms.txt, and MCP.",
                 CATALOG.len(),
                 Area::ALL.len()
             ),
@@ -523,7 +525,7 @@ fn render_directory_html(base: &str, site: &str, docs: &str, origin: &str, filte
         let (doc_path, doc_title) = area_related_doc(area);
         body.push_str(&format!(
             r#"<section class="egroup" id="area-{slug}">
-  <div class="area-hd"><h2>{id} — {name}</h2><span class="am"><a href="{docs}/{doc_path}">{doc_title}</a> · <a href="{base}/area/{slug}.md">.md</a> · <a href="{base}/area/{slug}.json">.json</a></span></div>
+  <div class="area-hd"><h2>{id} - {name}</h2><span class="am"><a href="{docs}/{doc_path}">{doc_title}</a> · <a href="{base}/area/{slug}.md">.md</a> · <a href="{base}/area/{slug}.json">.json</a></span></div>
   <p class="area-desc">{desc}</p>
   <div class="cards">"#,
             id = area.as_str(),
@@ -545,7 +547,7 @@ fn render_single_html(spec: &ErrorSpec, base: &str, site: &str, docs: &str, orig
     let area_slug = spec.area.as_str().to_ascii_lowercase();
     let (doc_path, doc_title) = area_related_doc(spec.area);
     let body = format!(
-        r#"<a class="back" href="{base}/area/{area_slug}">← {area_id} — {area_name}</a>
+        r#"<a class="back" href="{base}/area/{area_slug}">← {area_id} - {area_name}</a>
 <h1><span>{code}</span></h1>
 <p class="lead">{title}</p>
 <div class="agent-bar">
@@ -565,7 +567,7 @@ fn render_single_html(spec: &ErrorSpec, base: &str, site: &str, docs: &str, orig
         card = render_card(spec, base),
     );
     render_shell(
-        &format!("{} — {}", spec.code, spec.title),
+        &format!("{} - {}", spec.code, spec.title),
         spec.what_happened,
         base,
         site,
@@ -588,7 +590,7 @@ pub fn handle(req: &Request) -> Response {
         return Response::error(crate::error::ApiErr::new(405, "method_not_allowed", "wrong HTTP method for this endpoint"));
     }
     let rest = if errors_host { path } else { path.strip_prefix("/errors").unwrap_or("") };
-    if !errors_host && host(req) == "glyph.my" {
+    if !errors_host && crate::site::is_official_host(req) {
         return redirect(&format!("{ERRORS_ORIGIN}{rest}"), 301);
     }
     let base = if errors_host { "" } else { "/errors" };
@@ -708,7 +710,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Keywords or symptom in English, or a partial code." },
-                    "area": { "type": "string", "description": "Optional area filter (PLAY, SRC, SRCH, LIB, IMP, SYNC, AUTH, JAM, DEV, DL, UPD, PLG, NET, CFG, FS, MOB, WEB, MCP, SRV, CMP, RDLP)." },
+                    "area": { "type": "string", "description": "Optional area filter (PLAY, SRC, SRCH, LIB, IMP, SYNC, AUTH, JAM, DEV, DL, UPD, PLG, NET, CFG, FS, MOB, WEB, BRW, MCP, SRV, CMP, RDLP)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Maximum number of codes to return (default 8)." }
                 },
                 "required": ["query"]
@@ -718,7 +720,7 @@ pub fn mcp_tools() -> Vec<Value> {
         json!({
             "name": "list_error_areas",
             "title": "List Glyph error code areas",
-            "description": "List all 21 Glyph error areas with counts, or pass `area` (e.g. \"PLAY\") to list every error code in that area.",
+            "description": format!("List all {} Glyph error areas with counts, or pass `area` (e.g. \"PLAY\") to list every error code in that area.", Area::ALL.len()),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -869,7 +871,7 @@ fn tool_search(origin: &str, args: &Value) -> Value {
     for (_, spec) in &scored {
         let lower = display_code(spec.code);
         md.push_str(&format!(
-            "- **{}** (`{}`): {} — {} ({}/{})\n",
+            "- **{}** (`{}`): {} - {} ({}/{})\n",
             spec.code, lower, spec.title, spec.what_happened, origin, lower
         ));
         out_json.push(spec_json(spec, origin));
@@ -880,7 +882,7 @@ fn tool_search(origin: &str, args: &Value) -> Value {
 fn tool_list_areas(origin: &str, args: &Value) -> Value {
     if let Some(raw_area) = args.get("area").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         let Some(area) = Area::from_code_str(&raw_area.to_ascii_uppercase()) else {
-            return text_err("Unknown `area`. Omit `area` to list all 21 valid areas.");
+            return text_err(&format!("Unknown `area`. Omit `area` to list all {} valid areas.", Area::ALL.len()));
         };
         let codes: Vec<Value> = CATALOG.iter().filter(|s| s.area == area).map(|s| spec_json(s, origin)).collect();
         return text_ok(
@@ -894,7 +896,7 @@ fn tool_list_areas(origin: &str, args: &Value) -> Value {
         let count = CATALOG.iter().filter(|s| s.area == *area).count();
         let slug = area.as_str().to_ascii_lowercase();
         md.push_str(&format!(
-            "- **{}** — {} ({} codes): {} ({}/area/{}.md)\n",
+            "- **{}** - {} ({} codes): {} ({}/area/{}.md)\n",
             area.as_str(), area.name(), count, area.description(), origin, slug
         ));
         areas_json.push(json!({
@@ -1045,5 +1047,29 @@ mod tests {
         let sv: Value = serde_json::from_slice(search_res.bytes().unwrap()).unwrap();
         assert_eq!(sv["result"]["isError"], false);
         assert!(sv["result"]["structuredContent"]["results"].as_array().unwrap().iter().any(|r| r["code"] == "GX-UPD-008"));
+
+        let brw_res = handle_mcp(&post(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_error_areas","arguments":{"area":"BRW"}}})));
+        let bv: Value = serde_json::from_slice(brw_res.bytes().unwrap()).unwrap();
+        assert_eq!(bv["result"]["isError"], false);
+        assert_eq!(bv["result"]["structuredContent"]["area"], "BRW");
+        assert!(bv["result"]["structuredContent"]["codes"].as_array().unwrap().len() >= 6);
+    }
+
+    #[test]
+    fn apex_errors_redirects_while_localhost_serves_and_brw_links_docs() {
+        let r_redir = handle(&get("glyph.my", "/errors", None));
+        assert_eq!(r_redir.status, 301);
+        assert!(r_redir.headers.iter().any(|(k, v)| k == "location" && v == "https://errors.glyph.my"));
+
+        let r_redir_code = handle(&get("glyph.my", "/errors/gx-brw-001", None));
+        assert_eq!(r_redir_code.status, 301);
+        assert!(r_redir_code.headers.iter().any(|(k, v)| k == "location" && v == "https://errors.glyph.my/gx-brw-001"));
+
+        let r_local = handle(&get("localhost:8080", "/errors/gx-brw-003.json", None));
+        assert_eq!(r_local.status, 200);
+        let v: Value = serde_json::from_slice(r_local.bytes().unwrap()).unwrap();
+        assert_eq!(v["code"], "GX-BRW-003");
+        assert_eq!(v["area"], "BRW");
+        assert_eq!(v["related_doc_url"], "https://docs.glyph.my/browser/troubleshooting");
     }
 }

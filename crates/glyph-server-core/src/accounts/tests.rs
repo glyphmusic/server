@@ -55,6 +55,36 @@ fn stale_playlist_writes_cannot_overwrite_a_newer_membership_version() {
 }
 
 #[test]
+fn deleting_one_apps_data_keeps_the_other_app_and_the_account() {
+    let t = setup();
+    let (owner, _, _) = sign_up(&t, "data_owner");
+    let items = serde_json::json!({"items":[
+        {"kind":"playlist","key":"p1","value":{"name":"Mix","tracks":[]},"deleted":false,"updated_at":1,"rev":0},
+        {"kind":"liked","key":"s1","value":{"title":"Song"},"deleted":false,"updated_at":1,"rev":0},
+        {"kind":"browser_bookmark","key":"https://example.com","value":{"url":"https://example.com","title":"Ex"},"deleted":false,"updated_at":1,"rev":0},
+        {"kind":"keyring","key":"k","value":{"x":1},"deleted":false,"updated_at":1,"rev":0}
+    ]});
+    assert_eq!(call(&t, Method::Post, "/v1/sync/push", items, Some(&owner.access_token)).1["accepted"], 4);
+    t.blobs.objects.lock().unwrap().insert(format!("users/{}/covers/x", owner.account.id), (vec![1], "image/png".into()));
+    let live = |t: &T| -> Vec<String> {
+        let (_, v) = call(t, Method::Get, "/v1/sync/export", serde_json::Value::Null, Some(&owner.access_token));
+        let mut k: Vec<String> = v["items"].as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap().to_string()).collect();
+        k.sort();
+        k
+    };
+    let wrong = call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"music","confirm_handle":"someone"}), Some(&owner.access_token));
+    assert_eq!(wrong.0, 400);
+    let (s, v) = call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"music","confirm_handle":"@data_owner"}), Some(&owner.access_token));
+    assert_eq!((s, v["deleted"].as_u64()), (200, Some(2)));
+    assert_eq!(live(&t), vec!["browser_bookmark", "keyring"]);
+    assert!(!t.blobs.objects.lock().unwrap().keys().any(|k| k.starts_with(&format!("users/{}/covers/", owner.account.id))));
+    let (s, _) = call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"browser","confirm_handle":"data_owner"}), Some(&owner.access_token));
+    assert_eq!(s, 200);
+    assert_eq!(live(&t), vec!["keyring"]);
+    assert_eq!(call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&owner.access_token)).0, 200);
+}
+
+#[test]
 fn encrypted_playlists_get_the_same_revision_check() {
     let t = setup();
     let (owner, _, _) = sign_up(&t, "e2e_cas");
@@ -205,6 +235,24 @@ fn youtube_account_switch_keeps_youtube_media_for_accounts() {
     });
     t.s.update_config(|c| c.youtube_require_account = false);
     assert!(!block_on(t.s.admit(&req("/v1/audio/youtube/abcdefghijk",None),true)).unwrap());
+}
+
+#[test]
+fn companion_block_stops_youtube_streams_of_one_account() {
+    let t = setup();
+    t.s.update_config(|c| { c.rate_limit_per_min = 1000; c.proxy_audio = true; });
+    let (session, _, _) = sign_up(&t, "yt_blocked");
+    let accounts = t.s.accounts.as_ref().unwrap();
+    let set = |blocked| block_on(accounts.admin_set_companion("yt_blocked", blocked, &Default::default(), t.h.rt.now_ms())).unwrap();
+    let admit = |path: &str| block_on(t.s.admit(&Request::new(Method::Get, path,
+        vec![("authorization".into(), format!("Bearer {}", session.access_token))], vec![], Some("yt-block".into())), true));
+    assert!(set(true).companion_blocked);
+    for path in ["/v1/audio/youtube/abcdefghijk", "/v1/download/youtube/abcdefghijk", "/v1/video/youtube/abcdefghijk"] {
+        assert_eq!(admit(path).unwrap_err().body.code, "companion_blocked", "{path}");
+    }
+    assert!(admit("/v1/audio/audius/abc123").is_ok());
+    assert!(!set(false).companion_blocked);
+    assert!(admit("/v1/audio/youtube/abcdefghijk").is_ok());
 }
 
 #[test]
@@ -1800,6 +1848,99 @@ fn mcp_sessions_claim_rename_and_revoke() {
     assert_eq!(st, 200);
     let (st, _) = call(&t, Method::Post, "/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}), Some(&manual_token));
     assert_eq!(st, 401);
+}
+
+#[test]
+fn glyph_id_identity_scope_and_service_list() {
+    crate::site::set_browser_public(true); // the catalog lists Glyph Browser only while it is shown
+    let t = setup();
+    let (s, _, _) = sign_up(&t, "glyphid");
+
+    // The public catalog names the first-party products and services.
+    let (st, catalog) = call(&t, Method::Get, "/v1/services", serde_json::Value::Null, None);
+    assert_eq!(st, 200, "{catalog}");
+    let names: Vec<&str> = catalog["services"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+    assert!(names.contains(&"music") && names.contains(&"browser") && names.contains(&"web") && names.contains(&"id") && names.contains(&"ai"), "{catalog}");
+    assert!(catalog["services"].as_array().unwrap().iter().any(|s| s["id"] == "browser" && s["kind"] == "product"));
+    assert!(catalog["scopes"].as_array().unwrap().iter().any(|s| s["id"] == "identity"));
+
+    // A third-party app registers for the identity scope only.
+    let (st, reg) = call(
+        &t,
+        Method::Post,
+        "/oauth/register",
+        serde_json::json!({"client_name": "Example App", "redirect_uris": ["https://example.app/cb"], "scope": "identity"}),
+        None,
+    );
+    assert_eq!((st, reg["scope"].as_str()), (201, Some("identity")), "{reg}");
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let verifier = "glyph-id-verifier-1234567890-abcdef";
+    let challenge = b64(&Sha256::digest(verifier.as_bytes()));
+    let auth_url = format!(
+        "/oauth/authorize?client_id={client_id}&redirect_uri=https%3A%2F%2Fexample.app%2Fcb&response_type=code&code_challenge={challenge}&code_challenge_method=S256&scope=identity"
+    );
+    let auth_res = block_on(t.s.handle(Request::new(Method::Get, &auth_url, vec![("host".into(), "api.glyph.my".into())], vec![], Some("1.2.3.4".into()))));
+    assert_eq!(auth_res.status, 200);
+    let html = String::from_utf8(auth_res.bytes().unwrap_or_default().to_vec()).unwrap();
+    assert!(html.contains("Your Glyph ID"), "permission page must explain the scope");
+    assert!(html.contains("https://id.glyph.my/#oauth="), "authorize page must offer Approve in Glyph ID");
+    assert!(html.contains("#mcp-connect="), "authorize page must keep backwards-compatible Glyph Web link");
+    let (st_oidc, oidc) = call(&t, Method::Get, "/.well-known/openid-configuration", serde_json::Value::Null, None);
+    assert_eq!(st_oidc, 200, "{oidc}");
+    assert!(oidc["authorization_endpoint"].as_str().unwrap_or("").ends_with("/oauth/authorize"));
+    assert!(oidc["userinfo_endpoint"].as_str().unwrap_or("").ends_with("/oauth/userinfo"));
+    let docs_oauth = block_on(t.s.handle(Request::new(Method::Get, "/.well-known/oauth-protected-resource", vec![("host".into(), "docs.glyph.my".into())], vec![], Some("1.2.3.4".into()))));
+    assert_ne!(docs_oauth.status, 200, "public docs MCP host must not advertise account OAuth");
+    let marker = "#oauth=";
+    let at = html.find(marker).expect("missing approval link") + marker.len();
+    let auth_id: String = html[at..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let (st, approval) = call(&t, Method::Post, "/v1/mcp/oauth/claim", serde_json::json!({"id": auth_id}), Some(&s.access_token));
+    assert_eq!((st, approval["client"].as_str()), (200, Some("Example App")));
+    assert_eq!(approval["scopes"], serde_json::json!(["identity"]));
+    assert_eq!(call(&t, Method::Post, "/v1/mcp/approve", serde_json::json!({"id": auth_id, "allow": true}), Some(&s.access_token)).0, 200);
+    let (_, polled) = call(&t, Method::Get, &format!("/oauth/authorize/poll?id={auth_id}"), serde_json::Value::Null, None);
+    let redir = url::Url::parse(polled["redirect"].as_str().unwrap()).unwrap();
+    let code = redir.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("code", &code)
+        .append_pair("redirect_uri", "https://example.app/cb")
+        .append_pair("client_id", &client_id)
+        .append_pair("code_verifier", verifier)
+        .finish()
+        .into_bytes();
+    let tok_res = block_on(t.s.handle(Request::new(Method::Post, "/oauth/token", vec![], form_body, Some("1.2.3.4".into()))));
+    assert_eq!(tok_res.status, 200);
+    let tok: serde_json::Value = serde_json::from_slice(tok_res.bytes().unwrap_or_default()).unwrap();
+    assert_eq!(tok["scope"].as_str(), Some("identity"));
+    let access = tok["access_token"].as_str().unwrap().to_string();
+
+    // userinfo identifies the account without revealing the account id.
+    let (st, me) = call(&t, Method::Get, "/oauth/userinfo", serde_json::Value::Null, Some(&access));
+    assert_eq!(st, 200, "{me}");
+    assert_eq!(me["preferred_username"].as_str(), Some("glyphid"));
+    assert_eq!(me["scope"].as_str(), Some("identity"));
+    let sub = me["sub"].as_str().unwrap();
+    assert_eq!(sub.len(), 64);
+    assert!(!sub.contains(&s.account.id), "the subject must not expose the account id");
+
+    // identity alone cannot drive the AI relay.
+    assert_eq!(call(&t, Method::Post, "/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}), Some(&access)).0, 401);
+
+    // The account page lists the grant with its scope.
+    let (st, list) = call(&t, Method::Get, "/v1/account/services", serde_json::Value::Null, Some(&s.access_token));
+    assert_eq!(st, 200, "{list}");
+    let row = list.as_array().unwrap().iter().find(|x| x["client_id"] == client_id).expect("grant missing");
+    assert_eq!(row["scopes"][0], "identity");
+    let sid = row["id"].as_str().unwrap().to_string();
+
+    // Revoking the grant kills the token and clears the row.
+    let revoke = url::form_urlencoded::Serializer::new(String::new()).append_pair("token", &access).finish().into_bytes();
+    let rev = block_on(t.s.handle(Request::new(Method::Post, "/oauth/revoke", vec![], revoke, Some("1.2.3.4".into()))));
+    assert_eq!(rev.status, 200);
+    assert_eq!(call(&t, Method::Get, "/oauth/userinfo", serde_json::Value::Null, Some(&access)).0, 401);
+    let (_, list) = call(&t, Method::Get, "/v1/account/services", serde_json::Value::Null, Some(&s.access_token));
+    assert!(!list.as_array().unwrap().iter().any(|x| x["id"] == sid.as_str()), "{list}");
 }
 
 #[test]

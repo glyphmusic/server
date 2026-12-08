@@ -159,6 +159,37 @@ Full design: `docs/ACCOUNTS.md` in the app repository.
 * **Sync**: last writer wins per item, deletions are tombstones kept for 180
   days.
 
+### Glyph ID
+
+The same account is the **Glyph ID**. `/id` (on `SHARE_ORIGIN`, normally
+`glyph.my`) shows the profile, every signed-in device, connected apps, storage
+use and the sync state. Signing in there uses the normal pairing code: the page
+shows a code, a device that is already signed in approves it under
+**Settings › Account → Add a device**, and the browser receives a normal device
+session. The page shares that session with `/web`, so the web player and the ID
+page stay in step.
+
+Other apps can sign in with Glyph through OAuth 2.1 and S256 PKCE:
+
+```text
+GET  /.well-known/oauth-authorization-server
+POST /oauth/register          client_name, redirect_uris, scope
+GET  /oauth/authorize         consent page
+POST /oauth/token             authorization_code / refresh_token
+GET  /oauth/userinfo          Bearer, scope identity
+POST /oauth/revoke
+```
+
+Requests are approved in Glyph with the same code flow as AI assistants, and
+each grant can be revoked on `/id`. Scopes are `identity` and `mcp` for now;
+`glyph` still means `mcp`. The OAuth issuer and approval routes keep working
+when `mcp_relay` is off; the MCP control routes do not. `/v1/services` lists the
+first-party services, defined in
+`crates/glyph-server-core/src/accounts/services.rs`.
+
+The Glyph ID feature needs no migration. Accounts still need the Worker with
+D1; a native server has no account backend and the page cannot sign in.
+
 ## 6. Admin CLI and the device limit
 
 The admin API (`/admin/v1/*`) is off until you set an admin password hash:
@@ -259,6 +290,12 @@ taste profile is in it, and the app can import it again under Settings ->
 Playback -> Taste file) and
 delete their account (Settings -> Account), which removes all rows and their R2 folder
 at once.
+
+The Glyph ID page reads the same account data (handle, joined date, avatar,
+devices with their approximate region and last-seen time, connected app names
+and scopes, storage bytes). It keeps the device tokens in the browser's
+`localStorage`, like `/web`; the server does not set an extra cookie. Signing
+out a device or revoking a grant deletes the token hashes on the server.
 
 If you open your instance to other people, you are the operator of their
 personal data: depending on your country you may need a privacy notice and an

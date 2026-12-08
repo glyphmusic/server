@@ -85,16 +85,24 @@ pub async fn serve(svc: &Services, req: &Request, data_saver: bool) -> Result<Re
     if let Some(bytes) = svc.cache.get(&key).await {
         return Ok(picture(bytes, &source, album.as_deref()));
     }
-    let original = fetch(svc, &source).await?;
-    let made = make_sizes(&original).ok_or_else(|| ApiErr::new(502, "bad_upstream", "cover could not be read"))?;
-    let mut wanted = None;
-    for (s, bytes) in made {
-        if s == size {
-            wanted = Some(bytes.clone());
-        }
-        svc.cache.put(&cache_key(&source, s), bytes, KEEP_S).await;
-    }
-    let bytes = wanted.ok_or_else(|| ApiErr::new(502, "bad_upstream", "cover could not be read"))?;
+    // Only the asked size is made, from the CDN's own copy of about that size
+    // when it has one: a list row needs a ~15 KB file, not the 1000 px original.
+    let sized = match size {
+        Size::Low => glyph_protocol::images::low_quality_url(&source),
+        Size::Medium => glyph_protocol::images::medium_quality_url(&source),
+        Size::High => source.clone(),
+    };
+    let original = match (sized != source).then_some(&sized) {
+        Some(u) => match fetch(svc, u).await {
+            Ok(b) => b,
+            Err(_) => fetch(svc, &source).await?,
+        },
+        None => fetch(svc, &source).await?,
+    };
+    let bytes = make_size(&original, size).ok_or_else(|| ApiErr::new(502, "bad_upstream", "cover could not be read"))?;
+    // Kept for every later ask; stored after the answer went out.
+    let (cache, kept) = (svc.cache.clone(), bytes.clone());
+    svc.rt.defer(Box::pin(async move { cache.put(&key, kept, KEEP_S).await })).await;
     Ok(picture(bytes, &source, album.as_deref()))
 }
 
@@ -110,8 +118,24 @@ async fn fetch(svc: &Services, url: &str) -> Result<Vec<u8>, ApiErr> {
     Ok(resp.body)
 }
 
-/// The three sizes as JPEG. A source smaller than a size is not made bigger.
-pub fn make_sizes(bytes: &[u8]) -> Option<Vec<(Size, Vec<u8>)>> {
+/// One size as JPEG. A source smaller than the size is not made bigger.
+pub fn make_size(bytes: &[u8], size: Size) -> Option<Vec<u8>> {
+    let base = decode(bytes)?;
+    let px = size.px();
+    let base = if base.width().max(base.height()) > px { base.thumbnail(px, px) } else { base };
+    to_jpeg(&base, size)
+}
+
+fn to_jpeg(img: &::image::DynamicImage, size: Size) -> Option<Vec<u8>> {
+    let rgb = img.to_rgb8();
+    let mut jpeg = Vec::new();
+    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, size.quality())
+        .encode(&rgb, rgb.width(), rgb.height(), ::image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(jpeg)
+}
+
+fn decode(bytes: &[u8]) -> Option<::image::DynamicImage> {
     let mut reader = ::image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     if !matches!(
         reader.format(),
@@ -124,21 +148,20 @@ pub fn make_sizes(bytes: &[u8]) -> Option<Vec<(Size, Vec<u8>)>> {
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
     reader.limits(limits);
-    let decoded = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+/// The three sizes as JPEG. A source smaller than a size is not made bigger.
+pub fn make_sizes(bytes: &[u8]) -> Option<Vec<(Size, Vec<u8>)>> {
     // Biggest first, each smaller one from the one before (less work).
     let mut out = Vec::with_capacity(3);
-    let mut base = decoded;
+    let mut base = decode(bytes)?;
     for size in Size::ALL.iter().rev().copied() {
         let px = size.px();
         if base.width().max(base.height()) > px {
             base = base.thumbnail(px, px);
         }
-        let rgb = base.to_rgb8();
-        let mut jpeg = Vec::new();
-        ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, size.quality())
-            .encode(&rgb, rgb.width(), rgb.height(), ::image::ExtendedColorType::Rgb8)
-            .ok()?;
-        out.push((size, jpeg));
+        out.push((size, to_jpeg(&base, size)?));
     }
     Some(out)
 }
@@ -187,6 +210,15 @@ mod tests {
         let made = make_sizes(&jpeg(300, 300)).unwrap();
         let high = made.iter().find(|(s, _)| *s == Size::High).unwrap();
         assert_eq!(::image::load_from_memory(&high.1).unwrap().width(), 300);
+    }
+
+    #[test]
+    fn makes_one_size() {
+        let low = make_size(&jpeg(1400, 900), Size::Low).unwrap();
+        let img = ::image::load_from_memory(&low).unwrap();
+        assert_eq!((img.width(), img.height()), (200, 129));
+        let small = make_size(&jpeg(120, 120), Size::Medium).unwrap();
+        assert_eq!(::image::load_from_memory(&small).unwrap().width(), 120);
     }
 
     #[test]

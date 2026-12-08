@@ -196,7 +196,19 @@ pub trait RateLimiter: MaybeSendSync {
 pub trait Runtime: MaybeSendSync {
     fn now_ms(&self) -> u64;
     async fn sleep(&self, ms: u64);
+    /// Runs `work` after the answer went out where the platform allows it
+    /// (Workers `waitUntil`, a Tokio task); otherwise right away.
+    async fn defer(&self, work: Deferred) {
+        work.await;
+    }
 }
+
+/// Work for [`Runtime::defer`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type Deferred = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+/// Work for [`Runtime::defer`].
+#[cfg(target_arch = "wasm32")]
+pub type Deferred = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>;
 
 /// Why a helper program could not be run. Display strings are safe to send
 /// to clients.

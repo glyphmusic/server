@@ -22,7 +22,7 @@ const MAX_RESULTS: usize = 10;
 const PER_PAGE: usize = 3;
 const SNIPPET: usize = 260;
 
-const INSTRUCTIONS: &str = "Glyph's documentation and error code directory: how to use the Glyph desktop app (search, library, local files, downloads, sound and equalizer, Now Playing, keyboard shortcuts, settings, accounts, devices, plugins), how to self-host the server, the CLI and the API, how to write plugins, and every GX-AREA-NNN error code. For a how-to question call search_docs with a few English keywords, then read_doc on the best result before you answer. When a user gives an error code like GX-PLAY-012 or gx-sync-003, call lookup_error directly (or search_errors for symptoms). Settings paths are written like Settings › Playback › Player. Cite the page address.";
+const INSTRUCTIONS: &str = "Glyph's documentation and error code directory: how to use Glyph Music (search, library, local files, downloads, sound and equalizer, Now Playing, keyboard shortcuts, settings, plugins), Glyph Browser (start page, glyph://settings, bookmark sync, Glyph Music handoff), Glyph ID (id.glyph.my, devices, passkeys, connected apps, sync), how to self-host the server, the CLI and the API, how to write plugins, and every GX-AREA-NNN error code (also on errors.glyph.my). For a how-to question call search_docs with a few English keywords, then read_doc on the best result before you answer. When a user gives an error code like GX-PLAY-012 or gx-brw-001, call lookup_error directly (or search_errors for symptoms). Settings paths are written like Settings › Playback › Player. Cite the page address.";
 
 /// The MCP endpoint of the docs.
 pub fn owns(req: &Request) -> bool {

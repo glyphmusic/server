@@ -31,13 +31,13 @@ const MAX_FILE: usize = 512 * 1024;
 const HINTS: &[&str] = &["info", "success", "warning", "danger"];
 
 /// Images may come from anywhere over HTTPS (relative ones from GitHub).
-const DOCS_CSP: &str = "default-src 'none'; img-src 'self' data: https:; manifest-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const DOCS_CSP: &str = "default-src 'none'; img-src 'self' data: https:; manifest-src 'self'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 fn host(req: &Request) -> String {
     req.header("host").unwrap_or("").split(':').next().unwrap_or("").trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn is_docs_host(req: &Request) -> bool {
+pub(crate) fn is_docs_host(req: &Request) -> bool {
     host(req).starts_with("docs.")
 }
 
@@ -78,7 +78,7 @@ pub async fn handle(svc: &Services, req: &Request) -> Response {
         return Response::error(crate::error::ApiErr::new(405, "method_not_allowed", "wrong HTTP method for this endpoint"));
     }
     let rest = if docs_host { path } else { path.strip_prefix("/docs").unwrap_or("") };
-    if !docs_host && host(req) == "glyph.my" {
+    if !docs_host && crate::site::is_official_host(req) {
         return redirect(&format!("{DOCS_ORIGIN}{rest}"), 301);
     }
     if docs_host && path == "/robots.txt" {

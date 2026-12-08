@@ -23,6 +23,9 @@ impl Runtime for TokioRuntime {
     async fn sleep(&self, ms: u64) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
+    async fn defer(&self, work: glyph_server_core::Deferred) {
+        tokio::spawn(work);
+    }
 }
 
 pub struct ReqwestClient {

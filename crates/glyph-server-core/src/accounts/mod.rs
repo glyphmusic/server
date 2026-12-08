@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod plugins;
 pub mod profile;
 pub mod playback;
+pub mod services;
 pub mod store;
 pub mod webauthn;
 
@@ -37,6 +38,8 @@ mod routes;
 mod sharing;
 use webauthn::{b64, unb64, Expect};
 
+/// Store scope: accounts an admin blocked from the companion.
+const COMPANION_BLOCKED: &str = "_companion_block";
 const SEC: u64 = 1000;
 const MIN: u64 = 60 * SEC;
 const DAY: u64 = 24 * 60 * MIN;
@@ -116,7 +119,7 @@ pub fn owns(path: &str) -> bool {
     mcp::owns(path)
         || plugins::owns(path)
         || jam::owns(path)
-        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon"]
+        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon", "/v1/services"]
             .iter()
             .any(|p| path == p.trim_end_matches('/') || path.starts_with(&format!("{}/", p.trim_end_matches('/'))))
 }
@@ -446,6 +449,7 @@ impl Accounts {
     }
 
     async fn limit(&self, svc: &Services, key: &str, n: u32, window_s: u64) -> Result<(), ApiErr> {
+        let n = n.saturating_mul(svc.config.limit_scale.max(1));
         match svc.limiter.check(key, n, window_s).await {
             RateDecision::Allowed => Ok(()),
             RateDecision::Limited { retry_after_s } => Err(ApiErr::rate_limited(retry_after_s)),
@@ -675,22 +679,11 @@ fn method() -> ApiErr {
     ApiErr::new(405, "method_not_allowed", "wrong HTTP method for this endpoint")
 }
 
-fn page() -> Response {
-    Response {
-        status: 200,
-        headers: vec![
-            ("content-type".into(), "text/html; charset=utf-8".into()),
-            ("cache-control".into(), "no-store".into()),
-            ("x-content-type-options".into(), "nosniff".into()),
-            ("x-frame-options".into(), "DENY".into()),
-            ("referrer-policy".into(), "no-referrer".into()),
-            (
-                "content-security-policy".into(),
-                "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".into(),
-            ),
-        ],
-        body: Body::Bytes(include_str!("page.html").as_bytes().to_vec()),
-    }
+/// Only same-origin requests plus the Argon2 module (cdn.jsdelivr.net) and fonts.
+const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+fn page(req: &Request) -> Response {
+    crate::site::render_login(req, include_str!("page.html"), PAGE_CSP)
 }
 
 /// Highest device limit an operator can set.
@@ -783,6 +776,7 @@ impl Accounts {
         let banned = bans.bans.iter().any(|b| b.kind == BanKind::Account && b.value == u.id && b.live(now));
         let admin = self.store.admins().await.map_err(store_err)?.contains(&u.id);
         let prof = self.store.profile(&u.id).await.map_err(store_err)?;
+        let companion_blocked = self.companion_blocked(&u.id, now).await?;
         Ok(AdminAccount {
             id: u.id,
             handle: u.handle,
@@ -793,10 +787,34 @@ impl Accounts {
             used_bytes,
             banned,
             admin,
+            companion_blocked,
             avatar: prof.as_ref().and_then(|p| p.avatar.clone()),
             badges: prof.as_ref().map(|p| p.badges.clone()).unwrap_or_default(),
             banner: prof.and_then(|p| p.banner),
         })
+    }
+
+    pub(crate) async fn companion_blocked(&self, user: &str, now: u64) -> Result<bool, ApiErr> {
+        Ok(self.store.mcp_get(COMPANION_BLOCKED, user, now).await.map_err(store_err)?.is_some())
+    }
+
+    /// Blocks an account from the companion (YouTube streams), or lifts it.
+    pub async fn admin_set_companion(
+        &self,
+        handle: &str,
+        blocked: bool,
+        bans: &crate::bans::BanList,
+        now: u64,
+    ) -> Result<crate::admin::types::AdminAccount, ApiErr> {
+        let h = normalize_handle(handle).map_err(|_| ApiErr::not_found("no such account"))?;
+        let u = self.store.user_by_handle(&h).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such account"))?;
+        if blocked {
+            // Never expires; the value stays an exact integer in D1 and JSON.
+            self.store.mcp_put(COMPANION_BLOCKED, &u.id, "1", 1 << 52).await.map_err(store_err)?;
+        } else {
+            self.store.mcp_delete(COMPANION_BLOCKED, &u.id).await.map_err(store_err)?;
+        }
+        self.admin_account(handle, bans, now).await
     }
 
     /// Replaces the badges an admin gave an account.

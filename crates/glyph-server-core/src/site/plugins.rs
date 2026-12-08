@@ -17,7 +17,7 @@ const HTML: &str = include_str!("plugins.html");
 
 /// Like the site's CSP, plus the two GitHub hosts the page reads. `blob:`
 /// runs the plugin rules (`manifest.mjs`) the check page loads from GitHub.
-const CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline' blob:; connect-src https://api.github.com https://raw.githubusercontent.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline' blob:; connect-src https://api.github.com https://raw.githubusercontent.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /// Plugin ids as the app checks them (`glyph_core::plugins::valid_id`).
 fn valid_id(id: &str) -> bool {
@@ -167,15 +167,15 @@ const STRINGS: &[(&str, &str, &str)] = &[
 
 /// The app's own Glyph icons the page draws (same files as `glyph-apps/assets/icons/ui`).
 const ICONS: &[(&str, &str)] = &[
-    ("info", r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 16.5v-5"/><path d="M12 7.8h.01"/>"#),
+    ("info", r#"<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 2.2a9.8 9.8 0 1 0 0 19.6 9.8 9.8 0 0 0 0-19.6Zm0 4.6a1.15 1.15 0 1 1 0 2.3 1.15 1.15 0 0 1 0-2.3Zm1 9.5a1 1 0 1 1-2 0v-4.8a1 1 0 1 1 2 0Z"/>"#),
     ("github", r#"<path d="M9 21.5v-3.2c0-1 .3-1.8.9-2.5C7 15.4 4.5 14 4.5 10.3c0-1.3.4-2.4 1.2-3.3-.3-1-.2-2.3.3-3.5 1.3 0 2.5.7 3.4 1.5a10 10 0 0 1 5.2 0c.9-.8 2.1-1.5 3.4-1.5.5 1.2.6 2.5.3 3.5.8.9 1.2 2 1.2 3.3 0 3.7-2.5 5.1-5.4 5.5.6.7.9 1.5.9 2.5v3.2"/><path d="M9 18.5c-3 .9-4-.9-5-1.8"/>"#),
     ("external-link", r#"<path d="M11.5 12.5L18.17 5.83"/><path fill="currentColor" d="M20.95 4.3L20.84 7.15Q20.79 8.44 19.87 7.53L16.47 4.13Q15.56 3.21 16.85 3.16L19.7 3.05Q21 3 20.95 4.3Z"/><path d="M18 14v3a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4v-7a4 4 0 0 1 4-4h3"/>"#),
     ("chevron-left", r#"<path d="M14.5 6.5L10.56 10.44Q9 12 10.56 13.56L14.5 17.5"/>"#),
     ("chevron-right", r#"<path d="M9.5 6.5L13.44 10.44Q15 12 13.44 13.56L9.5 17.5"/>"#),
     ("download", r#"<path d="M12 3L12 11.3"/><path fill="currentColor" d="M11.13 14.54L9.07 12.26Q8.2 11.3 9.5 11.3L14.5 11.3Q15.8 11.3 14.93 12.26L12.87 14.54Q12 15.5 11.13 14.54Z"/><path d="M3.5 15.5V17a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-1.5"/>"#),
-    ("book-open", r#"<path d="M12 7.5C10.5 5.6 8.1 4.5 5 4.5H4.5a2 2 0 0 0-2 2V16a2 2 0 0 0 2 2H6c2.5 0 4.6.8 6 2.5"/><path d="M12 7.5c1.5-1.9 3.9-3 7-3h.5a2 2 0 0 1 2 2V16a2 2 0 0 1-2 2H18c-2.5 0-4.6.8-6 2.5"/><path d="M12 7.5v13"/>"#),
-    ("search", r#"<circle cx="11" cy="11" r="7.5"/><path d="M20.5 20.5l-4.2-4.2"/>"#),
-    ("puzzle", r#"<path d="M3.5 9.5a3 3 0 0 1 3-3h1.2a.8.8 0 0 0 .7-1.1 2.3 2.3 0 1 1 4.2 0 .8.8 0 0 0 .7 1.1h1.2a3 3 0 0 1 3 3v1.2a.8.8 0 0 0 1.1.7 2.3 2.3 0 1 1 0 4.2.8.8 0 0 0-1.1.7v1.2a3 3 0 0 1-3 3h-8a3 3 0 0 1-3-3Z"/>"#),
+    ("book-open", r#"<path fill="currentColor" stroke="none" d="M2.5 5.5a2 2 0 0 1 2-2H8a4 4 0 0 1 3.3 1.7V20a3.5 3.5 0 0 0-2.8-1.4H4.5a2 2 0 0 1-2-2Z"/><path fill="currentColor" stroke="none" d="M21.5 5.5a2 2 0 0 0-2-2H16a4 4 0 0 0-3.3 1.7V20a3.5 3.5 0 0 1 2.8-1.4h4a2 2 0 0 0 2-2Z"/>"#),
+    ("search", r#"<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm1.4 3.1a.95.95 0 0 0-.3 1.88 2.65 2.65 0 0 1 1.92 1.92.95.95 0 1 0 1.84-.48 4.55 4.55 0 0 0-3.3-3.3.95.95 0 0 0-.16-.02Z"/><path stroke-width="2.6" d="M15.6 15.6L20.5 20.5"/>"#),
+    ("puzzle", r#"<path fill="currentColor" stroke="none" d="M2.5 9.5a3 3 0 0 1 3-3h1.7a.8.8 0 0 0 .72-1.14 2.55 2.55 0 1 1 4.66 0 .8.8 0 0 0 .72 1.14H15a3 3 0 0 1 3 3v1.7a.8.8 0 0 0 1.14.72 2.55 2.55 0 1 1 0 4.66.8.8 0 0 0-1.14.72V19a3 3 0 0 1-3 3H5.5a3 3 0 0 1-3-3Z"/>"#),
 ];
 
 fn svg(body: &str) -> String {

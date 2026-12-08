@@ -969,13 +969,9 @@ fn admin_jams_lists_active_rooms_and_omits_ended_ones() {
         let (s, v, _) = call(&t, req(Method::Get, "/admin/v1/jams", "", tok));
         assert_eq!(s, 200);
         assert_eq!(v["total"], 1);
-        let room = &v["jams"][0];
-        assert_eq!(room["code"], code);
-        assert_eq!(room["host"], "alice");
-        assert_eq!(room["member_count"], 2);
-        assert_eq!(room["host_online"], true);
-        assert_eq!(room["playing"], true);
-        assert_eq!(room["track"], "Kavinsky · Nightcall");
+        // Only the age: no code, people or song.
+        let room = v["jams"][0].as_object().unwrap();
+        assert_eq!(room.keys().collect::<Vec<_>>(), ["created_at"]);
     }
 
     // Ending the jam removes it from active rooms.

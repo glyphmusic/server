@@ -20,6 +20,7 @@
 //! The server owner switches all of it off with `remote mcp off`
 //! (`Config::mcp_relay`).
 
+use super::services;
 use super::*;
 use futures::future::join_all;
 
@@ -57,12 +58,20 @@ pub fn owns(path: &str) -> bool {
         || path.starts_with("/oauth/")
         || path.starts_with("/.well-known/oauth-protected-resource")
         || path == "/.well-known/oauth-authorization-server"
+        || path == "/.well-known/openid-configuration"
 }
 
 #[derive(Serialize, Deserialize)]
 struct Client {
     name: String,
     redirect_uris: Vec<String>,
+    /// Empty for clients registered before Glyph ID; those keep `mcp`.
+    #[serde(default)]
+    scopes: Vec<String>,
+    /// Reserved for built-in first-party clients, whose name comes from
+    /// [`services::SERVICES`]. Dynamic clients leave this unset.
+    #[serde(default)]
+    service: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -77,6 +86,10 @@ struct Auth {
     code: String,
     /// "pending" | "allowed" | "denied"
     status: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    service: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,6 +100,10 @@ struct Grant {
     client_name: String,
     redirect_uri: String,
     code_challenge: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    service: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,6 +111,17 @@ struct TokenRecord {
     user_id: String,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    client_id: String,
+}
+
+/// The account and grant behind a bearer token.
+struct OAuthUser {
+    user_id: String,
+    client_id: String,
+    scopes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -113,6 +141,11 @@ struct SessionRecord {
     token_hashes: Vec<String>,
     #[serde(default)]
     refresh_hashes: Vec<String>,
+    /// Permissions this grant holds. Empty means `mcp` (older sessions).
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    service: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -274,10 +307,12 @@ impl Accounts {
         Some(user_id)
     }
 
-    /// The user an MCP bearer token belongs to. Rejects tokens whose session
-    /// was revoked, whose account was deleted or banned, and updates
-    /// `last_used_at` (throttled to 60s).
-    async fn mcp_user(&self, svc: &Services, req: &Request) -> Option<String> {
+    /// The account behind an OAuth bearer token, if the grant still exists and
+    /// holds `need`. Rejects tokens whose session was revoked, whose account
+    /// was deleted or banned, and updates `last_used_at` (throttled to 60s).
+    /// Older tokens have no scopes stored and keep the `mcp` grant they were
+    /// created for.
+    async fn oauth_user(&self, svc: &Services, req: &Request, need: &str) -> Option<OAuthUser> {
         let token = req.header("authorization")?.strip_prefix("Bearer ")?.trim();
         if token.len() < 32 || token.len() > 200 {
             return None;
@@ -286,7 +321,12 @@ impl Accounts {
         let raw = self.store.mcp_get(TOKENS, &hash(token), now).await.ok()??;
         let rec = match serde_json::from_str::<TokenRecord>(&raw) {
             Ok(r) => r,
-            Err(_) => TokenRecord { user_id: raw, session_id: None },
+            Err(_) => TokenRecord {
+                user_id: raw,
+                session_id: None,
+                scopes: Vec::new(),
+                client_id: String::new(),
+            },
         };
         // Reject deleted or banned accounts immediately.
         self.store.user(&rec.user_id).await.ok()??;
@@ -299,16 +339,30 @@ impl Accounts {
         if svc.config.bans.find(&who, now).is_some() {
             return None;
         }
+        let mut scopes = rec.scopes.clone();
+        let mut client_id = rec.client_id.clone();
         if let Some(sid) = rec.session_id.as_deref() {
             let scope = session_scope(&rec.user_id);
             let raw_sess = self.store.mcp_get(&scope, sid, now).await.ok()??;
             let mut s: SessionRecord = serde_json::from_str(&raw_sess).ok()?;
+            if scopes.is_empty() {
+                scopes = s.scopes.clone();
+            }
+            if client_id.is_empty() {
+                client_id = s.client_id.clone().unwrap_or_default();
+            }
             if s.last_used_at.is_none_or(|t| now.saturating_sub(t) >= 60_000) {
                 s.last_used_at = Some(now);
                 let _ = self.store.mcp_put(&scope, sid, &serde_json::to_string(&s).unwrap_or_default(), now + REFRESH_TTL_MCP).await;
             }
         }
-        Some(rec.user_id)
+        if scopes.is_empty() {
+            scopes.push("mcp".into());
+        }
+        if !need.is_empty() && !scopes.iter().any(|s| s == need) {
+            return None;
+        }
+        Some(OAuthUser { user_id: rec.user_id, client_id, scopes })
     }
 
     fn unauth_mcp(&self) -> Response {
@@ -352,9 +406,73 @@ impl Accounts {
             .collect()
     }
 
+    /// Every app/session connected to the account, for `glyph.my/id` and
+    /// `GET /v1/account/services`. Older sessions have no scopes stored and
+    /// were all created for the AI relay.
+    pub(crate) async fn service_sessions(&self, user_id: &str, now: u64) -> Result<Vec<serde_json::Value>, ApiErr> {
+        let scope = session_scope(user_id);
+        let mut rows: Vec<SessionRecord> = self
+            .store
+            .mcp_list(&scope, "ms_", now)
+            .await
+            .map_err(store_err)?
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_str::<SessionRecord>(&v).ok())
+            .collect();
+        rows.sort_by(|x, y| y.last_used_at.unwrap_or(y.created_at).cmp(&x.last_used_at.unwrap_or(x.created_at)));
+        Ok(rows
+            .into_iter()
+            .map(|s| {
+                let scopes = if s.scopes.is_empty() { vec!["mcp".to_string()] } else { s.scopes };
+                serde_json::json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "client_id": s.client_id,
+                    "client_name": s.client_name,
+                    "site": s.site,
+                    "kind": s.kind,
+                    "service": s.service,
+                    "scopes": scopes,
+                    "created_at": s.created_at,
+                    "last_used_at": s.last_used_at,
+                })
+            })
+            .collect())
+    }
+
+    /// Revoke one grant and all of its tokens. `false`: no such session.
+    pub(crate) async fn revoke_service_session(&self, user_id: &str, sid: &str, now: u64) -> Result<bool, ApiErr> {
+        let scope = session_scope(user_id);
+        let Some(raw) = self.store.mcp_get(&scope, sid, now).await.map_err(store_err)? else {
+            return Ok(false);
+        };
+        if let Ok(s) = serde_json::from_str::<SessionRecord>(&raw) {
+            for th in &s.token_hashes {
+                let _ = self.store.mcp_delete(TOKENS, th).await;
+            }
+            for rh in &s.refresh_hashes {
+                let _ = self.store.mcp_delete(REFRESH, rh).await;
+            }
+        }
+        self.store.mcp_delete(&scope, sid).await.map_err(store_err)?;
+        Ok(true)
+    }
+
     pub(crate) async fn mcp_route(&self, svc: &Arc<Services>, req: &Request, path: &str) -> Result<Response, ApiErr> {
-        if let Some(e) = Self::mcp_off(svc) {
-            return Err(e);
+        // Glyph ID uses the same OAuth issuer and the same approval mailbox as
+        // the AI relay. Turning the relay off must not break "Sign in with
+        // Glyph": keep the issuer, the approval poll and session management.
+        let glyph_id = path.starts_with("/oauth/")
+            || path.starts_with("/.well-known/oauth-")
+            || path == "/.well-known/openid-configuration"
+            || path == "/v1/mcp/pull"
+            || path == "/v1/mcp/approve"
+            || path == "/v1/mcp/oauth/claim"
+            || path.starts_with("/v1/mcp/sessions");
+        if !glyph_id {
+            if let Some(e) = Self::mcp_off(svc) {
+                return Err(e);
+            }
         }
         let origin = self.origin.trim_end_matches('/').to_string();
         let web_origin = svc
@@ -363,6 +481,11 @@ impl Accounts {
             .as_deref()
             .map(|s| s.trim_end_matches('/').to_string())
             .unwrap_or_else(|| origin.clone());
+        let id_origin = if crate::site::is_official_host(req) || web_origin.eq_ignore_ascii_case(crate::site::MAIN_ORIGIN) {
+            crate::site::ID_ORIGIN.to_string()
+        } else {
+            format!("{web_origin}/id")
+        };
         let m = req.method;
         if m == Method::Options {
             return Ok(cors(Response { status: 204, headers: Vec::new(), body: Body::Bytes(Vec::new()) }));
@@ -379,7 +502,7 @@ impl Accounts {
                     "resource_name": "Glyph",
                 }),
             ))),
-            ("/.well-known/oauth-authorization-server", Method::Get) => Ok(cors(Response::json(
+            ("/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration", Method::Get) => Ok(cors(Response::json(
                 200,
                 &serde_json::json!({
                     "issuer": origin,
@@ -390,7 +513,10 @@ impl Accounts {
                     "grant_types_supported": ["authorization_code", "refresh_token"],
                     "code_challenge_methods_supported": ["S256"],
                     "token_endpoint_auth_methods_supported": ["none"],
-                    "scopes_supported": ["glyph"],
+                    "scopes_supported": services::SCOPES.iter().map(|s| s.id).collect::<Vec<_>>(),
+                    "userinfo_endpoint": format!("{origin}/oauth/userinfo"),
+                    "revocation_endpoint": format!("{origin}/oauth/revoke"),
+                    "claims_supported": ["sub", "preferred_username", "picture", "created_at"],
                 }),
             ))),
             ("/oauth/register", Method::Post) => {
@@ -401,8 +527,24 @@ impl Accounts {
                     return Ok(oauth_err(400, "invalid_redirect_uri", "redirect_uris must be https, loopback http or an app scheme"));
                 }
                 let name: String = v["client_name"].as_str().unwrap_or("AI assistant").chars().filter(|c| !c.is_control()).take(60).collect();
+                // `scope` is what clients send; `scopes` is the JSON form. No
+                // scope at all keeps the old MCP grant, so existing assistants
+                // keep working.
+                let mut requested: Vec<String> = Vec::new();
+                if let Some(raw) = v["scope"].as_str() {
+                    requested.extend(raw.split_whitespace().map(str::to_string));
+                }
+                if let Some(list) = v["scopes"].as_array() {
+                    requested.extend(list.iter().filter_map(|s| s.as_str().map(str::to_string)));
+                }
+                let Some(mut scopes) = services::normalize(&requested) else {
+                    return Ok(oauth_err(400, "invalid_scope", "one of the requested scopes is unknown"));
+                };
+                if scopes.is_empty() {
+                    scopes.push("mcp".into());
+                }
                 let id = format!("mcp_{}", self.random_hex(16));
-                let c = Client { name: name.clone(), redirect_uris: uris.clone() };
+                let c = Client { name: name.clone(), redirect_uris: uris.clone(), scopes: scopes.clone(), service: None };
                 self.store.mcp_put(CLIENTS, &id, &serde_json::to_string(&c).unwrap_or_default(), now + CLIENT_TTL).await.map_err(store_err)?;
                 Ok(cors(Response::json(
                     201,
@@ -414,6 +556,7 @@ impl Accounts {
                         "grant_types": ["authorization_code", "refresh_token"],
                         "response_types": ["code"],
                         "token_endpoint_auth_method": "none",
+                        "scope": scopes.join(" "),
                     }),
                 )))
             }
@@ -421,43 +564,64 @@ impl Accounts {
                 self.limit(svc, &format!("mcp-auth-page:{ip}"), 30, 60).await?;
                 let q = |k: &str| req.query.get(k).map(str::to_string);
                 let (Some(client_id), Some(redirect_uri), Some(challenge)) = (q("client_id"), q("redirect_uri"), q("code_challenge")) else {
-                    return Ok(authorize_page(None, "Missing client_id, redirect_uri or code_challenge.", &web_origin));
+                    return Ok(authorize_page(None, "Missing client_id, redirect_uri or code_challenge.", &id_origin, &web_origin));
                 };
                 if q("response_type").as_deref() != Some("code") || q("code_challenge_method").as_deref().unwrap_or("S256") != "S256" {
-                    return Ok(authorize_page(None, "Only response_type=code with S256 PKCE is supported.", &web_origin));
+                    return Ok(authorize_page(None, "Only response_type=code with S256 PKCE is supported.", &id_origin, &web_origin));
                 }
                 if !valid_pkce_challenge(&challenge) {
-                    return Ok(authorize_page(None, "Invalid PKCE code_challenge.", &web_origin));
+                    return Ok(authorize_page(None, "Invalid PKCE code_challenge.", &id_origin, &web_origin));
                 }
                 let Some(client) = self.store.mcp_get(CLIENTS, &client_id, now).await.map_err(store_err)?.and_then(|c| serde_json::from_str::<Client>(&c).ok()) else {
-                    return Ok(authorize_page(None, "Unknown client. The assistant has to register again.", &web_origin));
+                    return Ok(authorize_page(None, "Unknown client. The app has to register again.", &id_origin, &web_origin));
                 };
                 if !client.redirect_uris.contains(&redirect_uri) {
-                    return Ok(authorize_page(None, "This redirect address was not registered.", &web_origin));
+                    return Ok(authorize_page(None, "This redirect address was not registered.", &id_origin, &web_origin));
                 }
+                let registered = if client.scopes.is_empty() { vec!["mcp".to_string()] } else { client.scopes.clone() };
+                let requested = match q("scope").filter(|s| !s.trim().is_empty()) {
+                    Some(raw) => match services::parse(&raw) {
+                        Some(list) => list,
+                        None => return Ok(authorize_page(None, "This app asked for a permission Glyph does not know.", &id_origin, &web_origin)),
+                    },
+                    None => registered.clone(),
+                };
+                let scopes = if requested.is_empty() { registered.clone() } else { requested };
+                if !scopes.iter().all(|s| registered.contains(s)) {
+                    return Ok(authorize_page(None, "This app did not register that permission.", &id_origin, &web_origin));
+                }
+                let name = client
+                    .service
+                    .as_deref()
+                    .and_then(services::service)
+                    .map(|s| s.name)
+                    .unwrap_or(&client.name)
+                    .to_string();
                 let id = self.random_hex(16);
                 let auth = Auth {
                     client_id,
-                    client_name: client.name.clone(),
+                    client_name: name,
                     redirect_uri,
                     code_challenge: challenge,
                     state: q("state"),
                     user_id: None,
                     code: self.confirm_code(),
                     status: "pending".into(),
+                    scopes: scopes.clone(),
+                    service: client.service,
                 };
                 self.store.mcp_put(AUTHS, &id, &serde_json::to_string(&auth).unwrap_or_default(), now + AUTH_TTL).await.map_err(store_err)?;
-                Ok(authorize_page(Some((&id, &client.name, &auth.code)), "", &web_origin))
+                Ok(authorize_page(Some((&id, &auth.client_name, &auth.code, &scopes)), "", &id_origin, &web_origin))
             }
             ("/oauth/authorize/start", Method::Post) => {
                 self.limit(svc, &format!("mcp-auth:{ip}"), 20, 600).await?;
                 let v: serde_json::Value = json_body(req, 4096)?;
                 let id = v["id"].as_str().unwrap_or("");
                 let Some(mut auth) = self.store.mcp_get(AUTHS, id, now).await.map_err(store_err)?.and_then(|a| serde_json::from_str::<Auth>(&a).ok()) else {
-                    return Err(ApiErr::not_found("this sign-in expired; start again in your assistant"));
+                    return Err(ApiErr::not_found("this sign-in expired; start again in the app"));
                 };
                 if auth.status != "pending" {
-                    return Err(ApiErr::not_found("this sign-in expired; start again in your assistant"));
+                    return Err(ApiErr::not_found("this sign-in expired; start again in the app"));
                 }
                 let handle = normalize_handle(v["handle"].as_str().unwrap_or("")).map_err(|_| ApiErr::bad_request("not a valid @handle"))?;
                 let user = self.store.user_by_handle(&handle).await.map_err(store_err)?;
@@ -494,6 +658,8 @@ impl Accounts {
                     client_name: auth.client_name,
                     redirect_uri: auth.redirect_uri.clone(),
                     code_challenge: auth.code_challenge,
+                    scopes: auth.scopes,
+                    service: auth.service,
                 };
                 self.store.mcp_put(CODES, &hash(&code), &serde_json::to_string(&g).unwrap_or_default(), now + CODE_TTL).await.map_err(store_err)?;
                 let mut target = url::Url::parse(&auth.redirect_uri).map_err(|_| ApiErr::bad_request("bad redirect"))?;
@@ -510,6 +676,10 @@ impl Accounts {
                 let issue = |user_id: String, client_id: String, mut session: SessionRecord, old_refresh_hash: Option<String>| async move {
                     let (access, refresh) = (self.random_hex(32), self.random_hex(32));
                     let (access_hash, refresh_hash) = (hash(&access), hash(&refresh));
+                    if session.scopes.is_empty() {
+                        session.scopes.push("mcp".into());
+                    }
+                    let scope = session.scopes.join(" ");
                     if let Some(old_r) = old_refresh_hash {
                         session.refresh_hashes.retain(|h| h != &old_r);
                     }
@@ -530,13 +700,19 @@ impl Accounts {
                         .mcp_put(&session_scope(&user_id), &session.id, &serde_json::to_string(&session).unwrap_or_default(), now + REFRESH_TTL_MCP)
                         .await
                         .map_err(store_err)?;
-                    let tok_val = serde_json::to_string(&TokenRecord { user_id: user_id.clone(), session_id: Some(session.id.clone()) }).unwrap_or_default();
+                    let tok_val = serde_json::to_string(&TokenRecord {
+                        user_id: user_id.clone(),
+                        session_id: Some(session.id.clone()),
+                        scopes: session.scopes.clone(),
+                        client_id: client_id.clone(),
+                    })
+                    .unwrap_or_default();
                     self.store.mcp_put(TOKENS, &access_hash, &tok_val, now + ACCESS_TTL_MCP).await.map_err(store_err)?;
-                    let r = serde_json::json!({ "user_id": user_id, "client_id": client_id, "session_id": session.id }).to_string();
+                    let r = serde_json::json!({ "user_id": user_id, "client_id": client_id, "session_id": session.id, "scopes": session.scopes }).to_string();
                     self.store.mcp_put(REFRESH, &refresh_hash, &r, now + REFRESH_TTL_MCP).await.map_err(store_err)?;
                     Ok::<_, ApiErr>(cors(Response::json(
                         200,
-                        &serde_json::json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL_MCP / 1000, "refresh_token": refresh, "scope": "glyph" }),
+                        &serde_json::json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL_MCP / 1000, "refresh_token": refresh, "scope": scope }),
                     )))
                 };
                 match f.get("grant_type").map(String::as_str) {
@@ -576,6 +752,8 @@ impl Accounts {
                             last_used_at: Some(now),
                             token_hashes: Vec::new(),
                             refresh_hashes: Vec::new(),
+                            scopes: g.scopes,
+                            service: g.service,
                         };
                         issue(g.user_id, g.client_id, session, None).await
                     }
@@ -615,6 +793,10 @@ impl Accounts {
                                 .and_then(|c| serde_json::from_str::<Client>(&c).ok())
                                 .map(|c| clean_session_label(&c.name, "AI assistant"))
                                 .unwrap_or_else(|| "AI assistant".into());
+                            let scopes: Vec<String> = r["scopes"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                                .unwrap_or_default();
                             SessionRecord {
                                 id: format!("ms_{}", self.random_hex(12)),
                                 name: cname.clone(),
@@ -626,6 +808,8 @@ impl Accounts {
                                 last_used_at: Some(now),
                                 token_hashes: Vec::new(),
                                 refresh_hashes: Vec::new(),
+                                scopes,
+                                service: None,
                             }
                         };
                         issue(user_id, client_id, session, Some(key)).await
@@ -633,8 +817,77 @@ impl Accounts {
                     _ => Ok(oauth_err(400, "unsupported_grant_type", "authorization_code or refresh_token")),
                 }
             }
+            (p, Method::Get | Method::Post) if p == "/oauth/userinfo" => {
+                let invalid = || {
+                    let mut r = oauth_err(401, "invalid_token", "the access token is expired, revoked or lacks the identity scope");
+                    r.headers.push(("www-authenticate".into(), "Bearer realm=\"Glyph ID\"".into()));
+                    r
+                };
+                let Some(grant) = self.oauth_user(svc, req, "identity").await else { return Ok(invalid()) };
+                let Some(user) = self.store.user(&grant.user_id).await.map_err(store_err)? else { return Ok(invalid()) };
+                let avatar = self.store.profile(&grant.user_id).await.map_err(store_err)?.and_then(|p| p.avatar);
+                // A stable, per-client subject: two apps cannot correlate their
+                // users, and the handle can change without breaking the login.
+                let pair = if grant.client_id.is_empty() { grant.user_id.clone() } else { format!("{}:{}", grant.client_id, grant.user_id) };
+                let sub = format!("{:x}", Sha256::digest(format!("glyph-sub-v1:{pair}").as_bytes()));
+                let picture = avatar.map(|sha| format!("{origin}/v1/profiles/{}/images/{sha}", user.handle));
+                let mut r = Response::json(
+                    200,
+                    &serde_json::json!({
+                        "sub": sub,
+                        "preferred_username": user.handle,
+                        "name": format!("@{}", user.handle),
+                        "picture": picture,
+                        "created_at": user.created_at,
+                        "scope": grant.scopes.join(" "),
+                    }),
+                );
+                r.headers.push(("cache-control".into(), "no-store".into()));
+                Ok(cors(r))
+            }
+            ("/oauth/revoke", Method::Post) => {
+                // RFC 7009: always answer 200, so a caller cannot probe tokens.
+                let f = form(&req.body);
+                let Some(token) = f.get("token").filter(|t| !t.is_empty()) else {
+                    return Ok(cors(Response { status: 200, headers: Vec::new(), body: Body::Bytes(Vec::new()) }));
+                };
+                let key = hash(token);
+                let mut found: Option<(String, Option<String>)> = None;
+                if let Some(raw) = self.store.mcp_get(TOKENS, &key, now).await.map_err(store_err)? {
+                    if let Ok(rec) = serde_json::from_str::<TokenRecord>(&raw) {
+                        found = Some((rec.user_id, rec.session_id));
+                    }
+                }
+                if found.is_none() {
+                    if let Some(raw) = self.store.mcp_get(REFRESH, &key, now).await.map_err(store_err)? {
+                        if let Ok(r) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            found = Some((
+                                r["user_id"].as_str().unwrap_or("").to_string(),
+                                r["session_id"].as_str().map(str::to_string),
+                            ));
+                        }
+                    }
+                }
+                if let Some((user_id, Some(sid))) = found {
+                    let scope = session_scope(&user_id);
+                    if let Some(raw) = self.store.mcp_get(&scope, &sid, now).await.map_err(store_err)? {
+                        if let Ok(s) = serde_json::from_str::<SessionRecord>(&raw) {
+                            for th in &s.token_hashes {
+                                let _ = self.store.mcp_delete(TOKENS, th).await;
+                            }
+                            for rh in &s.refresh_hashes {
+                                let _ = self.store.mcp_delete(REFRESH, rh).await;
+                            }
+                        }
+                    }
+                    let _ = self.store.mcp_delete(&scope, &sid).await;
+                }
+                let _ = self.store.mcp_delete(TOKENS, &key).await;
+                let _ = self.store.mcp_delete(REFRESH, &key).await;
+                Ok(cors(Response { status: 200, headers: Vec::new(), body: Body::Bytes(Vec::new()) }))
+            }
             ("/mcp", Method::Post) => {
-                let Some(user_id) = self.mcp_user(svc, req).await else { return Ok(self.unauth_mcp()) };
+                let Some(user_id) = self.oauth_user(svc, req, "mcp").await.map(|u| u.user_id) else { return Ok(self.unauth_mcp()) };
                 let msg: serde_json::Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(_) => {
@@ -696,12 +949,20 @@ impl Accounts {
                     last_used_at: None,
                     token_hashes: vec![tok_hash.clone()],
                     refresh_hashes: Vec::new(),
+                    scopes: vec!["mcp".into()],
+                    service: None,
                 };
                 self.store
                     .mcp_put(&session_scope(&a.user.id), &sid, &serde_json::to_string(&session).unwrap_or_default(), now + REFRESH_TTL_MCP)
                     .await
                     .map_err(store_err)?;
-                let tok_val = serde_json::to_string(&TokenRecord { user_id: a.user.id.clone(), session_id: Some(sid.clone()) }).unwrap_or_default();
+                let tok_val = serde_json::to_string(&TokenRecord {
+                    user_id: a.user.id.clone(),
+                    session_id: Some(sid.clone()),
+                    scopes: vec!["mcp".into()],
+                    client_id: String::new(),
+                })
+                .unwrap_or_default();
                 self.store.mcp_put(TOKENS, &tok_hash, &tok_val, now + REFRESH_TTL_MCP).await.map_err(store_err)?;
                 Ok(Response::json(200, &glyph_protocol::mcp::TokenResponse { token, url: format!("{origin}/mcp"), session_id: Some(sid) }))
             }
@@ -799,11 +1060,12 @@ impl Accounts {
                 self.store.mcp_put(AUTHS, &req_claim.id, &serde_json::to_string(&auth).unwrap_or_default(), now + AUTH_TTL).await.map_err(store_err)?;
                 Ok(Response::json(
                     200,
-                    &glyph_protocol::mcp::Approval {
-                        id: req_claim.id,
-                        client: auth.client_name,
-                        code: auth.code,
-                    },
+                    &serde_json::json!({
+                        "id": req_claim.id,
+                        "client": auth.client_name,
+                        "code": auth.code,
+                        "scopes": if auth.scopes.is_empty() { vec!["mcp".to_string()] } else { auth.scopes },
+                    }),
                 ))
             }
             ("/v1/mcp/pull", Method::Get) => {
@@ -1155,23 +1417,36 @@ impl Accounts {
     }
 }
 
-/// The sign-in page an assistant opens: one-click confirm in Glyph Web (direct
-/// link, no double redirect) or confirm via `@handle` (remembered in localStorage)
-/// on any signed-in desktop/mobile device, with resilient polling and clear status.
-fn authorize_page(auth: Option<(&str, &str, &str)>, error: &str, web_origin: &str) -> Response {
+/// The sign-in page an app or AI assistant opens: one-click confirm in
+/// Glyph ID (`id.glyph.my/#oauth=...`), backwards-compatible Glyph Web link,
+/// or confirm via `@handle` on any signed-in device.
+fn authorize_page(auth: Option<(&str, &str, &str, &[String])>, error: &str, id_origin: &str, web_origin: &str) -> Response {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let id_base = id_origin.trim_end_matches('/');
     let web_base = web_origin.trim_end_matches('/');
+    let id_href = if id_base.ends_with("/id") {
+        format!("{id_base}#oauth=")
+    } else {
+        format!("{id_base}/#oauth=")
+    };
     let body = match auth {
-        Some((id, client, code)) => format!(
-            r#"<h1>Connect {client}</h1>
-<p class="sub">{client} wants to connect to your Glyph account. Permissions follow your synced AI assistant settings across all devices.</p>
-<a id="web-btn" class="web-btn" href="{web_base}/web/#mcp-connect={id_esc}" target="_blank" rel="noopener">Connect in Glyph Web</a>
-<div class="div"><span>or confirm on desktop / mobile</span></div>
+        Some((id, client, code, scopes)) => {
+            let perms: String = services::titles(scopes)
+                .into_iter()
+                .map(|(title, desc)| format!("<li><b>{}</b><span>{}</span></li>", esc(title), esc(desc)))
+                .collect();
+            format!(
+                r#"<h1>Connect {client}</h1>
+<p class="sub">{client} wants to use your Glyph ID.</p>
+<ul class="perms">{perms}</ul>
+<a id="id-btn" class="web-btn" href="{id_href}{id_esc}" target="_blank" rel="noopener">Approve in Glyph ID</a>
+<a id="web-btn" class="alt-btn" href="{web_base}/web/#mcp-connect={id_esc}" target="_blank" rel="noopener">Or approve in Glyph Web</a>
+<div class="div"><span>or confirm on a signed-in device</span></div>
 <form id="f"><label for="h">Your Glyph handle</label><input id="h" placeholder="@handle" autocomplete="username" required><div class="row"><button id="go" type="submit">Send confirmation</button></div></form>
 <div id="wait" hidden>
-  <p class="sub">Approve the request in Glyph (desktop, mobile or web). Match this code:</p>
+  <p class="sub">Approve the request in Glyph ID or any signed-in Glyph app. Match this code:</p>
   <div class="code-row"><div class="code" id="code">{code}</div><button type="button" class="copy" id="copy">Copy</button></div>
-  <p class="muted" id="hint">Waiting for confirmation… Make sure AI assistants (MCP) is enabled in Settings › Integrations.</p>
+  <p class="muted" id="hint">Waiting for confirmation... You can review and revoke access later at id.glyph.my.</p>
 </div>
 <p id="msg" class="muted"></p>
 <script>
@@ -1179,6 +1454,7 @@ const id={id:?};const msg=document.getElementById('msg');const h=document.getEle
 try{{const saved=localStorage.getItem('glyph:mcp-handle');if(saved&&h)h.value=saved}}catch{{}}
 document.getElementById('copy')?.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(document.getElementById('code').textContent);document.getElementById('copy').textContent='Copied';setTimeout(()=>document.getElementById('copy').textContent='Copy',1500)}}catch{{}}}});
 function startPoll(){{if(polling)return;polling=true;poll()}}
+document.getElementById('id-btn').addEventListener('click',()=>{{document.getElementById('wait').hidden=false;startPoll()}});
 document.getElementById('web-btn').addEventListener('click',()=>{{document.getElementById('wait').hidden=false;startPoll()}});
 document.getElementById('f').onsubmit=async e=>{{e.preventDefault();msg.textContent='';go.disabled=true;
  const handle=h.value.trim();try{{localStorage.setItem('glyph:mcp-handle',handle)}}catch{{}}
@@ -1192,26 +1468,31 @@ async function poll(){{
   const r=await fetch('/oauth/authorize/poll?id='+encodeURIComponent(id));
   if(!r.ok)throw new Error('http '+r.status);
   const j=await r.json();fails=0;
-  if(j.status==='allowed'){{msg.textContent='Connected. Returning to the assistant…';location.href=j.redirect;return}}
+  if(j.status==='allowed'){{msg.textContent='Connected. Returning to the app...';location.href=j.redirect;return}}
   if(j.status==='denied'){{msg.textContent='Declined in Glyph.';polling=false;return}}
-  if(j.status==='expired'){{msg.textContent='This sign-in expired. Start again in the assistant.';polling=false;return}}
+  if(j.status==='expired'){{msg.textContent='This sign-in expired. Start again in the app.';polling=false;return}}
  }}catch{{
-  fails++;if(fails>=20){{msg.textContent='Connection lost. Reload or start again in the assistant.';polling=false;return}}
-  msg.textContent='Connection hiccup — retrying…';
+  fails++;if(fails>=20){{msg.textContent='Connection lost. Reload or start again in the app.';polling=false;return}}
+  msg.textContent='Connection hiccup, retrying...';
  }}
  setTimeout(poll,fails?Math.min(4000,1000*fails):1000)}}
 </script>"#,
-            client = esc(client),
-            code = esc(code),
-            id_esc = esc(id),
-            id = id,
-            web_base = esc(web_base),
-        ),
+                client = esc(client),
+                code = esc(code),
+                id_esc = esc(id),
+                id = id,
+                id_href = esc(&id_href),
+                web_base = esc(web_base),
+                perms = perms,
+            )
+        }
         None => format!("<h1>Something went wrong</h1><p class=\"sub\">{}</p>", esc(error)),
     };
     let html = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Glyph · Connect an assistant</title>
-<style>*{{box-sizing:border-box}}body{{background:#09090b;color:#f2f2f2;font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}}main{{width:100%;max-width:460px;padding:24px;border-radius:12px;background:#171717;display:flex;flex-direction:column;gap:16px}}.logo{{font:700 15px "JetBrains Mono",ui-monospace,monospace;color:#ff5fa2}}h1{{margin:0;font-size:20px;font-weight:700;color:rgba(255,255,255,.95)}}p{{margin:0}}.sub{{color:rgba(255,255,255,.7)}}.web-btn{{height:42px;border-radius:8px;background:#fff;color:#000;font-weight:600;text-decoration:none;display:flex;align-items:center;justify-content:center;cursor:pointer}}.web-btn:hover{{background:rgba(255,255,255,.88)}}.div{{display:flex;align-items:center;gap:10px;color:rgba(255,255,255,.4);font-size:12px}}.div::before,.div::after{{content:'';flex:1;height:1px;background:rgba(255,255,255,.1)}}form,#wait{{display:flex;flex-direction:column;gap:8px}}[hidden]{{display:none!important}}label{{font-size:13px;color:rgba(255,255,255,.55)}}input{{width:100%;height:40px;padding:0 12px;border-radius:8px;border:1px solid transparent;background:rgba(255,255,255,.07);color:#fff;font:inherit;font-size:14px;outline:none}}input:focus{{border-color:rgba(255,255,255,.2)}}input::placeholder{{color:rgba(255,255,255,.35)}}.row{{display:flex;justify-content:flex-end;margin-top:10px}}button{{height:40px;padding:0 20px;border-radius:8px;border:0;background:rgba(255,255,255,.12);color:#fff;font:inherit;font-weight:600;cursor:pointer}}button:hover{{background:rgba(255,255,255,.18)}}button:disabled{{opacity:.5;cursor:default}}.code-row{{display:flex;gap:8px;align-items:stretch}}.code{{flex:1;height:56px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:rgba(255,255,255,.07);font:700 24px "JetBrains Mono",ui-monospace,monospace;letter-spacing:2px;color:#ff5fa2}}.copy{{height:56px;padding:0 16px}}.muted{{color:rgba(255,255,255,.5);font-size:13px}}#msg:empty{{display:none}}</style></head><body><main><div class="logo">glyph</div>{body}</main></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Glyph ID · Connect an app</title><link rel="icon" type="image/svg+xml" href="/favicon-id.svg">
+<style>*{{box-sizing:border-box}}@keyframes fadein{{from{{opacity:0;transform:translateY(4px)}}to{{opacity:1;transform:none}}}}body{{background:#050505;color:#f2f2f2;font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}}main{{width:100%;max-width:460px;padding:26px;border-radius:14px;background:#111113;display:flex;flex-direction:column;gap:14px;animation:fadein .22s cubic-bezier(.22,1,.36,1) both}}.logo{{display:inline-flex;align-items:center;gap:6px;font:700 16px/1 Inter,system-ui,sans-serif;letter-spacing:-.03em;color:#fff}}.logo .mark{{width:22px;height:22px;flex:none;color:#fff}}.logo .mark .g{{fill:#ff5fd2}}.logo-sub{{margin-left:4px;padding-left:8px;border-left:1px solid rgba(255,255,255,.16);font:500 13px/1 Inter,system-ui,sans-serif;letter-spacing:-.01em;color:rgba(255,255,255,.64)}}h1{{margin:2px 0 0;font-size:20px;font-weight:600;letter-spacing:-.015em;color:#fff}}p{{margin:0}}.sub{{color:rgba(255,255,255,.68)}}.web-btn,.alt-btn{{height:40px;border-radius:8px;font-weight:600;font-size:13.5px;text-decoration:none;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:opacity .14s ease-out,background-color .14s ease-out,transform .18s cubic-bezier(.22,1,.36,1)}}.web-btn{{background:#fff;color:#000}}.web-btn:hover{{opacity:.88}}.web-btn:active,.alt-btn:active,button:active{{transform:scale(.98)}}.alt-btn{{background:rgba(255,255,255,.07);color:rgba(255,255,255,.88);height:36px;font-size:13px;font-weight:500}}.alt-btn:hover{{background:rgba(255,255,255,.12)}}.div{{display:flex;align-items:center;gap:10px;color:rgba(255,255,255,.4);font-size:12px;margin:2px 0}}.div::before,.div::after{{content:'';flex:1;height:1px;background:rgba(255,255,255,.08)}}form,#wait{{display:flex;flex-direction:column;gap:8px}}[hidden]{{display:none!important}}label{{font-size:12.5px;color:rgba(255,255,255,.55)}}input{{width:100%;height:38px;padding:0 12px;border-radius:8px;border:0;background:rgba(255,255,255,.07);color:#fff;font:inherit;font-size:13.5px;outline:none;transition:background-color .14s,box-shadow .14s}}input:focus{{background:rgba(255,255,255,.11);box-shadow:inset 0 0 0 1px rgba(255,95,210,.45)}}input::placeholder{{color:rgba(255,255,255,.35)}}.row{{display:flex;justify-content:flex-end;margin-top:6px}}button{{height:38px;padding:0 18px;border-radius:8px;border:0;background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:13px;font-weight:600;cursor:pointer;transition:background-color .14s,transform .18s cubic-bezier(.22,1,.36,1)}}button:hover{{background:rgba(255,255,255,.16)}}button:disabled{{opacity:.45;cursor:default}}.code-row{{display:flex;gap:8px;align-items:stretch}}.perms{{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}}.perms li{{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border-radius:9px;background:rgba(255,255,255,.045)}}.perms b{{font-size:13px;font-weight:600;color:#fff}}.perms span{{font-size:12px;color:rgba(255,255,255,.58)}}.code{{flex:1;height:52px;display:flex;align-items:center;justify-content:center;border-radius:9px;background:rgba(255,255,255,.06);font:700 22px "JetBrains Mono",ui-monospace,monospace;letter-spacing:2px;color:#ff5fd2}}.copy{{height:52px;padding:0 16px}}.muted{{color:rgba(255,255,255,.5);font-size:12.5px}}#msg:empty{{display:none}}</style></head><body><main><div class="logo">{mark}<span>glyph</span><span class="logo-sub">ID</span></div>{body}</main></body></html>"#,
+        mark = crate::site::LOCK_SM_SVG,
+        body = body,
     );
     Response {
         status: 200,
@@ -1220,7 +1501,7 @@ async function poll(){{
             ("cache-control".into(), "no-store".into()),
             ("x-frame-options".into(), "DENY".into()),
             ("referrer-policy".into(), "no-referrer".into()),
-            ("content-security-policy".into(), "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".into()),
+            ("content-security-policy".into(), "default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".into()),
         ],
         body: Body::Bytes(html.into_bytes()),
     }

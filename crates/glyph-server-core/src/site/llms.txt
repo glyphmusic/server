@@ -1,16 +1,19 @@
 # Glyph
 
-> Glyph is a free, fast desktop music player for Windows, macOS and Linux. It searches many legal music sources at once (Audius, Internet Archive, Jamendo, Deezer previews, SoundCloud, YouTube and more), merges the results into one list and plays them in one flat, quiet app with synced lyrics, ASCII-art covers and an optional account that syncs a library across devices.
+> Glyph is an open-source family of native Rust apps: Glyph Music (fast music player across legal sources with synced lyrics and ASCII-art covers), <!--BROWSER-->Glyph Browser (native web browser with Glyph ID bookmark sync and one-click handoff to Glyph Music), <!--/BROWSER-->and Glyph ID (one private end-to-end encrypted account across every Glyph service).
 
-Glyph is a native app written in Rust (GPUI), not a web app. It plays only free and legal sources: full songs from open platforms and official 30 second previews elsewhere. It has no ads and no tracking. The server behind it (glyph-server) is open source and can be self-hosted.
+Glyph Music<!--BROWSER--> and Glyph Browser have<!--/BROWSER--><!--NOBROWSER--> has<!--/NOBROWSER--> no ads and no tracking. The server behind <!--BROWSER-->them<!--/BROWSER--><!--NOBROWSER-->it<!--/NOBROWSER--> (glyph-server) is open source and can be self-hosted.
 
-## Pages
+## Pages & Subdomains
 
-- [Home]({ORIGIN}/): what Glyph is, screenshots and features
-- [Download]({ORIGIN}/download): installers for Windows, macOS and Linux (latest GitHub release)
-- [Plugins]({ORIGIN}/plugins): themes made by people on GitHub, installable in the app with one click
-- [What's new]({ORIGIN}/changelog): every release of the desktop app, server, companion and r-dlp
-- [Docs](https://docs.glyph.my): how to use Glyph, self-host the server, the CLI and the API
+- [Glyph]({ORIGIN}/): overview and multi-product downloads
+- [Glyph Music](https://music.glyph.my): music player for Windows, macOS, Linux, Android and Web (`https://music.glyph.my/download`)
+<!--BROWSER-->- [Glyph Browser](https://browser.glyph.my): native browser for desktop and Android (`https://browser.glyph.my/download`)
+<!--/BROWSER-->- [Glyph ID](https://id.glyph.my): private account hub for devices, connected apps, storage and security
+- [Download]({ORIGIN}/download): installers for Glyph Music<!--BROWSER--> and Glyph Browser<!--/BROWSER--> (latest GitHub releases)
+- [Plugins]({ORIGIN}/plugins): sources, themes and tools made by people on GitHub, installable with one click
+- [What's new]({ORIGIN}/changelog): every release across Glyph desktop, server, companion and r-dlp
+- [Docs](https://docs.glyph.my): how to use Glyph Music, <!--BROWSER-->Glyph Browser <!--/BROWSER-->and Glyph ID, self-host the server, the CLI and the API
 - [Docs MCP server](https://docs.glyph.my/mcp): search and read the docs and error codes from an AI agent (tools `search_docs`, `read_doc`, `list_docs`, `lookup_error`, `search_errors`; no sign-in)
 - [Error codes](https://errors.glyph.my): every `GX-AREA-NNN` error code in HTML, Markdown (`/<code-lowercase>.md`, `/llms.txt`, `/llms-full.txt`) and JSON (`/errors.json`)
 - [Error codes MCP server](https://errors.glyph.my/mcp): look up and search Glyph error codes from an AI agent (tools `lookup_error`, `search_errors`, `list_error_areas`; no sign-in)
@@ -18,12 +21,11 @@ Glyph is a native app written in Rust (GPUI), not a web app. It plays only free 
 
 ## Features
 
-- Search everywhere: many sources merged into one ranked list
-- Synced lyrics that scroll with the song
-- Optional ASCII-art covers drawn from the real cover
-- Crossfade, loudness normalisation, 10-band equaliser, output device choice
-- Optional @handle account that syncs likes, playlists and settings
-- Share a playlist as a short link (`{ORIGIN}/p/<id>`); anyone can listen to it in the browser or paste it into Glyph to add it
+- Search everywhere: many legal music sources merged into one ranked list
+- Synced lyrics, crossfade, loudness normalisation and 10-band equaliser
+<!--BROWSER-->- Glyph Browser with minimal start page, `glyph://settings`, encrypted bookmark sync and music handoff
+<!--/BROWSER-->- Optional @handle Glyph ID that syncs likes, playlists, <!--BROWSER-->bookmarks <!--/BROWSER-->and settings across devices
+- Share a playlist as a short link (`{ORIGIN}/p/<id>`); anyone can listen in the browser or paste it into Glyph
 
 ## Shared playlist links
 

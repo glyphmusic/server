@@ -53,6 +53,11 @@ native server instead, use `glyph setup` and `glyph serve`. See
 | `POST /v1/share` | Signed in: `{code, name?, songs?, kind?}` -> `{id, url}` short playlist link |
 | `GET /v1/share/:id` | `{code, name, songs, kind, author}`; `DELETE` (owner) removes it |
 | `GET /p/:id` | Landing page of a short link; links are deleted with their account |
+| `GET /v1/services` | First-party Glyph services and the OAuth scopes this server supports |
+| `GET /v1/account/services` | Signed in: apps connected to the account; `DELETE /v1/account/services/{id}` revokes one |
+| `GET /oauth/userinfo` | Bearer token with the `identity` scope -> pairwise `sub`, `@handle`, picture |
+| `POST /oauth/revoke` | Revokes an OAuth grant and all of its tokens |
+| `GET /id` | Glyph ID page: profile, devices, connected apps, storage and sync |
 
 Types come from the shared `glyph-protocol` crate. Errors are `ApiError` JSON; rate limits
 answer `429` with `retry_after_s` and a `Retry-After` header. Clients send an anonymous
@@ -237,6 +242,23 @@ workflows sign with the repository secret `GLYPH_RELEASE_KEY`
 
 Docker: `docker build -t glyph-server .` then
 `docker run -p 8787:8787 -e YOUTUBE_API_KEY=... glyph-server`.
+
+## Glyph ID
+
+The account is also the Glyph ID: one `@handle` for the web player, the apps,
+plugins, jams, share links and third-party apps that sign in with Glyph. The
+page at `/id` lists devices, connected apps, storage and sync; it signs in with
+the normal pairing code and shares the web player's browser session.
+
+Apps use OAuth 2.1 with S256 PKCE (`/oauth/register`, `/oauth/authorize`,
+`/oauth/token`, `/oauth/userinfo`, `/oauth/revoke`). A client asks for a scope,
+the reader approves the request in Glyph, and the token can identify the account
+without exposing its internal id. The current scopes are `identity` and `mcp`;
+`glyph` is accepted as the old name of `mcp`.
+
+The first-party services and scopes live in
+`crates/glyph-server-core/src/accounts/services.rs`; adding a service there makes
+it appear on `/id` after a deploy. Details: [docs/GLYPH_ID.md](docs/GLYPH_ID.md).
 
 ## Development
 
