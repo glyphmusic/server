@@ -1,16 +1,25 @@
-﻿# Changelog
+# Changelog
 
 ## Unreleased
 
 ### Added
 
-- **Glyph ID (`/id`)**: one page for the whole account: profile, signed-in devices, connected apps, storage use and the sync state. It signs in with the normal pairing code (approve it under **Settings › Account → Add a device**) and shares the web player's browser session. No migration.
-- **OAuth scopes, `GET /oauth/userinfo` and `POST /oauth/revoke`**: apps can now sign in with Glyph through the existing OAuth 2.1 + PKCE issuer, ask for `identity` or `mcp`, identify the account by a stable pairwise subject, and have their grant revoked. `glyph` remains the old name of `mcp`; clients without a scope keep `mcp`. The issuer and the approval flow keep working when the AI relay is turned off.
-- **Service catalog and connected apps (`GET /v1/services`, `GET /v1/account/services`, `DELETE /v1/account/services/{id}`)**: the first-party Glyph surfaces are listed from code, and every OAuth app or manual token on an account can be inspected and revoked on `/id`.
+- **Block an account from the Companion (`POST /admin/v1/accounts/{handle}/companion`, `{ "blocked": true }`)**: its signed-in YouTube audio, download and video streams answer 403 `companion_blocked`. No migration.
+- **Short links for the apps (`/x`, `/github`, `/source`, `/issues`, `/releases`, `/plugin-guide`, `/status`; `/source/browser`, `/issues/browser`, `/releases/browser` for Glyph Browser)** and **update feeds (`/updates/music`, `/updates/browser`)**: redirects, so where an app link leads can change without a new app version. No migration.
+- **Product subdomains (`id.glyph.my`, `music.glyph.my`, `browser.glyph.my`, `errors.glyph.my`)**: dedicated host-aware routing for Glyph ID at `id.glyph.my/`, a Glyph Browser landing page at `browser.glyph.my/`, product-specific `/download` pages on `music.glyph.my/download` and `browser.glyph.my/download`, distinct titlebar product labels (`glyph | Music`, `glyph | Browser`, `glyph | ID`, `glyph | Docs`, `glyph | Errors`), product-specific SVG favicons (`/favicon-music.svg`, `/favicon-browser.svg`, `/favicon-id.svg`), an ASCII padlock mark on Glyph ID, canonical redirects across `*.glyph.my`, WebAuthn `ACCOUNT_EXTRA_ORIGINS` support across subdomains, public MCP host isolation on `docs.glyph.my` and `errors.glyph.my`, and `GX-BRW-*` browser error codes on `errors.glyph.my` (self-hosted servers keep all local paths working).
+- **Glyph ID (`id.glyph.my`)**: self-contained account hub with inline `@handle` rename (live availability check), signed-in devices (inline rename, pairing code approval, remove, sign out all), connected OAuth apps & AI assistant (MCP) management (relay switch, manual MCP token generator, inline session rename & revoke), in-page OAuth 2.1 approval (`id.glyph.my/#oauth=<id>`), same-origin passkeys & password management, one-time recovery code generator, account deletion, storage/sync overview, and `GX-*` error code links. No migration.
+- **OAuth 2.1 discovery & consent (`GET /.well-known/openid-configuration`, `GET /oauth/authorize`, `GET /oauth/userinfo`, `POST /oauth/revoke`)**: apps can sign in with Glyph through the OAuth 2.1 + PKCE issuer, ask for `identity` or `mcp`, approve directly via **Approve in Glyph ID** (`id.glyph.my/#oauth=<id>`) alongside backwards-compatible Glyph Web and `@handle` device approval, identify the account by a stable pairwise subject, and revoke grants. `glyph` remains the old name of `mcp`; clients without a scope keep `mcp`. The issuer and approval flow keep working when the AI relay is turned off.
+- **Delete an app's data (`DELETE /v1/account/data`, body `{ "app": "music" | "browser" | "all", "confirm_handle" }`)**: removes the synced data of Glyph Music (library, playlists, settings, pictures, plugins) or Glyph Browser (bookmarks), or both, and keeps the Glyph ID. Devices drop their copy on their next sync. No migration.
+- **Glyph ID pages**: the account hub is split into pages (Overview, Devices, Connected apps, Security, Apps & data, `#devices` etc.); Apps & data shows whether you are signed in to Glyph Music and Glyph Browser and lets you delete their data; the pages work on phones.
+- **Product & service catalog (`GET /v1/services`, `GET /v1/account/services`, `DELETE /v1/account/services/{id}`)**: lists first-party Glyph products (`music`, `browser`, `web`, `id`) and services (`plugins`, `jam`, `docs`, `errors`, `share`, `ai`) with canonical subdomain URLs on `*.glyph.my` and local paths on self-hosted servers.
 
 ### Changed
 
-- **The site's Log in link** now opens `/id` instead of the web player's account settings.
+- **`GET /admin/v1/jams` returns only `created_at` per room**: no code, host, members or track anymore. Older apps need the update to show this card. No migration.
+- **No template artist pictures**: `GET /v1/artist` and `POST /v1/artists/meta` skip YouTube's "no picture" avatars (a flat coloured square with one letter) and take the next real picture instead. No migration.
+- **Faster artist pages**: `GET /v1/artist` answers from the stored page at once; checking for new releases, indexing more albums and re-reading song ratings and similar-artist badges now run after the answer (Workers `waitUntil`, a Tokio task on self-hosted servers), and ratings/badges are re-read at most every 6 hours instead of on every request (~120 fewer cache reads per page view).
+- **Faster covers**: `POST /v1/cover/img` makes only the asked size, from the CDN's own copy of about that size when there is one (a ~15 KB file for a list row instead of the 1000 px original), and stores it and the cover lookup after the answer.
+- **Glyph website (`/`, `/download`, `/id`)**: added a products section on the landing page (Glyph Music, Glyph Browser and Glyph ID), added a Glyph Music / Glyph Browser product switcher to `/download` (`?app=music|browser`), and routed the site's Log in link to `/id`.
 
 ## 0.14.3 - 2026-12-06
 

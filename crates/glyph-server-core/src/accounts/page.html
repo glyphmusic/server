@@ -5,280 +5,302 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="color-scheme" content="dark">
-<title>Glyph Account</title>
+<title>Sign in · Glyph ID</title>
+<link rel="icon" type="image/svg+xml" href="/favicon-id.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&display=swap">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
 <!-- Argon2id in the browser, so the password never leaves this device. -->
 <script src="https://cdn.jsdelivr.net/npm/hash-wasm@4.11.0/dist/argon2.umd.min.js" integrity="sha384-6mJke07CAj4K6ugAGS0QPHLljuO28/vFpEliPzBQS50ap5NYTFLfJCsgTZs8CvUB" crossorigin="anonymous"></script>
+<style>/*PANEL*/</style>
 <style>
-/* Layout: one narrow terminal column, left-aligned, text-drawn frames. */
-:root {
-  --bg: #0c0c0b;
-  --fg: #dedbd2;
-  --dim: #77746b;
-  --line: #34322d;
-  --ok: #93c27f;
-  --bad: #e0675c;
-  --mono: "JetBrains Mono", Consolas, "Cascadia Mono", Menlo, monospace;
-  color-scheme: dark;
-}
-* { box-sizing: border-box; }
-html, body { background: var(--bg); color: var(--fg); }
-body {
-  margin: 0;
-  font: 14px/1.6 var(--mono);
-  font-variant-ligatures: none;
-  padding-block: 8vh 48px;
-  padding-left: max(16px, env(safe-area-inset-left, 0px));
-  padding-right: max(16px, env(safe-area-inset-right, 0px));
-}
-main { max-width: 58ch; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }
-pre { margin: 0; font: inherit; }
-.logo { color: var(--dim); font-size: 12px; line-height: 1.15; }
-.rule { color: var(--line); overflow: hidden; white-space: nowrap; }
-.rule b { color: var(--fg); font-weight: 600; }
-.dim { color: var(--dim); }
-.row { display: flex; gap: 2ch; flex-wrap: wrap; align-items: baseline; }
-.code { letter-spacing: 0.15em; font-weight: 600; }
-.tabs { display: flex; gap: 2ch; }
-.tabs button { padding: 0 1ch; }
-button {
-  font: inherit; color: var(--fg); background: none; border: 0; padding: 0; cursor: pointer;
-}
-button:hover, button:focus-visible { background: var(--fg); color: var(--bg); outline: none; }
-button.on { background: var(--fg); color: var(--bg); }
-button:disabled { color: var(--dim); background: none; cursor: default; }
-.act {
-  width: 100%; display: flex; justify-content: space-between; gap: 2ch;
-  border: 1px solid var(--fg); padding: 9px 2ch; text-align: left;
-}
-.act::after { content: "->"; }
-.act:disabled { border-color: var(--line); }
-.act.alt { border-color: var(--line); }
-.act.alt:hover, .act.alt:focus-visible { border-color: var(--fg); }
-.act.danger { border-color: var(--bad); color: var(--bad); }
-.act.danger:hover, .act.danger:focus-visible { background: var(--bad); color: var(--bg); }
-.or { display: flex; align-items: center; gap: 1ch; color: var(--dim); }
-.or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
-.quiet { align-self: flex-start; color: var(--dim); }
-.quiet:hover, .quiet:focus-visible { background: none; color: var(--fg); text-decoration: underline; }
-.tabs { border-bottom: 1px solid var(--line); gap: 0; }
-.tabs button { padding: 2px 2ch 4px; }
-.tabs button + button { border-left: 1px solid var(--line); }
-.code-line { display: flex; justify-content: space-between; gap: 2ch; border: 1px dashed var(--line); padding: 7px 2ch; }
-.field { display: flex; flex-direction: column; gap: 4px; }
-.field label { color: var(--dim); }
-.input { display: flex; align-items: center; border: 1px solid var(--line); padding: 6px 1ch; }
-.input:focus-within { border-color: var(--dim); }
-.input span { color: var(--dim); }
-.input input {
-  flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--fg); font: inherit;
-}
-.note { color: var(--dim); }
-.note.ok { color: var(--ok); }
-.note.bad, .err { color: var(--bad); }
-.err:empty { display: none; }
-.box { border: 1px dashed var(--dim); padding: 10px 2ch; letter-spacing: 0.05em; word-break: break-all; user-select: all; }
-/* Recovery code: hidden behind a blur until clicked. */
-.secret { position: relative; cursor: pointer; user-select: none; }
-.secret #rcode { filter: blur(6px); transition: filter .15s; }
-.secret::after { content: attr(data-hint); position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--fg); }
-.secret:hover #rcode, .secret:focus-visible #rcode { filter: blur(5px); }
-.box.shown { cursor: auto; user-select: all; }
-.box.shown::after { content: none; }
-.box.shown #rcode { filter: none; }
-.dev { display: flex; gap: 2ch; align-items: baseline; }
-.dev span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dev button { color: var(--bad); }
-.dev button:hover { background: var(--bad); color: var(--bg); }
-.stack { display: flex; flex-direction: column; gap: 14px; }
-[hidden] { display: none !important; }
-@media (max-width: 420px) { .logo { font-size: 9px; } }
+  /* The sign-in a Glyph app opens: the Glyph ID page's sign-in card
+     (site/id.html .id-auth / .id-authcard), same buttons, inputs and notes. */
+  [hidden] { display: none !important; }
+  @keyframes idfade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  @keyframes idspin { to { transform: rotate(360deg); } }
+  .id-auth { display: grid; place-items: center; min-height: calc(100vh - 160px); padding: 20px 0 60px; }
+  .id-authcard { width: 100%; max-width: 460px; padding: 28px; border-radius: 14px; background: #111113; animation: idfade .24s var(--ease) both; }
+  .id-authcard h2 { margin: 0 0 6px; font-size: 20px; font-weight: 600; color: #fff; }
+  .id-badge { display: inline-flex; align-items: center; height: 24px; margin-bottom: 16px; padding: 0 9px; border-radius: 6px; background: rgba(255, 95, 210, .12); font: 600 12px var(--font); color: var(--pink); }
+  .id-note { margin: 8px 0 0; font-size: 12.5px; line-height: 1.65; color: var(--faint); }
+  .id-note.ok { color: #9be7b4; }
+  .id-note.bad { color: hsl(355 86% 72%); }
+  .id-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 38px; padding: 0 16px; border-radius: 8px; background: #fff; font-size: 13px; font-weight: 600; color: #000; transition: opacity .14s ease-out, transform .18s var(--ease), background-color .14s ease-out; }
+  .id-btn:hover { opacity: .88; }
+  .id-btn:active { transform: scale(.97); }
+  .id-btn:disabled { opacity: .45; cursor: default; }
+  .id-btn.alt { background: rgba(255, 255, 255, .08); color: #fff; }
+  .id-btn.alt:hover { background: rgba(255, 255, 255, .13); opacity: 1; }
+  .id-btn.danger { background: rgba(239, 68, 68, .16); color: #fca5a5; }
+  .id-btn.danger:hover { background: rgba(239, 68, 68, .25); opacity: 1; }
+  .id-btn.sm { height: 30px; padding: 0 11px; font-size: 12px; border-radius: 7px; }
+  .id-btn.wide { width: 100%; }
+  .id-spin { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(0, 0, 0, .18); border-top-color: currentColor; animation: idspin .8s linear infinite; }
+  .id-btn.alt .id-spin, .id-btn.danger .id-spin { border-color: rgba(255, 255, 255, .16); border-top-color: var(--pink); }
+  .id-err { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 4px 0 0; font-size: 12.5px; color: hsl(355 86% 72%); animation: idfade .18s var(--ease) both; }
+  .id-err:empty { display: none; }
+  .id-ok { margin: 4px 0 0; font-size: 13px; line-height: 1.6; color: #9be7b4; animation: idfade .18s var(--ease) both; }
+  .id-ecode { display: inline-flex; align-items: center; height: 21px; padding: 0 7px; border-radius: 5px; background: rgba(255, 255, 255, .07); font: 600 11px var(--mono); color: rgba(255, 255, 255, .86); }
+  .id-coderow { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding: 12px 14px; border: 1px dashed rgba(255, 255, 255, .22); border-radius: 10px; font-size: 12.5px; color: var(--faint); animation: idfade .2s var(--ease) both; }
+  .id-coderow b { font: 700 17px var(--mono); letter-spacing: .12em; color: var(--pink); }
+  .lp-stack { display: flex; flex-direction: column; gap: 12px; margin-top: 18px; }
+  .lp-stack .seg { align-self: flex-start; }
+  .lp-field { display: flex; flex-direction: column; gap: 6px; }
+  .lp-field label { font-size: 12.5px; font-weight: 500; color: var(--dim); }
+  .lp-input { display: flex; align-items: center; height: 38px; padding: 0 12px; border-radius: 8px; background: rgba(255, 255, 255, .07); transition: background-color .14s ease-out, box-shadow .14s ease-out; }
+  .lp-input:focus-within { background: rgba(255, 255, 255, .11); box-shadow: inset 0 0 0 1px rgba(255, 95, 210, .45); }
+  .lp-input span { color: var(--faint); font-size: 13.5px; margin-right: 2px; }
+  .lp-input input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: none; color: #fff; font: 500 13.5px var(--font); }
+  .lp-input input::placeholder { color: rgba(255, 255, 255, .32); font-weight: 400; }
+  .lp-or { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--faint); }
+  .lp-or::before, .lp-or::after { content: ""; flex: 1; border-top: 1px solid rgba(255, 255, 255, .08); }
+  .lp-link { align-self: flex-start; font-size: 12.5px; color: var(--faint); text-decoration: underline; text-decoration-color: rgba(255, 255, 255, .25); text-underline-offset: 3px; transition: color .14s ease-out; }
+  .lp-link:hover { color: #fff; text-decoration-color: var(--pink); }
+  /* Recovery code: blurred until clicked (copy and download work either way). */
+  .id-secret { padding: 14px 16px; border-radius: 10px; background: #0a0a0c; border: 1px solid rgba(255, 255, 255, .08); animation: idfade .2s var(--ease) both; }
+  .id-secret-val { position: relative; margin: 0 0 10px; padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, .05); font: 600 13px/1.5 var(--mono); color: #fff; word-break: break-all; cursor: pointer; user-select: none; }
+  .id-secret-val #rcode { filter: blur(6px); transition: filter .18s ease-out; }
+  .id-secret-val::after { content: attr(data-hint); position: absolute; inset: 0; display: grid; place-items: center; font: 500 12.5px var(--font); color: #fff; transition: opacity .18s ease-out; }
+  .id-secret-val.shown { cursor: auto; user-select: all; }
+  .id-secret-val.shown #rcode { filter: none; }
+  .id-secret-val.shown::after { opacity: 0; }
+  .id-rowfoot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .lp-devs { display: flex; flex-direction: column; border-radius: 10px; background: #0a0a0c; padding: 2px 14px; }
+  .lp-dev { display: flex; align-items: center; gap: 12px; min-height: 46px; }
+  .lp-dev + .lp-dev { border-top: 1px solid rgba(255, 255, 255, .06); }
+  .lp-dev span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: #fff; }
+  .lp-dev small { color: var(--faint); font-size: 12px; margin-left: 6px; }
+  @media (max-width: 860px) {
+    .id-auth { min-height: 50vh; padding: 8px 0 40px; }
+    .id-authcard { padding: 22px; }
+  }
+  @media (max-width: 560px) {
+    .id-auth { place-items: start stretch; min-height: 0; padding: 4px 0 32px; }
+    .id-authcard { padding: 4px 2px; background: none; }
+    .id-rowfoot > * { flex: 1 1 auto; justify-content: center; }
+  }
 </style>
 </head>
 <body>
-<main>
-<pre class="logo" aria-label="Glyph">       _             _
-  __ _| |_   _ _ __ | |__
- / _` | | | | | '_ \| '_ \
-| (_| | | |_| | |_) | | | |
- \__, |_|\__, | .__/|_| |_|
- |___/   |___/|_|</pre>
+<!--TITLEBAR-->
 
-<section class="stack" id="start">
-  <div>
-    <pre class="rule" id="rule-start"></pre>
-    <div class="dim" id="lead" data-t="lead"></div>
-  </div>
-  <div class="code-line" id="codebox" hidden><span class="dim" data-t="code"></span><span class="code" id="ucode"></span></div>
+<div class="win">
+  <aside class="nav" id="menu" aria-label="Glyph ID">
+    <div class="mhead"><!--MBACK--><h2>Glyph ID</h2><span class="sp"></span></div>
+    <div class="list">
+      <div class="gl">Account</div>
+      <a class="pg on" href="#" data-close><span class="nm">Sign in</span></a>
+      <a class="pg" href="<!--ID_HREF-->"><span class="nm">Your Glyph ID</span></a>
+      <div class="gl">Glyph</div>
+      <a class="pg" href="<!--MUSIC_HREF-->"><span class="nm">Glyph Music</span></a>
+      <!--BROWSER--><a class="pg" href="<!--BROWSER_HREF-->"><span class="nm">Glyph Browser</span></a><!--/BROWSER-->
+      <a class="pg" href="<!--WEB_HREF-->"><span class="nm">Glyph Web</span></a>
+      <a class="pg" href="https://docs.glyph.my/glyph-id"><span class="nm">Docs</span></a>
+      <a class="pg" href="<!--ERRORS_HREF-->"><span class="nm">Errors</span></a>
+    </div>
+    <!--MSITE-->
+  </aside>
 
-  <div class="stack" id="p-me" hidden>
-    <button class="act" id="go-me" type="button"></button>
-    <button class="quiet" id="t-other" type="button" data-t="other"></button>
-  </div>
+  <main class="content">
+    <div class="id-auth">
+      <div class="id-authcard">
+        <div class="id-badge">Glyph ID</div>
+        <h2 id="title" data-t="title"></h2>
+        <p class="id-note" id="lead" data-t="lead"></p>
 
-  <div class="tabs" id="seg">
-    <button id="t-in" class="on" data-t="signin"></button>
-    <button id="t-new" data-t="create"></button>
-  </div>
+        <section id="start">
+          <div class="id-coderow" id="codebox" hidden><span data-t="code"></span><b id="ucode"></b></div>
 
-  <form class="stack" id="p-in" autocomplete="on">
-    <div class="field">
-      <label for="in-handle" data-t="handle"></label>
-      <div class="input"><span>@</span><input id="in-handle" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
-    </div>
-    <div class="field">
-      <label for="in-pw" data-t="password"></label>
-      <div class="input"><input id="in-pw" name="password" type="password" autocomplete="current-password"></div>
-    </div>
-    <button class="act" id="go-pw" type="submit" data-t="signin"></button>
-    <div class="or" data-t="or"></div>
-    <button class="act alt" id="go-in" type="button" data-t="passkey"></button>
-    <button class="quiet" id="t-rec" type="button" data-t="recover_q"></button>
-  </form>
+          <div class="lp-stack" id="p-me" hidden>
+            <button class="id-btn wide" id="go-me" type="button"></button>
+            <button class="lp-link" id="t-other" type="button" data-t="other"></button>
+          </div>
 
-  <form class="stack" id="p-new" hidden autocomplete="on">
-    <div class="field">
-      <label for="handle" data-t="handle"></label>
-      <div class="input"><span>@</span><input id="handle" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20"></div>
-      <div class="note" id="handle-hint" data-t="rules"></div>
-    </div>
-    <div class="field">
-      <label for="new-pw" data-t="password"></label>
-      <div class="input"><input id="new-pw" name="new-password" type="password" autocomplete="new-password"></div>
-    </div>
-    <div class="field">
-      <label for="new-pw2" data-t="repeat"></label>
-      <div class="input"><input id="new-pw2" type="password" autocomplete="new-password"></div>
-      <div class="note" data-t="pw_rules"></div>
-    </div>
-    <button class="act" id="go-pw-new" type="submit" data-t="create_btn"></button>
-    <div class="or" data-t="or"></div>
-    <button class="act alt" id="go-new" type="button" disabled data-t="passkey_alt"></button>
-  </form>
+          <div class="lp-stack" id="seg-wrap">
+            <div class="seg" id="seg" role="tablist">
+              <button class="o on" id="t-in" type="button" role="tab" data-t="signin"></button>
+              <button class="o" id="t-new" type="button" role="tab" data-t="create"></button>
+            </div>
+          </div>
 
-  <div class="stack" id="p-link" hidden>
-    <div class="tabs" id="sec-tabs">
-      <button id="s-pk" data-t="sec_tab_pk"></button>
-      <button id="s-pw" data-t="sec_tab_pw"></button>
-      <button id="s-rc" data-t="sec_tab_rc"></button>
-      <button id="s-del" data-t="sec_tab_del"></button>
-    </div>
-    <div class="stack" id="sec-pk">
-      <button class="act" id="go-link" data-t="createpk"></button>
-    </div>
-    <form class="stack" id="sec-pw" hidden autocomplete="on">
-      <div class="field">
-        <label for="link-pw" data-t="password"></label>
-        <div class="input"><input id="link-pw" name="new-password" type="password" autocomplete="new-password"></div>
+          <form class="lp-stack" id="p-in" autocomplete="on">
+            <div class="lp-field">
+              <label for="in-handle" data-t="handle"></label>
+              <div class="lp-input"><span>@</span><input id="in-handle" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+            </div>
+            <div class="lp-field">
+              <label for="in-pw" data-t="password"></label>
+              <div class="lp-input"><input id="in-pw" name="password" type="password" autocomplete="current-password"></div>
+            </div>
+            <button class="id-btn wide" id="go-pw" type="submit" data-t="signin"></button>
+            <div class="lp-or" data-t="or"></div>
+            <button class="id-btn alt wide" id="go-in" type="button" data-t="passkey"></button>
+            <button class="lp-link" id="t-rec" type="button" data-t="recover_q"></button>
+          </form>
+
+          <form class="lp-stack" id="p-new" hidden autocomplete="on">
+            <div class="lp-field">
+              <label for="handle" data-t="handle"></label>
+              <div class="lp-input"><span>@</span><input id="handle" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20"></div>
+              <p class="id-note" id="handle-hint" data-t="rules"></p>
+            </div>
+            <div class="lp-field">
+              <label for="new-pw" data-t="password"></label>
+              <div class="lp-input"><input id="new-pw" name="new-password" type="password" autocomplete="new-password"></div>
+            </div>
+            <div class="lp-field">
+              <label for="new-pw2" data-t="repeat"></label>
+              <div class="lp-input"><input id="new-pw2" type="password" autocomplete="new-password"></div>
+              <p class="id-note" data-t="pw_rules"></p>
+            </div>
+            <button class="id-btn wide" id="go-pw-new" type="submit" data-t="create_btn"></button>
+            <div class="lp-or" data-t="or"></div>
+            <button class="id-btn alt wide" id="go-new" type="button" disabled data-t="passkey_alt"></button>
+          </form>
+
+          <div class="lp-stack" id="p-link" hidden>
+            <div class="seg" id="sec-tabs" role="tablist">
+              <button class="o" id="s-pk" type="button" role="tab" data-t="sec_tab_pk"></button>
+              <button class="o" id="s-pw" type="button" role="tab" data-t="sec_tab_pw"></button>
+              <button class="o" id="s-rc" type="button" role="tab" data-t="sec_tab_rc"></button>
+              <button class="o" id="s-del" type="button" role="tab" data-t="sec_tab_del"></button>
+            </div>
+            <div class="lp-stack" id="sec-pk">
+              <button class="id-btn wide" id="go-link" type="button" data-t="createpk"></button>
+            </div>
+            <form class="lp-stack" id="sec-pw" hidden autocomplete="on">
+              <div class="lp-field">
+                <label for="link-pw" data-t="password"></label>
+                <div class="lp-input"><input id="link-pw" name="new-password" type="password" autocomplete="new-password"></div>
+              </div>
+              <div class="lp-field">
+                <label for="link-pw2" data-t="repeat"></label>
+                <div class="lp-input"><input id="link-pw2" type="password" autocomplete="new-password"></div>
+                <p class="id-note" data-t="pw_rules"></p>
+              </div>
+              <button class="id-btn wide" id="go-link-pw" type="submit" data-t="pw_save"></button>
+            </form>
+            <div class="lp-stack" id="sec-rc" hidden>
+              <p class="id-note" data-t="rc_gen_note"></p>
+              <button class="id-btn wide" id="go-link-rc" type="button" data-t="rc_gen_btn"></button>
+            </div>
+            <form class="lp-stack" id="sec-del" hidden autocomplete="off">
+              <div class="lp-field">
+                <label for="del-handle" id="del-label" data-t="del_confirm"></label>
+                <div class="lp-input"><span>@</span><input id="del-handle" autocapitalize="none" spellcheck="false"></div>
+              </div>
+              <button class="id-btn danger wide" id="go-link-del" type="submit" data-t="del_btn"></button>
+            </form>
+          </div>
+
+          <div class="lp-stack" id="p-rec" hidden>
+            <div class="lp-field">
+              <label for="r-handle" data-t="handle"></label>
+              <div class="lp-input"><span>@</span><input id="r-handle" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+            </div>
+            <div class="lp-field">
+              <label for="r-code" data-t="rc_label"></label>
+              <div class="lp-input"><input id="r-code" placeholder="glyph-rc-" autocomplete="off" spellcheck="false"></div>
+            </div>
+            <button class="id-btn wide" id="go-rec" type="button" data-t="recover"></button>
+            <button class="lp-link" id="t-back" type="button" data-t="back_q"></button>
+          </div>
+
+          <div class="lp-stack"><div class="id-err" id="err"></div></div>
+        </section>
+
+        <section class="lp-stack" id="done" hidden>
+          <p class="id-ok" id="done-lead"></p>
+          <div class="lp-stack" id="rc" hidden style="margin-top:0">
+            <div class="id-secret">
+              <div class="id-secret-val" id="rcbox" tabindex="0" role="button"><span id="rcode"></span></div>
+              <div class="id-rowfoot">
+                <button class="id-btn alt sm" id="rc-show" type="button" data-t="rc_show"></button>
+                <button class="id-btn alt sm" id="rc-copy" type="button" data-t="rc_copy"></button>
+                <button class="id-btn alt sm" id="rc-dl" type="button" data-t="rc_dl"></button>
+              </div>
+              <p class="id-note" data-t="rc"></p>
+            </div>
+          </div>
+          <div class="lp-stack" id="full" hidden style="margin-top:0">
+            <p class="id-note bad" data-t="full"></p>
+            <div class="lp-devs" id="devs"></div>
+          </div>
+          <div class="id-err" id="err2"></div>
+        </section>
       </div>
-      <div class="field">
-        <label for="link-pw2" data-t="repeat"></label>
-        <div class="input"><input id="link-pw2" type="password" autocomplete="new-password"></div>
-        <div class="note" data-t="pw_rules"></div>
-      </div>
-      <button class="act" id="go-link-pw" type="submit" data-t="pw_save"></button>
-    </form>
-    <div class="stack" id="sec-rc" hidden>
-      <div class="note" data-t="rc_gen_note"></div>
-      <button class="act" id="go-link-rc" type="button" data-t="rc_gen_btn"></button>
     </div>
-    <form class="stack" id="sec-del" hidden autocomplete="off">
-      <div class="field">
-        <label for="del-handle" id="del-label" data-t="del_confirm"></label>
-        <div class="input"><span>@</span><input id="del-handle" autocapitalize="none" spellcheck="false"></div>
-      </div>
-      <button class="act danger" id="go-link-del" type="submit" data-t="del_btn"></button>
-    </form>
-  </div>
+  </main>
+</div>
 
-  <div class="stack" id="p-rec" hidden>
-    <div class="field">
-      <label for="r-handle" data-t="handle"></label>
-      <div class="input"><span>@</span><input id="r-handle" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
-    </div>
-    <div class="field">
-      <label for="r-code" data-t="rc_label"></label>
-      <div class="input"><input id="r-code" placeholder="glyph-rc-" autocomplete="off" spellcheck="false"></div>
-    </div>
-    <button class="act" id="go-rec" data-t="recover"></button>
-    <button class="quiet" id="t-back" data-t="back_q"></button>
-  </div>
-
-  <div class="err" id="err"></div>
-</section>
-
-<section class="stack" id="done" hidden>
-  <pre class="rule" id="rule-done"></pre>
-  <div class="note ok" id="done-lead"></div>
-  <div class="stack" id="rc" hidden>
-    <div class="box secret" id="rcbox" tabindex="0" role="button"><span id="rcode"></span></div>
-    <div class="row"><button id="rc-show" data-t="rc_show"></button><button id="rc-copy" data-t="rc_copy"></button><button id="rc-dl" data-t="rc_dl"></button></div>
-    <div class="dim" data-t="rc"></div>
-  </div>
-  <div class="stack" id="full" hidden>
-    <div class="note bad" data-t="full"></div>
-    <div class="stack" id="devs"></div>
-  </div>
-  <div class="err" id="err2"></div>
-</section>
-</main>
 <script>
 "use strict";
-const T = { title:"sign in", lead:"your library on every device.", link_title:"add passkey", link_lead:"sign in as @{h} without a password from now on.", pw_set_title:"set password", pw_chg_title:"change password", pw_lead:"set or change the password for @{h}. other devices stay signed in.", pw_save:"save password", pw_saved:"password saved. you can close this tab.", rc_title:"recovery code", rc_lead:"generate a new recovery code for @{h}. the previous one stops working.", rc_gen_note:"store the new code safely. it is shown only once.", rc_gen_btn:"generate new recovery code", rc_done:"new recovery code created. save it, then close this tab.", del_title:"delete account", del_lead:"permanently delete @{h} and all synced library data.", del_confirm:"type your handle to confirm", del_btn:"delete account", del_done:"account deleted. you can close this tab.", handle_mismatch:"handle does not match.", sec_tab_pk:"passkey", sec_tab_pw:"password", sec_tab_rc:"recovery", sec_tab_del:"delete", code:"code in glyph", signin:"sign in", create:"new account", passkey:"continue with passkey", createpk:"create passkey", recover:"sign in with recovery code", recover_q:"lost your passkey? use a recovery code", password:"password", repeat:"repeat password", or:"or", create_btn:"create account", passkey_alt:"create a passkey instead", pw_rules:"at least 10 characters. it is hashed on this device, the server never sees it.", pw_short:"the password needs at least 10 characters.", pw_mismatch:"the passwords do not match.", login_failed:"handle or password wrong.", fill:"enter handle and password.", nokdf:"could not load the password module. reload the page or use a passkey.", back_q:"back to passkey", handle:"handle", rules:"3-20 characters: a-z 0-9 _", rc_label:"recovery code", rc:"your recovery code. store it somewhere safe, it is shown only once.", rc_reveal:"click to show", rc_show:"[show]", rc_hide:"[hide]", rc_copy:"[copy]", rc_copied:"[copied]", rc_dl:"[download .txt]", full:"device limit reached. remove one device to finish:", back:"done. close this tab and go back to glyph.", linked:"passkey added. you can close this tab.", remove:"remove", free:"is free", taken:"is taken", invalid:"3-20 characters: a-z 0-9 _", reserved:"is reserved", expired:"this sign-in expired. start again in glyph.", nopk:"this browser cannot use passkeys. use a pairing code in glyph instead.", failed:"that did not work. try again.", cancelled:"cancelled.", cont:"continue as @{h}", other:"use another account", remember_expired:"please sign in again." };
+const T = { title:"Sign in to Glyph", lead:"Use your Glyph ID to get your library on every device.", done_title:"Signed in as @{h}", link_title:"Add a passkey", link_lead:"Sign in as @{h} without a password from now on.", pw_set_title:"Set a password", pw_chg_title:"Change password", pw_lead:"Set or change the password for @{h}. Other devices stay signed in.", pw_save:"Save password", pw_saved:"Password saved. You can close this tab.", rc_title:"Recovery code", rc_lead:"Make a new recovery code for @{h}. The old one stops working.", rc_gen_note:"Keep the new code somewhere safe. It is shown only once.", rc_gen_btn:"Make a new recovery code", rc_done:"New recovery code made. Save it, then close this tab.", del_title:"Delete account", del_lead:"Permanently delete @{h} and all synced library data.", del_confirm:"Type your handle to confirm", del_btn:"Delete account", del_done:"Account deleted. You can close this tab.", handle_mismatch:"The handle does not match.", sec_tab_pk:"Passkey", sec_tab_pw:"Password", sec_tab_rc:"Recovery", sec_tab_del:"Delete", code:"Code in Glyph", signin:"Sign in", create:"New account", passkey:"Continue with passkey", createpk:"Create passkey", recover:"Sign in with recovery code", recover_q:"Lost your passkey? Use a recovery code", password:"Password", repeat:"Repeat password", or:"or", create_btn:"Create account", passkey_alt:"Create a passkey instead", pw_rules:"At least 10 characters. It is hashed on this device, the server never sees it.", pw_short:"The password needs at least 10 characters.", pw_mismatch:"The passwords do not match.", login_failed:"Handle or password is wrong.", fill:"Enter your handle and password.", nokdf:"The password module did not load. Reload the page or use a passkey.", back_q:"Back to sign in", handle:"Handle", rules:"3-20 characters: a-z, 0-9 and _", rc_label:"Recovery code", rc:"Your recovery code. Keep it somewhere safe, it is shown only once.", rc_reveal:"Click to show", rc_show:"Show", rc_hide:"Hide", rc_copy:"Copy", rc_copied:"Copied", rc_dl:"Download .txt", full:"This account is at its device limit. Remove one device to finish:", back:"Done. Close this tab and go back to Glyph.", linked:"Passkey added. You can close this tab.", remove:"Remove", free:"is free", taken:"is taken", invalid:"3-20 characters: a-z, 0-9 and _", reserved:"is reserved", expired:"This sign-in expired. Start again in Glyph.", nopk:"This browser cannot use passkeys. Use your password or a pairing code in Glyph instead.", failed:"That did not work. Try again.", cancelled:"Cancelled.", cont:"Continue as @{h}", other:"Use another account", remember_expired:"Please sign in again." };
 document.querySelectorAll("[data-t]").forEach(e => { e.textContent = T[e.dataset.t]; });
 const $ = id => document.getElementById(id);
 const loginId = location.pathname.split("/").filter(Boolean).pop();
 const initAction = new URLSearchParams(location.search).get("action") || "passkey";
 let pageSecret = null, limit = 5, linkInfo = null;
 
-// "-- title -------------" filling the column.
-function rule(id, label) {
-  const el = $(id);
-  el.innerHTML = "";
-  const b = document.createElement("b");
-  b.textContent = label;
-  el.append("-- ", b, " " + "-".repeat(80));
+function heading(title, lead) {
+  $("title").textContent = title;
+  $("lead").textContent = lead || "";
+  $("lead").hidden = !lead;
 }
-rule("rule-start", T.title);
 
 const b2a = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const a2b = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)).buffer;
 async function api(path, body, method) {
   const r = await fetch(path, { method: method || "POST", headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { const e = new Error(j.message || r.status); e.code = j.code; throw e; }
+  if (!r.ok) { const e = new Error(j.message || r.status); e.code = j.code; e.error_code = j.error_code; throw e; }
   return j;
+}
+// Message, then the GX code as a small pill (like the Glyph ID page).
+function say(el, text, e) {
+  el.textContent = "";
+  const s = document.createElement("span");
+  s.textContent = text;
+  el.append(s);
+  if (e && e.error_code) {
+    const c = document.createElement("span");
+    c.className = "id-ecode";
+    c.textContent = String(e.error_code).toLowerCase();
+    el.append(c);
+  }
 }
 function fail(e, where) {
   const el = $(where || "err");
-  const gx = e && e.error_code ? (" · " + String(e.error_code).toLowerCase()) : "";
-  if (e && e.name === "NotAllowedError") { el.textContent = "!! " + T.cancelled + gx; return; }
-  if (e && T[e.code] && !e.code.startsWith("handle_")) { el.textContent = "!! " + T[e.code] + gx; return; }
-  el.textContent = "!! " + (e && e.code === "login_expired" ? T.expired
-    : (e && e.code && e.code.startsWith("handle_")) ? ("@ " + (T[e.code.slice(7)] || T.failed)) : T.failed) + gx;
+  if (e && e.name === "NotAllowedError") { say(el, T.cancelled, e); return; }
+  if (e && T[e.code] && !e.code.startsWith("handle_")) { say(el, T[e.code], e); return; }
+  say(el, e && e.code === "login_expired" ? T.expired
+    : (e && e.code && e.code.startsWith("handle_")) ? ("@ " + (T[e.code.slice(7)] || T.failed)) : T.failed, e);
 }
-// Same spinner as the app: | / - \
+// A spinner inside the button while it works.
 async function busy(btn, fn) {
-  const label = btn.textContent, frames = "|/-\\";
-  let i = 0;
+  const label = btn.textContent;
+  const spin = document.createElement("span");
+  spin.className = "id-spin";
   btn.disabled = true;
-  const tick = setInterval(() => { btn.textContent = label + "  " + frames[i++ % 4]; }, 110);
+  btn.prepend(spin);
   $("err").textContent = "";
-  try { await fn(); } catch (e) { fail(e); } finally { clearInterval(tick); btn.disabled = false; btn.textContent = label; }
+  try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; btn.textContent = label; }
 }
 function show(panel) {
   ["in", "new", "rec", "link"].forEach(k => { $("p-" + k).hidden = k !== panel; });
   $("t-in").classList.toggle("on", panel === "in" || panel === "rec");
   $("t-new").classList.toggle("on", panel === "new");
+  $("t-in").setAttribute("aria-selected", String(panel === "in" || panel === "rec"));
+  $("t-new").setAttribute("aria-selected", String(panel === "new"));
   $("err").textContent = "";
 }
 $("t-in").onclick = () => show("in");
 $("t-new").onclick = () => show("new");
 $("t-rec").onclick = () => show("rec");
 $("t-back").onclick = () => show("in");
-if (!window.PublicKeyCredential) { $("err").textContent = "!! " + T.nopk; }
+if (!window.PublicKeyCredential) { say($("err"), T.nopk); }
 
 function showSecurity(act) {
   const map = { passkey: "pk", password: "pw", recovery: "rc", delete: "del" };
@@ -286,22 +308,13 @@ function showSecurity(act) {
   ["pk", "pw", "rc", "del"].forEach(k => {
     $("sec-" + k).hidden = k !== key;
     $("s-" + k).classList.toggle("on", k === key);
+    $("s-" + k).setAttribute("aria-selected", String(k === key));
   });
   const h = (linkInfo && linkInfo.handle) || "";
-  if (key === "pw") {
-    rule("rule-start", linkInfo && linkInfo.has_password ? T.pw_chg_title : T.pw_set_title);
-    $("lead").textContent = T.pw_lead.replace("{h}", h);
-  } else if (key === "rc") {
-    rule("rule-start", T.rc_title);
-    $("lead").textContent = T.rc_lead.replace("{h}", h);
-  } else if (key === "del") {
-    rule("rule-start", T.del_title);
-    $("lead").textContent = T.del_lead.replace("{h}", h);
-    $("del-handle").placeholder = h;
-  } else {
-    rule("rule-start", T.link_title);
-    $("lead").textContent = T.link_lead.replace("{h}", h);
-  }
+  if (key === "pw") heading(linkInfo && linkInfo.has_password ? T.pw_chg_title : T.pw_set_title, T.pw_lead.replace("{h}", h));
+  else if (key === "rc") heading(T.rc_title, T.rc_lead.replace("{h}", h));
+  else if (key === "del") { heading(T.del_title, T.del_lead.replace("{h}", h)); $("del-handle").placeholder = h; }
+  else heading(T.link_title, T.link_lead.replace("{h}", h));
   $("err").textContent = "";
 }
 $("s-pk").onclick = () => showSecurity("passkey");
@@ -312,7 +325,7 @@ $("s-del").onclick = () => showSecurity("delete");
 api("/v1/account/login/info", { login_id: loginId }).then(info => {
   if (info.link) {
     linkInfo = info;
-    $("seg").hidden = true;
+    $("seg-wrap").hidden = true;
     show("link");
     showSecurity(initAction);
   } else if (info.user_code) {
@@ -326,7 +339,7 @@ api("/v1/account/login/info", { login_id: loginId }).then(info => {
 function remembered(handle) {
   $("go-me").textContent = T.cont.replace("{h}", handle);
   $("p-me").hidden = false;
-  $("seg").hidden = true;
+  $("seg-wrap").hidden = true;
   ["in", "new", "rec"].forEach(k => { $("p-" + k).hidden = true; });
 }
 $("go-me").onclick = () => busy($("go-me"), async () => {
@@ -336,7 +349,7 @@ $("go-me").onclick = () => busy($("go-me"), async () => {
 $("t-other").onclick = () => {
   api("/v1/account/login/forget").catch(() => {});
   $("p-me").hidden = true;
-  $("seg").hidden = false;
+  $("seg-wrap").hidden = false;
   show("in");
 };
 
@@ -345,14 +358,14 @@ $("handle").oninput = () => {
   clearTimeout(checkTimer);
   const h = $("handle").value.trim().replace(/^@/, "").toLowerCase();
   $("go-new").disabled = true;
-  $("handle-hint").className = "note";
+  $("handle-hint").className = "id-note";
   $("handle-hint").textContent = T.rules;
   if (!h) return;
   checkTimer = setTimeout(async () => {
     try {
       const r = await api("/v1/account/handle/" + encodeURIComponent(h), null, "GET");
-      $("handle-hint").textContent = (r.available ? "ok " : "!! ") + "@" + r.handle + " " + (r.available ? T.free : T[r.reason] || T.taken);
-      $("handle-hint").className = "note " + (r.available ? "ok" : "bad");
+      $("handle-hint").textContent = "@" + r.handle + " " + (r.available ? T.free : T[r.reason] || T.taken);
+      $("handle-hint").className = "id-note " + (r.available ? "ok" : "bad");
       $("go-new").disabled = !r.available;
     } catch (e) { fail(e); }
   }, 300);
@@ -449,12 +462,12 @@ $("go-rec").onclick = () => busy($("go-rec"), async () => {
 function done(r) {
   $("start").hidden = true;
   $("done").hidden = false;
-  rule("rule-done", "@" + r.handle);
-  if (r.linked) { $("done-lead").textContent = "ok " + T.linked; return; }
-  if (r.password_saved) { $("done-lead").textContent = "ok " + T.pw_saved; return; }
-  if (r.deleted) { $("done-lead").textContent = "ok " + T.del_done; return; }
+  heading(T.done_title.replace("{h}", r.handle), "");
+  if (r.linked) { $("done-lead").textContent = T.linked; return; }
+  if (r.password_saved) { $("done-lead").textContent = T.pw_saved; return; }
+  if (r.deleted) { heading(T.del_title, ""); $("done-lead").textContent = T.del_done; return; }
   if (r.recovery_code && linkInfo) {
-    $("done-lead").textContent = "ok " + T.rc_done;
+    $("done-lead").textContent = T.rc_done;
     recoveryCode(r.handle, r.recovery_code);
     return;
   }
@@ -472,7 +485,6 @@ function recoveryCode(handle, code) {
   box.dataset.hint = T.rc_reveal;
   const show = on => {
     box.classList.toggle("shown", on);
-    box.classList.toggle("secret", !on);
     $("rc-show").textContent = on ? T.rc_hide : T.rc_show;
     // While blurred, screen readers get the hint instead of the code.
     if (on) box.removeAttribute("aria-label"); else box.setAttribute("aria-label", T.rc_reveal);
@@ -500,17 +512,22 @@ function recoveryCode(handle, code) {
 function devices(list) {
   const full = list.length >= limit;
   $("full").hidden = !full;
-  $("done-lead").textContent = full ? "" : "ok " + T.back;
+  $("done-lead").textContent = full ? "" : T.back;
   $("done-lead").hidden = full;
   const box = $("devs");
   box.textContent = "";
   if (!full) return;
   list.forEach(d => {
     const row = document.createElement("div");
-    row.className = "dev";
+    row.className = "lp-dev";
     const name = document.createElement("span");
-    name.textContent = d.name + "  ·  " + d.platform;
+    name.textContent = d.name;
+    const plat = document.createElement("small");
+    plat.textContent = d.platform;
+    name.append(plat);
     const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "id-btn danger sm";
     btn.textContent = T.remove;
     btn.onclick = async () => {
       btn.disabled = true;
@@ -522,5 +539,6 @@ function devices(list) {
   });
 }
 </script>
+<script>/*MENU*/</script>
 </body>
 </html>

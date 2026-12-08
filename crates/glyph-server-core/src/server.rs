@@ -337,8 +337,10 @@ impl Server {
         if crate::site::docs::mcp::owns(&req) {
             return crate::site::docs::mcp::handle(&svc, &req).await;
         }
-        if let Some(acc) = self.accounts.as_ref().filter(|_| crate::accounts::owns(req.path.trim_end_matches('/'))) {
-            return acc.handle(&svc, req).await;
+        if !crate::site::docs::is_docs_host(&req) && !crate::site::errors::is_errors_host(&req) {
+            if let Some(acc) = self.accounts.as_ref().filter(|_| crate::accounts::owns(req.path.trim_end_matches('/'))) {
+                return acc.handle(&svc, req).await;
+            }
         }
         if crate::site::errors::owns(&req, req.path.trim_end_matches('/')) {
             return crate::site::errors::handle(&req);
@@ -418,7 +420,10 @@ impl Server {
                 (format!("{namespace}:{ip_key}"), ip_key.clone(), base.saturating_mul(8)),
                 (format!("{namespace}:guest:{ip}"), ip_key, base),
             ], true, None).await?;
-            if media { self.check_youtube_quota(&svc, req, &format!("user:{owner}"), Some(owner), None).await?; }
+            if media {
+                self.check_companion(req, owner).await?;
+                self.check_youtube_quota(&svc, req, &format!("user:{owner}"), Some(owner), None).await?;
+            }
             return self.check_account_access(req, true);
         }
         let is_sync = !media && is_sync_route(&req.path);
@@ -469,7 +474,10 @@ impl Server {
                             return Err(banned(ban, now));
                         }
                         a.mark(&svc, &device, req).await;
-                        if media { self.check_youtube_quota(&svc, req, &format!("user:{user}"), Some(&user), Some(&device.name)).await?; }
+                        if media {
+                            self.check_companion(req, &user).await?;
+                            self.check_youtube_quota(&svc, req, &format!("user:{user}"), Some(&user), Some(&device.name)).await?;
+                        }
                         let u_key = format!("user:{user}");
                         let d_key = format!("device:{}", device.id);
                         let lim = base.saturating_mul(4);
@@ -611,6 +619,17 @@ impl Server {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// 403 for companion streams of an account an admin blocked from it.
+    async fn check_companion(&self, req: &Request, user: &str) -> Result<(), ApiErr> {
+        let companion = youtube_media(&req.path) || req.path.starts_with("/v1/video/youtube/");
+        match &self.accounts {
+            Some(a) if companion && a.companion_blocked(user, self.services().rt.now_ms()).await? => {
+                Err(ApiErr::new(403, "companion_blocked", "YouTube playback is turned off for your account on this server"))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn check_youtube_quota(
@@ -796,7 +815,9 @@ pub async fn find_cover_meta(svc: &Services, track: &glyph_protocol::Track) -> (
             } else {
                 COVER_META_MISSING_TTL_S
             };
-            crate::cache::put_json(&*svc.cache, &key, &found, ttl).await;
+            // Stored after the answer went out.
+            let (cache, kept) = (svc.cache.clone(), found.clone());
+            svc.rt.defer(Box::pin(async move { crate::cache::put_json(&*cache, &key, &kept, ttl).await })).await;
             found
         }
     };

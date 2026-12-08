@@ -4,6 +4,8 @@
    round_icon_button, back_button, ctx menu), ui/player_bar.rs, ui/mini.rs
    (embed bar), ui/widgets.rs (icon_button, toggle_button, thin_bar, Tip,
    explicit_badge) and ui/toasts.rs. Background: visuals/ via glow.js. */
+/* The app's default font (glyph-apps assets/fonts, OFL: /fonts/figtree-OFL.txt). */
+@font-face { font-family: Figtree; font-weight: 300 900; src: url("/fonts/figtree.ttf") format("truetype"); font-display: swap; size-adjust: 108%; }
 :root {
   --bg: #030303;
   --text: rgba(242, 242, 242, 1);
@@ -12,7 +14,7 @@
   --hover: rgba(255, 255, 255, .06);
   --active: rgba(255, 255, 255, .10);
   --pink: #ff5fd2;
-  --font: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font: Figtree, Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", Consolas, "Cascadia Mono", Menlo, monospace;
   color-scheme: dark;
 }
@@ -33,7 +35,7 @@ img { display: block; }
 
 /* Titlebar (chrome.rs): 44 px, "glyph" in pink mono 15 bold */
 .titlebar { height: 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px 0 20px; }
-.logo { display: inline-flex; align-items: center; gap: .4em; font: 700 16px/1 Inter, system-ui, sans-serif; letter-spacing: -0.03em; color: #fff; }
+.logo { display: inline-flex; align-items: center; gap: .4em; font: 700 16px/1 var(--font); letter-spacing: -0.03em; color: #fff; }
 .logo .mark { width: 1.45em; height: 1.45em; flex: none; color: #fff; }
 .logo .mark .g { fill: var(--pink); }
 
@@ -183,10 +185,10 @@ img { display: block; }
 .state { min-height: calc(100vh - 44px); display: flex; align-items: center; justify-content: center; padding: 0 16px 80px; }
 .state-box { display: flex; flex-direction: column; gap: 14px; max-width: 460px; }
 .state-row { display: flex; align-items: center; gap: 14px; padding: 8px 0; }
-.state-ic { flex: none; width: 44px; height: 44px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: rgba(242, 242, 242, .08); color: var(--dim); }
+.state-ic { flex: none; width: 44px; height: 44px; border-radius: 12px; display: flex; align-items: center; justify-content: center; background: rgba(242, 242, 242, .08); color: var(--dim); }
 .state-ic .ic { width: 18px; height: 18px; }
 .state-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.state-txt .tag { font-size: 11px; line-height: 14px; color: var(--faint); text-transform: uppercase; }
+.state-txt .tag { align-self: flex-start; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 5px; background: rgba(242, 242, 242, .08); color: var(--dim); }
 .state-txt h1 { margin: 0; font-size: 13.5px; font-weight: 600; }
 .state-txt p { margin: 0; font-size: 12.5px; color: var(--dim); }
 .state-act { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-left: 58px; }

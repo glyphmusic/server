@@ -55,7 +55,7 @@ enum R {
     AccountPut,
     AccountRevoke,
     AccountProfileReset,
-    AccountBadges,
+    AccountBadges, AccountCompanion,
     BansGet,
     BansAdd,
     BansRemove,
@@ -135,6 +135,7 @@ fn route(sub: &str, m: Method) -> Result<R, ApiErr> {
         "accounts" => (R::AccountsList, Get),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/profile/reset")) => (R::AccountProfileReset, Post),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/badges")) => (R::AccountBadges, Post),
+        s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/companion")) => (R::AccountCompanion, Post),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/admin")) => (R::AccountRole, Post),
         s if s.starts_with("accounts/") && s.ends_with("/revoke") => (R::AccountRevoke, Post),
         s if s.starts_with("accounts/") && m == Put => (R::AccountPut, Put),
@@ -463,16 +464,17 @@ impl Server {
                 &self.host.companion_update(matches!(route,R::RdlpCheck|R::RdlpApply), matches!(route,R::CompanionApply|R::RdlpApply)).await.map_err(host_err)?)),
             R::UpdateCheck => Ok(Response::json(200, &self.host.update_check().await.map_err(host_err)?)),
             R::UpdateApply => Ok(Response::json(200, &self.host.update_apply().await.map_err(host_err)?)),
-            R::AccountDefaultsGet | R::AccountDefaultsPut | R::AccountsList | R::AccountGet | R::AccountPut | R::AccountRevoke | R::AccountProfileReset | R::AccountBadges | R::AccountRole => {
+            R::AccountDefaultsGet | R::AccountDefaultsPut | R::AccountsList | R::AccountGet | R::AccountPut | R::AccountRevoke | R::AccountProfileReset | R::AccountBadges | R::AccountCompanion | R::AccountRole => {
                 let acc = self.accounts.as_ref().ok_or_else(|| ApiErr::new(501, "not_supported", "accounts are not enabled on this server"))?;
                 let handle = sub.strip_prefix("accounts/").unwrap_or("");
                 let target = handle
                     .strip_suffix("/profile/reset")
                     .or_else(|| handle.strip_suffix("/badges"))
+                    .or_else(|| handle.strip_suffix("/companion"))
                     .or_else(|| handle.strip_suffix("/revoke"))
                     .or_else(|| handle.strip_suffix("/admin"))
                     .unwrap_or(handle);
-                if matches!(route, R::AccountPut | R::AccountRevoke | R::AccountProfileReset) {
+                if matches!(route, R::AccountPut | R::AccountRevoke | R::AccountProfileReset | R::AccountCompanion) {
                     self.guard_target(&caller, target, svc, now).await?;
                 }
                 match route {
@@ -487,6 +489,10 @@ impl Server {
                     R::AccountBadges => {
                         let b: AccountBadgesRequest = parse_body(&req)?;
                         Ok(Response::json(200, &acc.admin_set_badges(target, &b.badges, &svc.config.bans, now).await?))
+                    }
+                    R::AccountCompanion => {
+                        let b: AccountCompanionRequest = parse_body(&req)?;
+                        Ok(Response::json(200, &acc.admin_set_companion(target, b.blocked, &svc.config.bans, now).await?))
                     }
                     R::AccountDefaultsGet => Ok(Response::json(200, &acc.admin_defaults().await?)),
                     R::AccountDefaultsPut => Ok(Response::json(200, &acc.admin_set_defaults(&parse_body::<AccountDefaults>(&req)?).await?)),

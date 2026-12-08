@@ -774,39 +774,9 @@ impl Accounts {
                 let _ = self.jam_end(&code, &meta.host_id).await;
                 continue;
             }
-            let Ok(state) = self.jam_state(&code, now).await else { continue };
-            let host_online = now.saturating_sub(last_seen) < HOST_TIMEOUT_MS;
-            let mut members: Vec<String> = state.members.iter().map(|m| m.handle.clone()).collect();
-            if members.is_empty() {
-                members.push(meta.host.clone());
-            }
-            let member_count = members.len();
-            let (track, playing) = match &state.now {
-                Some(n) => {
-                    let label = if n.track.artist.trim().is_empty() {
-                        n.track.title.clone()
-                    } else {
-                        format!("{} · {}", n.track.artist, n.track.title)
-                    };
-                    (Some(label), n.playing)
-                }
-                None => (None, false),
-            };
-            jams.push(crate::admin::types::AdminJam {
-                code,
-                host: meta.host,
-                members,
-                member_count,
-                host_online,
-                created_at: meta.created,
-                last_seen,
-                expires_at: meta.created + MAX_AGE_MS,
-                track,
-                playing,
-                queue_len: state.queue.len(),
-            });
+            jams.push(crate::admin::types::AdminJam { created_at: meta.created });
         }
-        jams.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.code.cmp(&b.code)));
+        jams.sort_by_key(|j| std::cmp::Reverse(j.created_at));
         let total = jams.len();
         Ok(crate::admin::types::AdminJamsResponse { jams, total })
     }

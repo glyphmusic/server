@@ -34,6 +34,9 @@ pub const NOT_FOUND_TTL: u64 = DAY;
 pub const RELEASE_CHECK_INTERVAL_MS: u64 = 12 * 3600 * 1000;
 /// Minimum interval between incremental catalog-indexing passes on huge discographies.
 const INDEX_COOLDOWN_MS: u64 = 15_000;
+/// How often a cached artist page re-reads the song ratings and the similar
+/// artists' badges (about 120 cache reads), instead of on every request.
+const HYDRATE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
 
 /// Per-request album tracklist indexing cap (Worker stays well inside 50 subrequests).
 #[cfg(target_arch = "wasm32")]
@@ -152,6 +155,9 @@ struct CachedArtist {
     indexed_release_ids: Vec<String>,
     #[serde(default)]
     known_release_ids: Vec<String>,
+    /// When ratings and similar-artist badges were last put into `response`.
+    #[serde(default)]
+    hydrated_at_ms: u64,
     response: ArtistResponse,
 }
 
@@ -447,6 +453,67 @@ async fn deezer_photo_is_blank(svc: &Services, url: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// YouTube gives channels without a picture a template: one flat colour with a
+/// single white letter. Loads a tiny copy of a YouTube picture and checks it.
+/// Errors count as "real" so a network hiccup never drops a real photo.
+async fn youtube_photo_is_template(svc: &Services, url: &str) -> bool {
+    if !(url.contains("ggpht.com/") || url.contains("googleusercontent.com/")) {
+        return false;
+    }
+    let base = url.split('=').next().unwrap_or(url);
+    let small = format!("{base}=s48-c");
+    match with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, svc.http.send(HttpRequest::get(small))).await {
+        Some(Ok(r)) if r.status == 200 => image::load_from_memory(&r.body).is_ok_and(|img| is_template_picture(&img)),
+        _ => false,
+    }
+}
+
+/// Keeps `photo` only when it is not a YouTube "no picture" template.
+async fn real_youtube_photo(svc: &Services, photo: Option<String>) -> Option<String> {
+    match photo {
+        Some(u) if youtube_photo_is_template(svc, &u).await => None,
+        other => other,
+    }
+}
+
+/// One flat colour, or one flat coloured background with a single white letter.
+pub(crate) fn is_template_picture(img: &image::DynamicImage) -> bool {
+    let small = img.resize_exact(32, 32, image::imageops::FilterType::Triangle).to_rgb8();
+    let bg = small.get_pixel(0, 0).0;
+    let near = |p: [u8; 3], q: [u8; 3], d: u8| p.iter().zip(q).all(|(a, b)| a.abs_diff(b) <= d);
+    if ![(31, 0), (0, 31), (31, 31)].iter().all(|&(x, y)| near(small.get_pixel(x, y).0, bg, 12)) {
+        return false;
+    }
+    let total = small.pixels().len();
+    let flat = small.pixels().filter(|p| near(p.0, bg, 14)).count();
+    if flat * 100 >= total * 98 {
+        return true;
+    }
+    // The letter avatars sit on a coloured background; white logos on black
+    // or grey are real pictures.
+    let bg_colour = bg.iter().max().unwrap_or(&0) - bg.iter().min().unwrap_or(&0);
+    let bg_light = bg.iter().map(|c| u16::from(*c)).sum::<u16>() / 3;
+    if bg_colour < 22 || bg_light < 45 || flat * 100 < total * 75 {
+        return false;
+    }
+    small.pixels().filter(|p| !near(p.0, bg, 14)).all(|p| {
+        let mut ts = Vec::with_capacity(3);
+        for k in 0..3 {
+            let room = 255 - i16::from(bg[k]);
+            let step = i16::from(p.0[k]) - i16::from(bg[k]);
+            if room < 24 {
+                if step.abs() > 20 {
+                    return false;
+                }
+            } else {
+                ts.push(f32::from(step) / f32::from(room));
+            }
+        }
+        let (lo, hi) = ts.iter().fold((f32::MAX, f32::MIN), |(l, h), t| (l.min(*t), h.max(*t)));
+        ts.is_empty() || (lo > -0.12 && hi < 1.12 && hi - lo < 0.18)
+    })
 }
 
 /// Service-level verification signals (no fan-count threshold).
@@ -899,79 +966,20 @@ pub async fn lookup_with_follows(
     let key = artist_key(lang, name);
     let now = svc.rt.now_ms();
 
-    if let Some(mut cached) = cache::get_json::<CachedArtist>(&*svc.cache, &key).await {
-        let mut dirty = false;
-
-        // 1. Periodic server-side check for newly released albums/singles (1 lightweight call).
-        if let Some(dz_id) = cached.deezer_id {
-            if now.saturating_sub(cached.checked_at_ms) >= RELEASE_CHECK_INTERVAL_MS {
-                let latest = fetch_deezer_albums(svc, dz_id, 1).await;
-                if !latest.is_empty() {
-                    let known: HashSet<String> = cached.known_release_ids.iter().cloned().collect();
-                    let new_ones: Vec<ArtistRelease> = latest
-                        .into_iter()
-                        .filter(|r| !known.contains(&r.id))
-                        .collect();
-                    if !new_ones.is_empty() {
-                        for r in &new_ones {
-                            cached.known_release_ids.push(r.id.clone());
-                        }
-                        // Merge new releases in front, sorted newest first.
-                        let mut merged_releases = new_ones;
-                        merged_releases.extend(cached.response.releases);
-                        merged_releases.sort_by(|a, b| b.released.cmp(&a.released));
-                        let mut seen_titles = HashSet::new();
-                        merged_releases.retain(|r| seen_titles.insert(r.title.to_lowercase()));
-                        cached.response.releases = merged_releases;
-                        // Refresh top hits so new singles appear at the top while keeping full catalog below.
-                        let mut fresh_top = fetch_deezer_top(svc, dz_id).await;
-                        if !fresh_top.is_empty() {
-                            let existing = std::mem::take(&mut cached.response.top);
-                            merge_artist_tracks(&mut fresh_top, existing);
-                            cached.response.top = fresh_top;
-                        }
-                        cached.response.catalog_complete = index_releases(
-                            svc,
-                            &mut cached.response.releases,
-                            &mut cached.indexed_release_ids,
-                            &mut cached.response.top,
-                            MAX_ALBUMS_PER_CALL,
-                        )
-                        .await;
-                        cached.response.total_songs = Some(cached.response.top.len() as u32);
-                        cached.response.total_releases = Some(cached.response.releases.len() as u32);
-                        cached.last_index_ms = now;
-                    }
-                }
-                cached.checked_at_ms = now;
-                dirty = true;
-            } else if !cached.response.catalog_complete
-                && now.saturating_sub(cached.last_index_ms) >= INDEX_COOLDOWN_MS
-            {
-                // 2. Continue indexing remaining releases on large discographies (server-throttled).
-                cached.response.catalog_complete = index_releases(
-                    svc,
-                    &mut cached.response.releases,
-                    &mut cached.indexed_release_ids,
-                    &mut cached.response.top,
-                    MAX_ALBUMS_PER_CALL,
-                )
-                .await;
-                cached.response.total_songs = Some(cached.response.top.len() as u32);
-                cached.response.total_releases = Some(cached.response.releases.len() as u32);
-                cached.last_index_ms = now;
-                dirty = true;
-            }
+    if let Some(cached) = cache::get_json::<CachedArtist>(&*svc.cache, &key).await {
+        // The stored page answers at once; checking for new releases, indexing
+        // more albums and re-reading ratings run after the answer went out.
+        let due_release = cached.deezer_id.is_some() && now.saturating_sub(cached.checked_at_ms) >= RELEASE_CHECK_INTERVAL_MS;
+        let due_index = cached.deezer_id.is_some()
+            && !due_release
+            && !cached.response.catalog_complete
+            && now.saturating_sub(cached.last_index_ms) >= INDEX_COOLDOWN_MS;
+        let due_hydrate = now.saturating_sub(cached.hydrated_at_ms) >= HYDRATE_INTERVAL_MS;
+        let mut resp = cached.response.clone();
+        if due_release || due_index || due_hydrate {
+            let (svc, key) = (Arc::clone(svc), key.clone());
+            svc.rt.clone().defer(Box::pin(async move { refresh_cached(&svc, &key, cached, now, due_release, due_index, due_hydrate).await })).await;
         }
-
-        // Apply latest cached explicit ratings & similar-artist verification badges (0 upstream calls).
-        crate::rating::apply_cached_ratings(svc, &mut cached.response.top).await;
-        hydrate_similar_meta(svc, &mut cached.response.similar_artists).await;
-
-        if dirty {
-            cache::put_json(&*svc.cache, &key, &cached, ARTIST_TTL).await;
-        }
-        let mut resp = cached.response;
         apply_image_variants(&mut resp, false);
         let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
         apply_glyph_fans(&mut resp, glyph_fans);
@@ -1110,7 +1118,11 @@ pub async fn lookup_with_follows(
         (!is_deezer_fake_cover(u, covers)).then(|| u.to_string())
     });
     let sp_photo = sp.and_then(|s| s.photo.clone());
-    let ytm_photo = ytm.and_then(|y| y.photo.clone());
+    let ytm_photo = if sp_photo.is_none() && real_dz_photo.is_none() {
+        real_youtube_photo(svc, ytm.and_then(|y| y.photo.clone())).await
+    } else {
+        ytm.and_then(|y| y.photo.clone())
+    };
     let sc_photo = sc.and_then(|s| s.photo.clone());
     let sc_banner = sc.and_then(|s| s.banner.clone());
     let audius_photo = audius.and_then(|a| a.photo.clone());
@@ -1144,7 +1156,10 @@ pub async fn lookup_with_follows(
     } else {
         None
     };
-    let yt_photo = yt_artist.as_ref().and_then(|y| y.photo.clone());
+    let yt_photo = match yt_artist.as_ref().and_then(|y| y.photo.clone()) {
+        Some(u) if pre_photo.is_none() => real_youtube_photo(svc, Some(u)).await,
+        other => other,
+    };
     let yt_banner = yt_artist.as_ref().and_then(|y| y.banner.clone());
     let yt_subscribers = yt_artist.as_ref().and_then(|y| y.subscribers);
 
@@ -1306,6 +1321,7 @@ pub async fn lookup_with_follows(
     let cached = CachedArtist {
         checked_at_ms: now,
         last_index_ms: now,
+        hydrated_at_ms: now,
         deezer_id: dz.and_then(|f| f.id),
         indexed_release_ids,
         known_release_ids,
@@ -1323,6 +1339,73 @@ pub async fn lookup_with_follows(
     let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
     apply_glyph_fans(&mut resp, glyph_fans);
     Ok(resp)
+}
+
+/// Brings a stored artist page up to date (new releases, more indexed albums,
+/// ratings and badges) and stores it again. Runs after the answer was sent.
+async fn refresh_cached(
+    svc: &Arc<Services>,
+    key: &str,
+    mut cached: CachedArtist,
+    now: u64,
+    due_release: bool,
+    due_index: bool,
+    due_hydrate: bool,
+) {
+    if let (true, Some(dz_id)) = (due_release, cached.deezer_id) {
+        let latest = fetch_deezer_albums(svc, dz_id, 1).await;
+        let known: HashSet<String> = cached.known_release_ids.iter().cloned().collect();
+        let new_ones: Vec<ArtistRelease> = latest.into_iter().filter(|r| !known.contains(&r.id)).collect();
+        if !new_ones.is_empty() {
+            for r in &new_ones {
+                cached.known_release_ids.push(r.id.clone());
+            }
+            // Merge new releases in front, sorted newest first.
+            let mut merged_releases = new_ones;
+            merged_releases.extend(std::mem::take(&mut cached.response.releases));
+            merged_releases.sort_by(|a, b| b.released.cmp(&a.released));
+            let mut seen_titles = HashSet::new();
+            merged_releases.retain(|r| seen_titles.insert(r.title.to_lowercase()));
+            cached.response.releases = merged_releases;
+            // Refresh top hits so new singles appear at the top while keeping full catalog below.
+            let mut fresh_top = fetch_deezer_top(svc, dz_id).await;
+            if !fresh_top.is_empty() {
+                let existing = std::mem::take(&mut cached.response.top);
+                merge_artist_tracks(&mut fresh_top, existing);
+                cached.response.top = fresh_top;
+            }
+            cached.response.catalog_complete = index_releases(
+                svc,
+                &mut cached.response.releases,
+                &mut cached.indexed_release_ids,
+                &mut cached.response.top,
+                MAX_ALBUMS_PER_CALL,
+            )
+            .await;
+            cached.last_index_ms = now;
+        }
+        cached.checked_at_ms = now;
+    } else if due_index {
+        // Continue indexing remaining releases on large discographies (server-throttled).
+        cached.response.catalog_complete = index_releases(
+            svc,
+            &mut cached.response.releases,
+            &mut cached.indexed_release_ids,
+            &mut cached.response.top,
+            MAX_ALBUMS_PER_CALL,
+        )
+        .await;
+        cached.last_index_ms = now;
+    }
+    cached.response.total_songs = (!cached.response.top.is_empty()).then_some(cached.response.top.len() as u32);
+    cached.response.total_releases = (!cached.response.releases.is_empty()).then_some(cached.response.releases.len() as u32);
+    if due_hydrate || due_release || due_index {
+        // Cached explicit ratings & similar-artist badges (0 upstream calls).
+        crate::rating::apply_cached_ratings(svc, &mut cached.response.top).await;
+        hydrate_similar_meta(svc, &mut cached.response.similar_artists).await;
+        cached.hydrated_at_ms = now;
+    }
+    cache::put_json(&*svc.cache, key, &cached, ARTIST_TTL).await;
 }
 
 /// Lightweight service-based verification + portrait lookup for a single artist
@@ -1393,13 +1476,18 @@ async fn resolve_meta_uncached(svc: &Services, name: &str) -> ArtistMetaItem {
         None
     };
 
+    let ytm_photo = if sp_photo.is_none() && real_dz_photo.is_none() {
+        real_youtube_photo(svc, ytm_photo).await
+    } else {
+        ytm_photo
+    };
     let mut photo = sp_photo.or(real_dz_photo).or(ytm_photo).or(sc_photo).or(au_photo);
     let mut wiki_musical = false;
     if photo.is_none() {
         let yt_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_artist(svc, name, false));
         let wiki_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, lookup_wikipedia(svc, name, "en"));
         let (yt_res, wiki_res) = futures::join!(yt_fut, wiki_fut);
-        let yt_photo = yt_res.and_then(Result::ok).flatten().and_then(|y| y.photo);
+        let yt_photo = real_youtube_photo(svc, yt_res.and_then(Result::ok).flatten().and_then(|y| y.photo)).await;
         let wiki_artist = wiki_res.flatten();
         wiki_musical = wiki_artist.is_some();
         let wiki_photo = wiki_artist.and_then(|w| w.original_img.or(w.thumb_img));
@@ -1520,6 +1608,26 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use futures::executor::block_on;
+
+    #[test]
+    fn spots_youtube_letter_avatar_but_keeps_logos() {
+        let mut letter = image::RgbImage::from_pixel(48, 48, image::Rgb([92, 107, 192]));
+        for x in 20..28 {
+            for y in 12..36 {
+                letter.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
+        assert!(is_template_picture(&image::DynamicImage::ImageRgb8(letter)));
+        let flat = image::RgbImage::from_pixel(48, 48, image::Rgb([176, 104, 64]));
+        assert!(is_template_picture(&image::DynamicImage::ImageRgb8(flat)));
+        let mut logo = image::RgbImage::from_pixel(48, 48, image::Rgb([20, 20, 20]));
+        for x in 8..40 {
+            for y in 20..28 {
+                logo.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
+        assert!(!is_template_picture(&image::DynamicImage::ImageRgb8(logo)));
+    }
 
     #[test]
     fn disambiguation_and_matching() {
@@ -1648,6 +1756,9 @@ mod tests {
             200,
             r#"{"data":[{"id":20,"title":"Get Lucky","duration":369,"artist":{"name":"Daft Punk"}}]}"#,
         );
+        // The stored page answers at once; the update shows from the next ask on.
+        let stale = block_on(lookup(&h.svc, "Daft Punk", "en")).unwrap();
+        assert_eq!(stale.total_songs, Some(3));
         let refreshed = block_on(lookup(&h.svc, "Daft Punk", "en")).unwrap();
         assert_eq!(refreshed.total_songs, Some(4));
         assert_eq!(refreshed.total_releases, Some(2));

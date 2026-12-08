@@ -4,24 +4,25 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Glyph — every song, one quiet player</title>
+<title><!--PAGE_TITLE--></title>
 <script>try{var s=JSON.parse(localStorage.getItem("glyph.web.account")||"null");if(s&&s.refresh_token&&s.account)location.replace("/web/");}catch(e){}</script>
 <meta name="description" content="Glyph is a fast desktop music player for Windows, macOS and Linux. It searches many legal music sources at once and keeps your library, playlists and lyrics in one flat app.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Glyph — every song, one quiet player">
+<meta property="og:title" content="<!--PAGE_TITLE-->">
 <meta property="og:description" content="A fast desktop music player for Windows, macOS and Linux.">
-<meta property="og:url" content="https://glyph.my/">
+<meta property="og:url" content="<!--CANONICAL-->">
 <meta property="og:site_name" content="Glyph">
 <meta property="og:image" content="https://glyph.my/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The Glyph note in ASCII characters next to the words: every song, one quiet player.">
+<meta property="og:image:alt" content="The Glyph note in ASCII characters.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Glyph — every song, one quiet player">
+<meta name="twitter:title" content="<!--PAGE_TITLE-->">
 <meta name="twitter:description" content="A fast desktop music player for Windows, macOS and Linux.">
 <meta name="twitter:image" content="https://glyph.my/og.png">
-<link rel="canonical" href="https://glyph.my/">
+<link rel="canonical" href="<!--CANONICAL-->">
 <meta name="theme-color" content="#000000">
+<link rel="icon" type="image/svg+xml" href="/favicon-music.svg">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" href="/icon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -43,7 +44,7 @@
   --accent-rgb: 255, 95, 210;
   --accent-rgb-2: 196, 62, 186;
   --on-accent: #000;
-  --display: Inter, system-ui, sans-serif;
+  --display: Figtree, Inter, system-ui, sans-serif;
 }
 html { background: var(--bg); scroll-behavior: smooth; }
 body {
@@ -428,6 +429,33 @@ body {
 }
 .endcap .btn:hover { opacity: .9; }
 
+.suite-sec { padding: 112px 0 36px; }
+.suite-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.suite-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 22px;
+  border-radius: 14px;
+  background: #111113;
+  transition: background-color .16s ease-out, transform .22s var(--ease);
+}
+.suite-card:hover { background: #16161a; transform: translateY(-2px); }
+.suite-ic {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: rgba(255, 95, 210, .12);
+  color: var(--pink);
+}
+.suite-card h3 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -.015em; color: #fff; }
+.suite-card .suite-sub { font-size: 12px; color: var(--pink); margin-top: -8px; }
+.suite-card p { margin: 0; font-size: 13.5px; line-height: 1.55; color: rgba(255, 255, 255, .6); }
+.suite-card .go { margin-top: auto; padding-top: 6px; display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; color: rgba(255, 255, 255, .86); }
+.suite-card:hover .go { color: var(--pink); }
+
 .foot-card {
   padding: 22px 0 4px;
   display: flex;
@@ -462,6 +490,8 @@ body {
   .lyr-pin { grid-template-columns: 1fr; gap: 28px; align-content: center; }
   .lyr-card { height: 46vh; }
   .lyr-lines { left: 22px; right: 22px; }
+  .suite-sec { padding: 76px 0 20px; }
+  .suite-grid { grid-template-columns: 1fr; }
   .bento-sec { padding: 96px 0; }
   .bento { grid-template-columns: 1fr; }
   .faq-grid { grid-template-columns: 1fr; gap: 16px; }
@@ -487,11 +517,13 @@ body {
     <a class="pg" href="#top"><span class="nm">Overview</span></a>
     <a class="pg" href="#tour"><span class="nm">Tour</span></a>
     <a class="pg" href="#lyrics"><span class="nm">Lyrics</span></a>
+    <a class="pg" href="#suite"><span class="nm">Products</span></a>
     <a class="pg" href="#features"><span class="nm">Features</span></a>
     <a class="pg" href="#faq"><span class="nm">Questions</span></a>
-    <div class="gl">Account</div>
-    <a class="pg" href="/id"><span class="nm">Log in</span></a>
-    <a class="pg" href="/web/"><span class="nm">Web player</span></a>
+    <div class="gl">Glyph</div>
+    <a class="pg" href="<!--ID_HREF-->"><span class="nm">Glyph ID</span></a>
+    <!--BROWSER--><a class="pg" href="<!--BROWSER_HREF-->"><span class="nm">Glyph Browser</span></a><!--/BROWSER-->
+    <a class="pg" href="<!--WEB_HREF-->"><span class="nm">Glyph Web</span></a>
   </div>
   <!--MSITE-->
 </aside>
@@ -501,8 +533,8 @@ body {
   <div class="wrap">
     <header class="hero" id="top">
       <div>
-        <h1 class="display">Every song,<br><em>one quiet player.</em></h1>
-        <p class="lead">Open-source music player in Rust. Search legal sources at once, no ads, no tracking.</p>
+        <h1 class="display">Every song,<br><em>one player.</em></h1>
+        <p class="lead">Open-source apps built in Rust. Start with Glyph Music, search legal sources at once with no ads or tracking, and connect it with <!--BROWSER-->Glyph Browser and Glyph ID<!--/BROWSER--><!--NOBROWSER-->Glyph ID<!--/NOBROWSER-->.</p>
         <div class="cta">
           <div class="split">
             <a id="dl-main" href="/download"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3L12 11.3"/><path fill="currentColor" d="M11.13 14.54L9.07 12.26Q8.2 11.3 9.5 11.3L14.5 11.3Q15.8 11.3 14.93 12.26L12.87 14.54Q12 15.5 11.13 14.54Z"/><path d="M3.5 15.5V17a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-1.5"/></svg><span>Download Glyph</span></a>
@@ -533,10 +565,10 @@ body {
       <div class="window-glow" aria-hidden="true"></div>
       <div class="stage-frame" id="stage-frame">
         <div class="stage-screen" id="stage-screen" title="Click to enlarge">
-          <img class="on" src="/shots/home.jpg?v=0.16.0.1" width="1586" height="993" alt="Glyph home: recently played and popular songs, with the player bar" data-label="Home">
-          <img src="/shots/search.jpg?v=0.16.0.1" width="1586" height="993" alt="Search results from several sources" loading="lazy" data-label="Search">
-          <img src="/shots/lyrics.jpg?v=0.16.0.1" width="1586" height="993" alt="Now playing with word-by-word lyrics" loading="lazy" data-label="Lyrics">
-          <img src="/shots/list.jpg?v=0.16.0.1" width="1586" height="993" alt="Liked songs list" loading="lazy" data-label="Library">
+          <img class="on" src="/shots/home.jpg?v=0.16.4" width="1586" height="993" alt="Glyph home: recently played and popular songs, with the player bar" data-label="Home">
+          <img src="/shots/search.jpg?v=0.16.4" width="1586" height="993" alt="Search results from several sources" loading="lazy" data-label="Search">
+          <img src="/shots/lyrics.jpg?v=0.16.4" width="1586" height="993" alt="Now playing with word-by-word lyrics" loading="lazy" data-label="Lyrics">
+          <img src="/shots/list.jpg?v=0.16.4" width="1586" height="993" alt="Liked songs list" loading="lazy" data-label="Library">
         </div>
       </div>
     </div>
@@ -576,7 +608,7 @@ body {
       <p>Glyph asks Audius, Jamendo, the Internet Archive, Deezer and your own files at the same time and puts it all in one clean list. No tabs, no hunting.</p>
     </div>
     <div class="demo rv" id="search-demo" style="--rd:120ms">
-      <div class="sbar" id="sbar"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><span id="sq"></span><span class="caret" aria-hidden="true"></span></div>
+      <div class="sbar" id="sbar"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm1.4 3.1a.95.95 0 0 0-.3 1.88 2.65 2.65 0 0 1 1.92 1.92.95.95 0 1 0 1.84-.48 4.55 4.55 0 0 0-3.3-3.3.95.95 0 0 0-.16-.02Z"/><path stroke-width="2.6" d="M15.6 15.6L20.5 20.5"/></svg><span id="sq"></span><span class="caret" aria-hidden="true"></span></div>
       <div class="results" id="sres">
         <div class="res" style="--a:#ff5fd2;--b:#5b1a4d"><span class="ra"></span><div class="rt"><b>Late Night Drive</b><span>Neon Harbor</span></div><span class="src full">Audius · full</span></div>
         <div class="res" style="--a:#60a5fa;--b:#132a55"><span class="ra"></span><div class="rt"><b>Night Drive (Live)</b><span>The Paper Lanterns</span></div><span class="src full">Internet Archive</span></div>
@@ -626,6 +658,38 @@ body {
 </section>
 
 <div class="wrap">
+  <section class="suite-sec" id="suite" aria-label="Glyph apps">
+    <div class="sec-head rv">
+      <div class="kicker">Glyph</div>
+      <!--BROWSER--><h2 class="display" data-decode>Music, browser <em>&amp; Glyph ID.</em></h2><!--/BROWSER--><!--NOBROWSER--><h2 class="display" data-decode>Music <em>&amp; Glyph ID.</em></h2><!--/NOBROWSER-->
+      <p>Same clean design, zero tracking, and one optional Glyph ID to keep your devices in sync.</p>
+    </div>
+    <div class="suite-grid">
+      <a class="suite-card rv" href="<!--MUSIC_DL_HREF-->">
+        <span class="suite-ic" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.2 17.6V6.6l9.2-1.8v10.6"/><circle cx="7" cy="17.8" r="2.4"/><circle cx="16.2" cy="15.6" r="2.4"/></svg></span>
+        <h3>Glyph Music</h3>
+        <span class="suite-sub">Desktop, Android &amp; Web</span>
+        <p>Search legal music sources in one clean list, follow synced lyrics, download for offline listening and customize with plugins.</p>
+        <span class="go">Get Glyph Music →</span>
+      </a>
+      <!--BROWSER--><a class="suite-card rv" style="--rd:90ms" href="<!--BROWSER_HREF-->">
+        <span class="suite-ic" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><ellipse cx="12" cy="12" rx="3.7" ry="8.5"/><path d="M3.7 12h16.6"/></svg></span>
+        <h3>Glyph Browser</h3>
+        <span class="suite-sub">Desktop &amp; Android</span>
+        <p>A small browser with Glyph ID bookmark sync and one-click handoff for any song, album or playlist to Glyph Music.</p>
+        <span class="go">Open Glyph Browser →</span>
+      </a>
+      <!--/BROWSER-->
+      <a class="suite-card rv" style="--rd:180ms" href="<!--ID_HREF-->">
+        <span class="suite-ic" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle fill="currentColor" stroke="none" cx="12" cy="7.5" r="4.5"/><path fill="currentColor" stroke="none" d="M4 19.5a8 8 0 0 1 16 0c0 1.4-1.1 2.5-2.5 2.5h-11C5.1 22 4 20.9 4 19.5Z"/></svg></span>
+        <h3>Glyph ID</h3>
+        <span class="suite-sub">One private account</span>
+        <p>One @handle with passkeys and end-to-end encrypted sync across Glyph Music, <!--BROWSER-->Glyph Browser, <!--/BROWSER-->Glyph Web and OAuth apps.</p>
+        <span class="go">Open Glyph ID →</span>
+      </a>
+    </div>
+  </section>
+
   <section class="bento-sec" id="more" aria-label="Make it yours">
     <div class="sec-head rv">
       <div class="kicker">Yours</div>
@@ -698,15 +762,16 @@ body {
         <div class="rows faq">
           <details><summary>Is Glyph free?</summary><p>Yes. The app, the server and every other part are free and open source (MIT / Apache-2.0). There are no ads, no subscriptions and no tracking.</p></details>
           <details><summary>Where does the music come from?</summary><p>Only from legal, free sources: full songs from open platforms such as Audius, Jamendo and the Internet Archive, official 30-second previews elsewhere, and YouTube or SoundCloud through their own players or your own yt-dlp. Glyph searches them all at once and merges the results into one list.</p></details>
-          <details><summary>Do I need an account?</summary><p>No. Everything works without one and your library stays on your computer. An optional @handle account syncs likes, playlists, settings and listening stats between your devices.</p></details>
+          <details><summary>Do I need an account?</summary><p>No. Everything works without one and your library stays on your device. An optional Glyph ID (@handle) connects Glyph Music<!--BROWSER-->, Glyph Browser and Glyph Web<!--/BROWSER--><!--NOBROWSER--> and Glyph Web<!--/NOBROWSER--> with end-to-end encrypted sync for playlists, <!--BROWSER-->bookmarks <!--/BROWSER-->and settings.</p></details>
           <details><summary>Can I listen offline?</summary><p>Yes. Songs from sources that allow it can be downloaded, single songs or whole playlists, and play without internet afterwards.</p></details>
-          <details class="extra" hidden><summary>Which systems does it run on?</summary><p>Windows (x64), macOS (Apple silicon and Intel) and Linux (x64 and arm64). Glyph is a native app written in Rust, not a website in a window, so it starts fast and uses little memory.</p></details>
+          <!--BROWSER--><details class="extra" hidden><summary>What is Glyph Browser?</summary><p>Glyph Browser is a small browser for desktop and Android built in the same Glyph design language. It connects to your Glyph ID for bookmark sync and detects music links so you can play them in Glyph Music with one click.</p></details><!--/BROWSER-->
+          <details class="extra" hidden><summary>Which systems does it run on?</summary><p>Windows (x64), macOS (Apple silicon and Intel), Linux (x64 and arm64) and Android, plus the Web App on iPhone and iPad. Glyph apps are native and written in Rust, so they start fast and use little memory.</p></details>
           <details class="extra" hidden><summary>Does Glyph collect data about me?</summary><p>No telemetry. Listening statistics are off by default; when you turn them on they are only visible to you and are deleted when you turn them off again.</p></details>
           <details class="extra" hidden><summary>Can I run my own server?</summary><p>Yes. The Glyph server runs on your own computer or VPS, in Docker, or on your own Cloudflare account. The glyph CLI sets it up, checks it and lets you change every option; the app just needs its address.</p></details>
           <details class="extra" hidden><summary>Can AI assistants control Glyph?</summary><p>Yes, if you want. Glyph includes an MCP server, so assistants such as Claude can play songs, manage the queue and edit playlists. It runs only on your computer, or through the server after you confirm the connection in the app.</p></details>
           <details class="extra" hidden><summary>How do I report a bug or ask for a feature?</summary><p>Open an issue on GitHub, or use Settings, Support in the app, which can copy diagnostic info without keys or personal data.</p></details>
         </div>
-        <button type="button" class="faq-more" id="faq-more">Show 5 more questions</button>
+        <button type="button" class="faq-more" id="faq-more">Show 6 more questions</button>
       </div>
     </div>
   </section>
@@ -727,13 +792,16 @@ body {
     <footer class="foot-card">
       <div class="brand"><a class="logo" href="/" aria-label="Glyph home"><!--MARK_SM--><span>glyph</span></a><span>MIT / Apache-2.0</span></div>
       <div class="flinks">
+        <a href="<!--ID_HREF-->">Glyph ID</a>
+        <a href="<!--MUSIC_HREF-->">Music</a>
+        <!--BROWSER--><a href="<!--BROWSER_HREF-->">Browser</a><!--/BROWSER-->
         <a href="/plugins">Plugins</a>
         <a href="/changelog">What's new</a>
         <a href="https://docs.glyph.my">Docs</a>
+        <a href="https://errors.glyph.my">Errors</a>
         <a href="https://status.glyph.my">Status</a>
         <a href="/privacy">Privacy</a>
-        <a href="https://github.com/glyphmusic/apps">App</a>
-        <a href="https://github.com/glyphmusic/server">Server</a>
+        <a href="https://github.com/glyphmusic/apps">GitHub</a>
         <a href="https://x.com/glyph_my" rel="me noopener">X</a>
       </div>
     </footer>
@@ -778,7 +846,7 @@ body {
   moreBtn.addEventListener("click", () => {
     const show = extras[0].hidden;
     extras.forEach(d => { d.hidden = !show; });
-    moreBtn.textContent = show ? "Show fewer questions" : "Show 5 more questions";
+    moreBtn.textContent = show ? "Show fewer questions" : "Show 6 more questions";
   });
 
   // Headlines resolve out of ASCII noise, left to right (the app's decode).

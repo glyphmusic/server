@@ -345,11 +345,11 @@ fn duration(ms: Option<u64>) -> String {
     ms.map(|ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)).unwrap_or_else(|| "-:--".into())
 }
 
-/// `[ 07 SONGS · 11:50 ]`, the app's list meta line.
+/// `7 songs · 11:50`, the app's list meta line.
 fn meta_line(songs: &[glyph_protocol::Track]) -> String {
     let s: u64 = songs.iter().filter_map(|t| t.duration_ms).sum::<u64>() / 1000;
     let total = if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) };
-    format!("[ {:02} SONGS · {total} ]", songs.len())
+    format!("{} {} · {total}", songs.len(), if songs.len() == 1 { "song" } else { "songs" })
 }
 
 // ---- markup ----------------------------------------------------------------
@@ -366,21 +366,21 @@ fn ic(name: &str) -> String {
         "repeat" => r#"<path d="M3.5 11.5V10a4 4 0 0 1 4-4h9.5"/><path fill="currentColor" d="M20.24 6.87L17.96 8.93Q17 9.8 17 8.5L17 3.5Q17 2.2 17.96 3.07L20.24 5.13Q21.2 6 20.24 6.87Z"/><path d="M20.5 12.5V14a4 4 0 0 1-4 4H7"/><path fill="currentColor" d="M3.76 17.13L6.04 15.07Q7 14.2 7 15.5L7 20.5Q7 21.8 6.04 20.93L3.76 18.87Q2.8 18 3.76 17.13Z"/>"#,
         "repeat-1" => r#"<path d="M3.5 11.5V10a4 4 0 0 1 4-4h9.5"/><path fill="currentColor" d="M20.24 6.87L17.96 8.93Q17 9.8 17 8.5L17 3.5Q17 2.2 17.96 3.07L20.24 5.13Q21.2 6 20.24 6.87Z"/><path d="M20.5 12.5V14a4 4 0 0 1-4 4H7"/><path fill="currentColor" d="M3.76 17.13L6.04 15.07Q7 14.2 7 15.5L7 20.5Q7 21.8 6.04 20.93L3.76 18.87Q2.8 18 3.76 17.13Z"/><path d="M11 10.6l.6-.4a.4.4 0 0 1 .6.4v4.4"/>"#,
         "link-2" => r#"<path d="M9 17H7a5 5 0 0 1 0-10h2"/><path d="M15 7h2a5 5 0 0 1 0 10h-2"/><path d="M8.5 12h7"/>"#,
-        "copy" => r#"<rect x="8" y="8" width="13" height="13" rx="3.5"/><path d="M4.5 16A1.5 1.5 0 0 1 3 14.5V7a4 4 0 0 1 4-4h7.5A1.5 1.5 0 0 1 16 4.5"/>"#,
+        "copy" => r#"<rect fill="currentColor" stroke="none" x="8" y="8" width="13.5" height="13.5" rx="3"/><path stroke-width="2.2" d="M5.5 16H4.8a2.6 2.6 0 0 1-2.6-2.6V4.8a2.6 2.6 0 0 1 2.6-2.6h8.6a2.6 2.6 0 0 1 2.6 2.6v.7"/>"#,
         "volume-2" => r#"<path fill="currentColor" d="M11 5.3v13.4a1 1 0 0 1-1.6.8L6 16.5H4.5a2.5 2.5 0 0 1-2.5-2.5v-4a2.5 2.5 0 0 1 2.5-2.5H6l3.4-3a1 1 0 0 1 1.6.8Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/>"#,
         "volume-x" => r#"<path fill="currentColor" d="M11 5.3v13.4a1 1 0 0 1-1.6.8L6 16.5H4.5a2.5 2.5 0 0 1-2.5-2.5v-4a2.5 2.5 0 0 1 2.5-2.5H6l3.4-3a1 1 0 0 1 1.6.8Z"/><path d="M16 9.5l5 5"/><path d="M21 9.5l-5 5"/>"#,
         "music-2" => r#"<circle fill="currentColor" cx="8" cy="17.5" r="3.5"/><path d="M11.5 17.5V5.2a1.5 1.5 0 0 1 2.2-1.3L18 6.3"/>"#,
         "download" => r#"<path d="M12 3L12 11.3"/><path fill="currentColor" d="M11.13 14.54L9.07 12.26Q8.2 11.3 9.5 11.3L14.5 11.3Q15.8 11.3 14.93 12.26L12.87 14.54Q12 15.5 11.13 14.54Z"/><path d="M3.5 15.5V17a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-1.5"/>"#,
         "ellipsis-vertical" => r#"<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>"#,
         "check" => r#"<path d="M5 12.5L7.94 15.44Q9.5 17 11.06 15.44L19 7.5"/>"#,
-        "search" => r#"<circle cx="11" cy="11" r="7.5"/><path d="M20.5 20.5l-4.2-4.2"/>"#,
-        "house" => r#"<path d="M3 10.3a3 3 0 0 1 1.1-2.3l6-5a3 3 0 0 1 3.8 0l6 5a3 3 0 0 1 1.1 2.3V18a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3Z"/><path d="M9.5 21v-4.5a2.5 2.5 0 0 1 5 0V21"/>"#,
+        "search" => r#"<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Zm1.4 3.1a.95.95 0 0 0-.3 1.88 2.65 2.65 0 0 1 1.92 1.92.95.95 0 1 0 1.84-.48 4.55 4.55 0 0 0-3.3-3.3.95.95 0 0 0-.16-.02Z"/><path stroke-width="2.6" d="M15.6 15.6L20.5 20.5"/>"#,
+        "house" => r#"<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M2.5 10.2a3 3 0 0 1 1.1-2.35l6.5-5.2a3 3 0 0 1 3.8 0l6.5 5.2a3 3 0 0 1 1.1 2.35V18.5a3 3 0 0 1-3 3H14.5v-5.2a2.5 2.5 0 0 0-5 0v5.2H5.5a3 3 0 0 1-3-3Z"/>"#,
         "refresh-cw" => r#"<path d="M3.8 12A8.2 8.2 0 0 1 17.24 5.69"/><path fill="currentColor" d="M19.17 8.43L16.11 8.56Q14.81 8.62 15.64 7.62L18.84 3.77Q19.67 2.77 19.85 4.06L20.29 7.09Q20.47 8.38 19.17 8.43Z"/><path d="M20.2 12A8.2 8.2 0 0 1 6.76 18.31"/><path fill="currentColor" d="M4.83 15.57L7.89 15.44Q9.19 15.38 8.36 16.38L5.16 20.23Q4.33 21.23 4.15 19.94L3.71 16.91Q3.53 15.62 4.83 15.57Z"/>"#,
-        "clock" => r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 7L12 10.4Q12 12 13.36 12.85L15.2 14"/>"#,
-        "user-round" => r#"<circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/>"#,
-        "server" => r#"<rect x="2.5" y="2.5" width="19" height="8" rx="3"/><rect x="2.5" y="13.5" width="19" height="8" rx="3"/><path d="M6.5 6.5h.01"/><path d="M6.5 17.5h.01"/>"#,
-        "users" => r#"<circle cx="9" cy="8" r="4"/><path d="M2 20.5a7 7 0 0 1 14 0"/><path d="M15.5 4.3a4 4 0 0 1 0 7.4"/><path d="M18 14.2a7 7 0 0 1 4 6.3"/>"#,
-        "book-open" => r#"<path d="M12 7.5C10.5 5.6 8.1 4.5 5 4.5H4.5a2 2 0 0 0-2 2V16a2 2 0 0 0 2 2H6c2.5 0 4.6.8 6 2.5"/><path d="M12 7.5c1.5-1.9 3.9-3 7-3h.5a2 2 0 0 1 2 2V16a2 2 0 0 1-2 2H18c-2.5 0-4.6.8-6 2.5"/><path d="M12 7.5v13"/>"#,
+        "clock" => r#"<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 2.2a9.8 9.8 0 1 0 0 19.6 9.8 9.8 0 0 0 0-19.6Zm1 5.3a1 1 0 1 0-2 0v4.9c0 .3.15.6.4.8l3.2 2.2a1 1 0 1 0 1.1-1.65L13 11.9Z"/>"#,
+        "user-round" => r#"<circle fill="currentColor" stroke="none" cx="12" cy="7.5" r="4.5"/><path fill="currentColor" stroke="none" d="M4 19.5a8 8 0 0 1 16 0c0 1.4-1.1 2.5-2.5 2.5h-11C5.1 22 4 20.9 4 19.5Z"/>"#,
+        "server" => r#"<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M5.5 2h13A3.5 3.5 0 0 1 22 5.5v2a3.5 3.5 0 0 1-3.5 3.5h-13A3.5 3.5 0 0 1 2 7.5v-2A3.5 3.5 0 0 1 5.5 2Zm1 3.25a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5Z"/><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M5.5 13h13a3.5 3.5 0 0 1 3.5 3.5v2a3.5 3.5 0 0 1-3.5 3.5h-13A3.5 3.5 0 0 1 2 18.5v-2A3.5 3.5 0 0 1 5.5 13Zm1 3.25a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5Z"/>"#,
+        "users" => r#"<circle fill="currentColor" stroke="none" cx="9" cy="7.5" r="3.8"/><path fill="currentColor" stroke="none" d="M2.2 19.5a6.8 6.8 0 0 1 13.6 0c0 1.1-.9 2-2 2H4.2a2 2 0 0 1-2-2Z"/><circle fill="currentColor" stroke="none" cx="16.8" cy="8.5" r="2.8"/><path fill="currentColor" stroke="none" d="M16.5 13.5a5 5 0 0 1 5.3 5c0 1-.8 1.8-1.8 1.8h-2.6a8.2 8.2 0 0 0-.9-6.8Z"/>"#,
+        "book-open" => r#"<path fill="currentColor" stroke="none" d="M2.5 5.5a2 2 0 0 1 2-2H8a4 4 0 0 1 3.3 1.7V20a3.5 3.5 0 0 0-2.8-1.4H4.5a2 2 0 0 1-2-2Z"/><path fill="currentColor" stroke="none" d="M21.5 5.5a2 2 0 0 0-2-2H16a4 4 0 0 0-3.3 1.7V20a3.5 3.5 0 0 1 2.8-1.4h4a2 2 0 0 0 2-2Z"/>"#,
         _ => "",
     };
     format!(r#"<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{body}</svg>"#)
@@ -508,7 +508,7 @@ pub const PLAYER_JS: &str = include_str!("site/player.js");
 pub(crate) const GLOW_JS: &str = include_str!("site/glow.js");
 
 /// Pages that play audio: covers and audio come from provider hosts.
-const PLAYER_CSP: &str = "default-src 'none'; img-src 'self' data: https:; media-src 'self' https:; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; base-uri 'none'; form-action 'none'";
+const PLAYER_CSP: &str = "default-src 'none'; img-src 'self' data: https:; media-src 'self' https:; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; base-uri 'none'; form-action 'none'";
 
 const FONTS: &str = r#"<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap">"#;
 
@@ -561,7 +561,7 @@ glyphPlayer({base_js},{count});
 /// A full-page state: the app's empty / error state (`ascii_state`), centred.
 struct State<'a> {
     status: u16,
-    /// Shown instead of the status in the `[ … ]` tag.
+    /// Shown instead of the status in the small tag above the title.
     tag: Option<&'a str>,
     icon: &'a str,
     title: &'a str,
@@ -579,7 +579,7 @@ fn state_html(l: Lang, s: &State) -> String {
         .collect();
     format!(
         r#"{head}{BG}<header class="titlebar">{logo}<a class="backpill" href="/download">{dl_ic}{dl}</a></header>
-<main class="state"><div class="state-box"><div class="state-row"><div class="state-ic">{icon}</div><div class="state-txt"><span class="tag mono">[ {status} ]</span><h1>{title}</h1><p>{sub}</p></div></div><div class="state-act">{actions}</div></div></main>
+<main class="state"><div class="state-box"><div class="state-row"><div class="state-ic">{icon}</div><div class="state-txt"><span class="tag">{status}</span><h1>{title}</h1><p>{sub}</p></div></div><div class="state-act">{actions}</div></div></main>
 <script>{GLOW_JS}
 glyphGlow(document.getElementById("glow"),document.getElementById("ascii"),44);
 </script></body></html>"#,

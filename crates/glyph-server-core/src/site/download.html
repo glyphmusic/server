@@ -4,20 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Download Glyph</title>
-<meta name="description" content="Download Glyph for Windows, macOS, Linux or Android. Stable or Latest.">
-<link rel="canonical" href="https://glyph.my/download">
+<title><!--DL_TITLE--></title>
+<meta name="description" content="<!--DL_DESC-->">
+<link rel="canonical" href="<!--CANONICAL-->">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Glyph">
-<meta property="og:title" content="Download Glyph">
-<meta property="og:description" content="Glyph for Windows, macOS, Linux and Android. Free, no ads, legal sources only.">
-<meta property="og:url" content="https://glyph.my/download">
+<meta property="og:title" content="<!--DL_TITLE-->">
+<meta property="og:description" content="<!--DL_DESC-->">
+<meta property="og:url" content="<!--CANONICAL-->">
 <meta property="og:image" content="https://glyph.my/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://glyph.my/og.png">
 <meta name="theme-color" content="#030303">
+<link rel="icon" type="image/svg+xml" href="<!--FAVICON-->">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" href="/icon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -27,14 +28,11 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap">
 <style>
 /*PANEL*/
-/* Download: the Settings window with the channels (Stable, Latest) as nav
-   pages, the release of the open channel as the page: one row for this
-   device with the primary button, then one row per platform. */
+[hidden] { display: none !important; }
 .list .pg .kc { margin-left: auto; font-family: var(--mono); }
 .chan { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 18px; }
 .chan .st { flex: 1 1 220px; }
 .ver { font: 13px var(--mono); color: rgba(255, 255, 255, .9); }
-/* Button.svelte primary: white, black 13 semibold, h 34 px 16 radius 8 */
 .btn { flex: none; height: 34px; padding: 0 16px; display: inline-flex; align-items: center; gap: 8px; border-radius: 8px; background: var(--text); color: #000; font-size: 13px; font-weight: 600; white-space: nowrap; transition: opacity .12s; }
 .btn:hover { opacity: .88; }
 .btn .ic { width: 15px; height: 15px; }
@@ -50,7 +48,7 @@
 }
 </style>
 </head>
-<body>
+<body data-host-app="<!--HOST_APP-->" data-id-href="<!--ID_HREF-->" data-web-href="<!--WEB_HREF-->">
 <canvas class="bgfx" id="glow" aria-hidden="true"></canvas><canvas class="bgfx" id="ascii" aria-hidden="true"></canvas>
 <!--TITLEBAR-->
 
@@ -58,22 +56,34 @@
 <aside class="nav" id="menu" aria-label="Channels">
   <div class="mhead"><!--MBACK--><h2>Download</h2><span class="sp"></span></div>
   <div class="list">
+    <div id="product-group">
+      <div class="gl">Product</div>
+      <button type="button" class="pg" data-app="music" data-close><span class="nm">Glyph Music</span></button>
+      <!--BROWSER--><button type="button" class="pg" data-app="browser" data-close><span class="nm">Glyph Browser</span></button><!--/BROWSER-->
+    </div>
     <div class="gl">Channel</div>
     <button type="button" class="pg" data-ch="stable" data-close><span class="nm">Stable</span><span class="kc" id="kc-stable">…</span></button>
     <button type="button" class="pg" data-ch="latest" data-close><span class="nm">Latest</span><span class="kc" id="kc-latest">…</span></button>
     <div class="gl">More</div>
-    <a class="pg" href="/changelog"><span class="nm">What's new</span></a>
+    <a class="pg" id="other-music" href="<!--MUSIC_DL_HREF-->" hidden><span class="nm">Glyph Music</span></a>
+    <!--BROWSER--><a class="pg" id="other-browser" href="<!--BROWSER_DL_HREF-->" hidden><span class="nm">Glyph Browser</span></a><!--/BROWSER-->
+    <a class="pg" href="<!--ID_HREF-->"><span class="nm">Glyph ID</span></a>
+    <a class="pg" href="<!--SITE_BASE-->/changelog"><span class="nm">What's new</span></a>
     <a class="pg" href="https://docs.glyph.my"><span class="nm">Install guide</span></a>
-    <a class="pg" href="https://github.com/glyphmusic/apps/releases"><span class="nm">All releases</span></a>
+    <a class="pg" id="all-releases" href="https://github.com/glyphmusic/apps/releases"><span class="nm">All releases</span></a>
   </div>
   <!--MSITE-->
 </aside>
 <main class="content">
-  <h1 class="title">Download</h1>
-  <p class="subt">Glyph for Windows, macOS, Linux, Android and iPhone / iPad (Web App). Free, no ads, legal sources only.</p>
+  <h1 class="title" id="dl-title"><!--DL_TITLE--></h1>
+  <p class="subt" id="dl-subt"><!--DL_DESC--></p>
 
   <div class="chan">
-    <div class="seg" role="group" aria-label="Channel">
+    <div class="seg" role="group" aria-label="Product" id="app-seg">
+      <button type="button" class="o" data-app="music" aria-pressed="true">Glyph Music</button>
+      <!--BROWSER--><button type="button" class="o" data-app="browser" aria-pressed="false">Glyph Browser</button><!--/BROWSER-->
+    </div>
+    <div class="seg" role="group" aria-label="Channel" id="chan-seg">
       <button type="button" class="o" data-ch="stable" aria-pressed="true">Stable</button>
       <button type="button" class="o" data-ch="latest" aria-pressed="false">Latest</button>
     </div>
@@ -93,40 +103,74 @@
   <div class="rows" id="plats"></div>
 
   <div class="sl">Good to know</div>
-  <div class="prose notes">
-    <p><strong>Stable</strong> gets tested versions. <strong>Latest</strong> gets every new version first and can have more bugs. You can switch later in the app under Settings &gt; About &gt; Channel. Going back to Stable there offers the newest stable version.</p>
-    <p>Windows: run the setup to install Glyph. New versions update the same installation and keep your library and settings. For the portable ZIP, unzip it and run <code>glyph.exe</code>. macOS and Linux: unpack the <code>.tar.gz</code> and run <code>glyph</code>.</p>
-    <p>Android (preview): open the <code>.apk</code> on your phone and allow installing it. To update, install the new APK over the old one. Android cannot install an older version over a newer one: to go from Latest back to Stable, wait for the next Stable, or uninstall first (this deletes the app's data).</p>
-    <p>iPhone &amp; iPad: open the <a href="/web/?install=1" style="text-decoration:underline;text-underline-offset:2px">Web App</a> in Safari, tap the <strong>Share</strong> button, then choose <strong>Add to Home Screen</strong>. Glyph installs as a full-screen app with its own icon and syncs your library with your other devices.</p>
+  <div class="prose notes" id="notes-music">
+    <p><strong>Stable</strong> gets tested versions. <strong>Latest</strong> gets every new version first and can have more bugs. You can switch later in the app under Settings &gt; About &gt; Channel.</p>
+    <p>Windows: run the setup to install Glyph Music. New versions update the same installation and keep your library and settings. For the portable ZIP, unzip it and run <code>glyph.exe</code>. macOS and Linux: unpack the <code>.tar.gz</code> and run <code>glyph</code>.</p>
+    <p>Android (preview): open the <code>.apk</code> on your phone and allow installing it. To update, install the new APK over the old one.</p>
+    <p>iPhone &amp; iPad: open the <a href="<!--WEB_HREF-->?install=1" style="text-decoration:underline;text-underline-offset:2px">Web App</a> in Safari, tap <strong>Share</strong>, then choose <strong>Add to Home Screen</strong>. Glyph installs as a full-screen app and syncs with your Glyph ID.</p>
     <p>Each release has a <code>SHA256SUMS.txt</code> to check the download. The desktop app updates itself from the same releases.</p>
   </div>
+  <!--BROWSER--><div class="prose notes" id="notes-browser" hidden>
+    <p><strong>Glyph Browser</strong> uses your system's native webview (WebView2 on Windows, WebKit on macOS/Linux, Android WebView on Android) inside Glyph's lightweight shell.</p>
+    <p>Sign in optionally with your <a href="<!--ID_HREF-->" style="text-decoration:underline;text-underline-offset:2px">Glyph ID</a> in <code>glyph://settings/id</code> to sync bookmarks and approve other Glyph devices.</p>
+    <p>Music links on Spotify, YouTube, Apple Music, SoundCloud and Bandcamp can be sent to Glyph Music with one click over local loopback (<code>127.0.0.1:47613</code>). Browsing history stays on your device.</p>
+  </div><!--/BROWSER-->
 <footer class="foot">
   <span>Glyph · MIT / Apache-2.0</span>
-  <span><a href="https://github.com/glyphmusic/apps/releases">All releases</a> · <a href="/changelog">What's new</a> · <a href="https://status.glyph.my">Status</a> · <a href="/privacy">Privacy</a> · <a href="https://x.com/glyph_my" rel="me noopener">X</a></span>
+  <span><a id="foot-releases" href="https://github.com/glyphmusic/apps/releases">All releases</a> · <a href="<!--SITE_BASE-->/changelog">What's new</a> · <a href="https://status.glyph.my">Status</a> · <a href="<!--SITE_BASE-->/privacy">Privacy</a> · <a href="https://x.com/glyph_my" rel="me noopener">X</a></span>
 </footer>
 </main>
 </div>
 
 <script>/*GLOW*/
 /*MENU*/
-// Release assets are `glyph-{version}-{target}.zip|.tar.gz|.apk` (see the app's
-// updater). The links point straight at the files, so the browser downloads
-// them and the page stays open. Two channels, like the app: "stable" is the
-// newest release that is not a GitHub pre-release, "latest" the newest of all.
 (async () => {
   const glow = glyphGlow(document.getElementById("glow"), document.getElementById("ascii"), 44);
   glow.palette(0x6a2a5e, 0xd291c4, 0xf3d6ec);
 
-  const REPO = "glyphmusic/apps";
-  const PLATS = [
-    { os: "windows", target: "x86_64-pc-windows-msvc", name: "Windows", sub: "x64 · zip" },
-    { os: "macos", target: "aarch64-apple-darwin", name: "macOS", sub: "Apple silicon · tar.gz" },
-    { os: "macos-intel", target: "x86_64-apple-darwin", name: "macOS", sub: "Intel · tar.gz" },
-    { os: "linux", target: "x86_64-unknown-linux-gnu", name: "Linux", sub: "x64 · tar.gz" },
-    { os: "linux-arm", target: "aarch64-unknown-linux-gnu", name: "Linux", sub: "arm64 · tar.gz" },
-    { os: "android", target: "android", name: "Android", sub: "Preview · apk" },
-    { os: "ios", target: "pwa", name: "iPhone & iPad", sub: "Web App · Add to Home Screen", href: "/web/?install=1", cta: "Open Web App" },
-  ];
+  const HOST_APP = document.body.dataset.hostApp || "all";
+  const ID_HREF = document.body.dataset.idHref || "/id";
+  const WEB_HREF = document.body.dataset.webHref || "/web/";
+
+  // Glyph Browser on the site at all (the server drops the NOBROWSER part while it is shown).
+  const BROWSER = true/*NOBROWSER*/ && false/*/NOBROWSER*/;
+  if (!BROWSER || HOST_APP === "music" || HOST_APP === "browser") {
+    document.getElementById("product-group").hidden = true;
+    document.getElementById("app-seg").hidden = true;
+  }
+  if (HOST_APP === "music" || HOST_APP === "browser") {
+    if (HOST_APP === "music" && BROWSER) document.getElementById("other-browser").hidden = false;
+    if (HOST_APP === "browser") document.getElementById("other-music").hidden = false;
+  }
+
+  const APPS = {
+    music: {
+      name: "Glyph Music",
+      repo: "glyphmusic/apps",
+      subt: "Glyph Music for Windows, macOS, Linux, Android and iPhone / iPad (Web App). Free, no ads, legal sources only.",
+      plats: [
+        { os: "windows", target: "x86_64-pc-windows-msvc", name: "Windows", sub: "x64 · zip" },
+        { os: "macos", target: "aarch64-apple-darwin", name: "macOS", sub: "Apple silicon · tar.gz" },
+        { os: "macos-intel", target: "x86_64-apple-darwin", name: "macOS", sub: "Intel · tar.gz" },
+        { os: "linux", target: "x86_64-unknown-linux-gnu", name: "Linux", sub: "x64 · tar.gz" },
+        { os: "linux-arm", target: "aarch64-unknown-linux-gnu", name: "Linux", sub: "arm64 · tar.gz" },
+        { os: "android", target: "android", name: "Android", sub: "Preview · apk" },
+        { os: "ios", target: "pwa", name: "iPhone & iPad", sub: "Web App · Add to Home Screen", href: WEB_HREF + "?install=1", cta: "Open Web App" },
+      ],
+    },
+    browser: {
+      name: "Glyph Browser",
+      repo: "glyphmusic/browser",
+      subt: "A small browser with Glyph ID bookmark sync and one-click music handoff to Glyph Music.",
+      plats: [
+        { os: "windows", target: "x86_64-pc-windows", name: "Windows", sub: "x64 · installer / zip" },
+        { os: "macos", target: "aarch64-apple-darwin", name: "macOS", sub: "Apple silicon · dmg" },
+        { os: "macos-intel", target: "x86_64-apple-darwin", name: "macOS", sub: "Intel · dmg" },
+        { os: "linux", target: "x86_64-unknown-linux", name: "Linux", sub: "x64 · AppImage / deb" },
+        { os: "android", target: "android", name: "Android", sub: "Preview · apk" },
+      ],
+    },
+  };
   const DESC = {
     stable: "Tested versions. The safe pick.",
     latest: "Every new version first. Newer features, maybe more bugs.",
@@ -139,7 +183,6 @@
   const mb = n => (n / 1048576).toFixed(1) + " MB";
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 
-  // SemVer order (pre-release tags like -rc.1 sort before the release).
   const ver = tag => {
     const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(tag || "");
     return m && { n: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : [] };
@@ -159,35 +202,70 @@
   };
   const newest = list => list.filter(r => !r.draft && ver(r.tag_name)).sort((a, b) => cmp(ver(b.tag_name), ver(a.tag_name)))[0] || null;
 
-  let rels = null;
-  try {
-    const r = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=30`, { headers: { Accept: "application/vnd.github+json" } });
-    if (r.ok) rels = await r.json();
-  } catch (_) {}
-  const pick = {
-    stable: rels && newest(rels.filter(r => !r.prerelease)),
-    latest: rels && newest(rels),
-  };
-  const fallback = { stable: `https://github.com/${REPO}/releases/latest`, latest: `https://github.com/${REPO}/releases` };
-  for (const ch of ["stable", "latest"]) $("kc-" + ch).textContent = pick[ch] ? pick[ch].tag_name : "–";
+  const cache = {};
+  async function loadRels(appId) {
+    if (appId in cache) return cache[appId];
+    const repo = APPS[appId].repo;
+    let rels = null;
+    try {
+      const r = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, { headers: { Accept: "application/vnd.github+json" } });
+      if (r.ok) rels = await r.json();
+    } catch (_) {}
+    cache[appId] = {
+      rels,
+      pick: {
+        stable: rels && newest(rels.filter(r => !r.prerelease)),
+        latest: rels && newest(rels),
+      },
+    };
+    return cache[appId];
+  }
 
   const onStart = a => () => { $("status").textContent = `Downloading ${a.name} (${mb(a.size)})…`; $("status").className = "status ok"; };
   const label = { stable: "Stable", latest: "Latest" };
 
-  function render(ch) {
-    const rel = pick[ch];
+  function matchAsset(appId, rel, target) {
+    if (!rel || !rel.assets) return null;
+    if (appId === "music") {
+      return (
+        (target === "x86_64-pc-windows-msvc" && rel.assets.find(a => /-windows-x64-setup\.exe$/.test(a.name))) ||
+        rel.assets.find(a => a.name.includes(`-${target}.`) && /\.(zip|tar\.gz|apk)$/.test(a.name))
+      );
+    }
+    if (target === "x86_64-pc-windows") return rel.assets.find(a => /(-setup\.exe|\.msi|\.zip)$/i.test(a.name) && /win|x64|x86_64/i.test(a.name));
+    if (target === "aarch64-apple-darwin") return rel.assets.find(a => /\.dmg$/i.test(a.name) && /aarch64|arm64/i.test(a.name));
+    if (target === "x86_64-apple-darwin") return rel.assets.find(a => /\.dmg$/i.test(a.name) && /x64|x86_64/i.test(a.name));
+    if (target === "x86_64-unknown-linux") return rel.assets.find(a => /\.(AppImage|deb|tar\.gz)$/i.test(a.name) && /linux|amd64|x86_64/i.test(a.name));
+    if (target === "android") return rel.assets.find(a => /\.apk$/i.test(a.name));
+    return null;
+  }
+
+  async function render(appId, ch) {
+    const info = APPS[appId];
+    document.querySelectorAll("[data-app]").forEach(b => {
+      const on = b.dataset.app === appId;
+      if (b.classList.contains("o")) b.setAttribute("aria-pressed", String(on)); else b.classList.toggle("on", on);
+    });
     document.querySelectorAll("[data-ch]").forEach(b => {
       const on = b.dataset.ch === ch;
       if (b.classList.contains("o")) b.setAttribute("aria-pressed", String(on)); else b.classList.toggle("on", on);
     });
+    $("dl-title").textContent = "Download " + info.name;
+    $("dl-subt").textContent = info.subt;
+    $("all-releases").href = `https://github.com/${info.repo}/releases`;
+    $("foot-releases").href = `https://github.com/${info.repo}/releases`;
+    $("notes-music").hidden = appId !== "music";
+    if ($("notes-browser")) $("notes-browser").hidden = appId !== "browser";
+
+    const { rels, pick } = await loadRels(appId);
+    const fallback = { stable: `https://github.com/${info.repo}/releases/latest`, latest: `https://github.com/${info.repo}/releases` };
+    for (const c of ["stable", "latest"]) $("kc-" + c).textContent = pick[c] ? pick[c].tag_name : "-";
+
+    const rel = pick[ch];
     $("chan-desc").textContent = DESC[ch] + (ch === "latest" && rel && pick.stable && rel.tag_name === pick.stable.tag_name ? " Right now it is the same as Stable." : "");
     $("status").textContent = "";
     $("status").className = "status";
 
-    const assetFor = t => rel && (
-      (t === "x86_64-pc-windows-msvc" && rel.assets.find(a => /-windows-x64-setup\.exe$/.test(a.name))) ||
-      rel.assets.find(a => a.name.includes(`-${t}.`) && /\.(zip|tar\.gz|apk)$/.test(a.name))
-    );
     const subOf = (p, a) => a && a.name.endsWith("-setup.exe") ? "x64 · installer" : p.sub;
 
     $("ver-label").textContent = label[ch] + " release";
@@ -199,12 +277,14 @@
       notes.href = rel.html_url;
       notes.style.cssText = "text-decoration:underline;text-underline-offset:2px";
       v.append(notes);
+    } else if (appId === "browser") {
+      v.textContent = "Glyph Browser is in early preview. Releases will appear here as soon as the first build is published.";
     } else {
       v.textContent = rels ? `No ${label[ch]} release yet.` : "Could not reach GitHub. The buttons open the release page instead.";
     }
 
     $("plats").replaceChildren();
-    for (const p of PLATS) {
+    for (const p of info.plats) {
       const row = el("div", "srow" + (p.os === mine ? " mine" : ""));
       const l = el("div", "l");
       const c = el("div", "c");
@@ -214,7 +294,7 @@
         btn.href = p.href;
         c.append(btn);
       } else {
-        const a = assetFor(p.target);
+        const a = matchAsset(appId, rel, p.target);
         l.append(el("span", "lab", p.name), el("span", "st", subOf(p, a)));
         if (a) c.append(el("span", "size", mb(a.size)));
         const btn = el("a", "lb", a || !rel ? "Download" : "Not in this release");
@@ -223,6 +303,9 @@
           btn.setAttribute("download", a.name);
           btn.addEventListener("click", onStart(a));
         } else if (rel) {
+          btn.setAttribute("aria-disabled", "true");
+        } else if (appId === "browser") {
+          btn.textContent = "Preview";
           btn.setAttribute("aria-disabled", "true");
         } else {
           btn.href = fallback[ch];
@@ -233,43 +316,55 @@
       $("plats").append(row);
     }
 
-    // Replace the main button so old click handlers go away.
     const old = $("dl-main");
     const btn = old.cloneNode(false);
     btn.removeAttribute("download");
     btn.innerHTML = DL_ICON;
     old.replaceWith(btn);
-    const main = PLATS.find(p => p.os === mine);
-    const ma = main && !main.href && assetFor(main.target);
+    const main = info.plats.find(p => p.os === mine);
+    const ma = main && !main.href && matchAsset(appId, rel, main.target);
     if (main && main.href) {
-      $("main-lab").textContent = `Glyph for ${main.name}`;
+      $("main-lab").textContent = `${info.name} for ${main.name}`;
       btn.append(el("span", "", main.cta || "Open Web App"));
       btn.href = main.href;
       v.prepend(main.sub + " · ");
     } else if (ma) {
-      $("main-lab").textContent = `Glyph for ${main.name}`;
+      $("main-lab").textContent = `${info.name} for ${main.name}`;
       btn.append(el("span", "", "Download"));
       btn.href = ma.browser_download_url;
       btn.setAttribute("download", ma.name);
       btn.addEventListener("click", onStart(ma));
       v.prepend(subOf(main, ma) + " · " + mb(ma.size) + " · ");
     } else {
-      $("main-lab").textContent = rel ? "Pick your platform below" : "Glyph";
-      btn.append(el("span", "", rel ? "All platforms" : "Download"));
-      btn.href = rel ? "#plats" : fallback[ch];
+      $("main-lab").textContent = rel ? "Pick your platform below" : info.name;
+      btn.append(el("span", "", rel ? "All platforms" : appId === "browser" ? "Open Glyph ID" : "Download"));
+      btn.href = rel ? "#plats" : appId === "browser" ? ID_HREF : fallback[ch];
     }
   }
 
-  // ?channel=latest picks Latest (shareable link); Stable is the default.
-  let ch = new URLSearchParams(location.search).get("channel") === "latest" ? "latest" : "stable";
-  document.querySelectorAll("[data-ch]").forEach(b => b.addEventListener("click", () => {
-    ch = b.dataset.ch;
+  const params = new URLSearchParams(location.search);
+  let appId = !BROWSER ? "music" : HOST_APP === "music" || HOST_APP === "browser" ? HOST_APP : params.get("app") === "browser" ? "browser" : "music";
+  let ch = params.get("channel") === "latest" ? "latest" : "stable";
+  function syncUrl() {
     const u = new URL(location.href);
+    if (HOST_APP === "all") {
+      if (appId === "browser") u.searchParams.set("app", "browser"); else u.searchParams.delete("app");
+    }
     if (ch === "latest") u.searchParams.set("channel", "latest"); else u.searchParams.delete("channel");
     history.replaceState(null, "", u);
-    render(ch);
+  }
+  document.querySelectorAll("[data-app]").forEach(b => b.addEventListener("click", () => {
+    if (HOST_APP !== "all" || !BROWSER) return;
+    appId = b.dataset.app;
+    syncUrl();
+    render(appId, ch);
   }));
-  render(ch);
+  document.querySelectorAll("[data-ch]").forEach(b => b.addEventListener("click", () => {
+    ch = b.dataset.ch;
+    syncUrl();
+    render(appId, ch);
+  }));
+  render(appId, ch);
 })();
 </script>
 </body>

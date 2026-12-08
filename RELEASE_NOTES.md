@@ -1,7 +1,7 @@
-# Glyph server 0.14.3 - 2026-12-06
+# Glyph server 0.14.4 - 2026-12-08
 
-- **Search relevance feedback (`POST /v1/search/pick`)**: anonymous aggregate search pick ranking. Needs D1 migration `0025_search_picks.sql`.
-- **Community charts opt-out (`POST /v1/community/clear`)**: clear previous community chart counts on opt-out.
-- **Animated background sync & snapshots**: supports GIF, MP4, and WebM backgrounds, Jam improvements, and refreshed web, error, protocol, and changelog snapshots.
+- **Glyph ID (`id.glyph.my`) and product subdomains (`music.glyph.my`)**: the account hub with devices, connected apps, passkeys and app data, OAuth 2.1 sign-in, and a product & service catalog. Glyph Browser stays hidden until its release (`SITE_BROWSER`).
+- **New website look**: the app's font and filled icons, new product pictures, and no more bracket labels.
+- **Faster artist pages and covers**, a per-account Companion block for admins, and a test copy (`debug.glyph.my`) that only Glyph test builds can use. No migration.
 
 See CHANGELOG.md for the complete changes.

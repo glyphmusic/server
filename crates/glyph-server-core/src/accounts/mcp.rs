@@ -58,6 +58,7 @@ pub fn owns(path: &str) -> bool {
         || path.starts_with("/oauth/")
         || path.starts_with("/.well-known/oauth-protected-resource")
         || path == "/.well-known/oauth-authorization-server"
+        || path == "/.well-known/openid-configuration"
 }
 
 #[derive(Serialize, Deserialize)]
@@ -463,6 +464,7 @@ impl Accounts {
         // Glyph": keep the issuer, the approval poll and session management.
         let glyph_id = path.starts_with("/oauth/")
             || path.starts_with("/.well-known/oauth-")
+            || path == "/.well-known/openid-configuration"
             || path == "/v1/mcp/pull"
             || path == "/v1/mcp/approve"
             || path == "/v1/mcp/oauth/claim"
@@ -479,6 +481,11 @@ impl Accounts {
             .as_deref()
             .map(|s| s.trim_end_matches('/').to_string())
             .unwrap_or_else(|| origin.clone());
+        let id_origin = if crate::site::is_official_host(req) || web_origin.eq_ignore_ascii_case(crate::site::MAIN_ORIGIN) {
+            crate::site::ID_ORIGIN.to_string()
+        } else {
+            format!("{web_origin}/id")
+        };
         let m = req.method;
         if m == Method::Options {
             return Ok(cors(Response { status: 204, headers: Vec::new(), body: Body::Bytes(Vec::new()) }));
@@ -495,7 +502,7 @@ impl Accounts {
                     "resource_name": "Glyph",
                 }),
             ))),
-            ("/.well-known/oauth-authorization-server", Method::Get) => Ok(cors(Response::json(
+            ("/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration", Method::Get) => Ok(cors(Response::json(
                 200,
                 &serde_json::json!({
                     "issuer": origin,
@@ -557,31 +564,31 @@ impl Accounts {
                 self.limit(svc, &format!("mcp-auth-page:{ip}"), 30, 60).await?;
                 let q = |k: &str| req.query.get(k).map(str::to_string);
                 let (Some(client_id), Some(redirect_uri), Some(challenge)) = (q("client_id"), q("redirect_uri"), q("code_challenge")) else {
-                    return Ok(authorize_page(None, "Missing client_id, redirect_uri or code_challenge.", &web_origin));
+                    return Ok(authorize_page(None, "Missing client_id, redirect_uri or code_challenge.", &id_origin, &web_origin));
                 };
                 if q("response_type").as_deref() != Some("code") || q("code_challenge_method").as_deref().unwrap_or("S256") != "S256" {
-                    return Ok(authorize_page(None, "Only response_type=code with S256 PKCE is supported.", &web_origin));
+                    return Ok(authorize_page(None, "Only response_type=code with S256 PKCE is supported.", &id_origin, &web_origin));
                 }
                 if !valid_pkce_challenge(&challenge) {
-                    return Ok(authorize_page(None, "Invalid PKCE code_challenge.", &web_origin));
+                    return Ok(authorize_page(None, "Invalid PKCE code_challenge.", &id_origin, &web_origin));
                 }
                 let Some(client) = self.store.mcp_get(CLIENTS, &client_id, now).await.map_err(store_err)?.and_then(|c| serde_json::from_str::<Client>(&c).ok()) else {
-                    return Ok(authorize_page(None, "Unknown client. The app has to register again.", &web_origin));
+                    return Ok(authorize_page(None, "Unknown client. The app has to register again.", &id_origin, &web_origin));
                 };
                 if !client.redirect_uris.contains(&redirect_uri) {
-                    return Ok(authorize_page(None, "This redirect address was not registered.", &web_origin));
+                    return Ok(authorize_page(None, "This redirect address was not registered.", &id_origin, &web_origin));
                 }
                 let registered = if client.scopes.is_empty() { vec!["mcp".to_string()] } else { client.scopes.clone() };
                 let requested = match q("scope").filter(|s| !s.trim().is_empty()) {
                     Some(raw) => match services::parse(&raw) {
                         Some(list) => list,
-                        None => return Ok(authorize_page(None, "This app asked for a permission Glyph does not know.", &web_origin)),
+                        None => return Ok(authorize_page(None, "This app asked for a permission Glyph does not know.", &id_origin, &web_origin)),
                     },
                     None => registered.clone(),
                 };
                 let scopes = if requested.is_empty() { registered.clone() } else { requested };
                 if !scopes.iter().all(|s| registered.contains(s)) {
-                    return Ok(authorize_page(None, "This app did not register that permission.", &web_origin));
+                    return Ok(authorize_page(None, "This app did not register that permission.", &id_origin, &web_origin));
                 }
                 let name = client
                     .service
@@ -604,7 +611,7 @@ impl Accounts {
                     service: client.service,
                 };
                 self.store.mcp_put(AUTHS, &id, &serde_json::to_string(&auth).unwrap_or_default(), now + AUTH_TTL).await.map_err(store_err)?;
-                Ok(authorize_page(Some((&id, &auth.client_name, &auth.code, &scopes)), "", &web_origin))
+                Ok(authorize_page(Some((&id, &auth.client_name, &auth.code, &scopes)), "", &id_origin, &web_origin))
             }
             ("/oauth/authorize/start", Method::Post) => {
                 self.limit(svc, &format!("mcp-auth:{ip}"), 20, 600).await?;
@@ -1053,11 +1060,12 @@ impl Accounts {
                 self.store.mcp_put(AUTHS, &req_claim.id, &serde_json::to_string(&auth).unwrap_or_default(), now + AUTH_TTL).await.map_err(store_err)?;
                 Ok(Response::json(
                     200,
-                    &glyph_protocol::mcp::Approval {
-                        id: req_claim.id,
-                        client: auth.client_name,
-                        code: auth.code,
-                    },
+                    &serde_json::json!({
+                        "id": req_claim.id,
+                        "client": auth.client_name,
+                        "code": auth.code,
+                        "scopes": if auth.scopes.is_empty() { vec!["mcp".to_string()] } else { auth.scopes },
+                    }),
                 ))
             }
             ("/v1/mcp/pull", Method::Get) => {
@@ -1409,12 +1417,18 @@ impl Accounts {
     }
 }
 
-/// The sign-in page an assistant opens: one-click confirm in Glyph Web (direct
-/// link, no double redirect) or confirm via `@handle` (remembered in localStorage)
-/// on any signed-in desktop/mobile device, with resilient polling and clear status.
-fn authorize_page(auth: Option<(&str, &str, &str, &[String])>, error: &str, web_origin: &str) -> Response {
+/// The sign-in page an app or AI assistant opens: one-click confirm in
+/// Glyph ID (`id.glyph.my/#oauth=...`), backwards-compatible Glyph Web link,
+/// or confirm via `@handle` on any signed-in device.
+fn authorize_page(auth: Option<(&str, &str, &str, &[String])>, error: &str, id_origin: &str, web_origin: &str) -> Response {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let id_base = id_origin.trim_end_matches('/');
     let web_base = web_origin.trim_end_matches('/');
+    let id_href = if id_base.ends_with("/id") {
+        format!("{id_base}#oauth=")
+    } else {
+        format!("{id_base}/#oauth=")
+    };
     let body = match auth {
         Some((id, client, code, scopes)) => {
             let perms: String = services::titles(scopes)
@@ -1425,13 +1439,14 @@ fn authorize_page(auth: Option<(&str, &str, &str, &[String])>, error: &str, web_
                 r#"<h1>Connect {client}</h1>
 <p class="sub">{client} wants to use your Glyph ID.</p>
 <ul class="perms">{perms}</ul>
-<a id="web-btn" class="web-btn" href="{web_base}/web/#mcp-connect={id_esc}" target="_blank" rel="noopener">Approve in Glyph Web</a>
+<a id="id-btn" class="web-btn" href="{id_href}{id_esc}" target="_blank" rel="noopener">Approve in Glyph ID</a>
+<a id="web-btn" class="alt-btn" href="{web_base}/web/#mcp-connect={id_esc}" target="_blank" rel="noopener">Or approve in Glyph Web</a>
 <div class="div"><span>or confirm on a signed-in device</span></div>
 <form id="f"><label for="h">Your Glyph handle</label><input id="h" placeholder="@handle" autocomplete="username" required><div class="row"><button id="go" type="submit">Send confirmation</button></div></form>
 <div id="wait" hidden>
-  <p class="sub">Approve the request in Glyph (desktop, mobile or web). Match this code:</p>
+  <p class="sub">Approve the request in Glyph ID or any signed-in Glyph app. Match this code:</p>
   <div class="code-row"><div class="code" id="code">{code}</div><button type="button" class="copy" id="copy">Copy</button></div>
-  <p class="muted" id="hint">Waiting for confirmation… You can review and revoke access later at glyph.my/id.</p>
+  <p class="muted" id="hint">Waiting for confirmation... You can review and revoke access later at id.glyph.my.</p>
 </div>
 <p id="msg" class="muted"></p>
 <script>
@@ -1439,6 +1454,7 @@ const id={id:?};const msg=document.getElementById('msg');const h=document.getEle
 try{{const saved=localStorage.getItem('glyph:mcp-handle');if(saved&&h)h.value=saved}}catch{{}}
 document.getElementById('copy')?.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(document.getElementById('code').textContent);document.getElementById('copy').textContent='Copied';setTimeout(()=>document.getElementById('copy').textContent='Copy',1500)}}catch{{}}}});
 function startPoll(){{if(polling)return;polling=true;poll()}}
+document.getElementById('id-btn').addEventListener('click',()=>{{document.getElementById('wait').hidden=false;startPoll()}});
 document.getElementById('web-btn').addEventListener('click',()=>{{document.getElementById('wait').hidden=false;startPoll()}});
 document.getElementById('f').onsubmit=async e=>{{e.preventDefault();msg.textContent='';go.disabled=true;
  const handle=h.value.trim();try{{localStorage.setItem('glyph:mcp-handle',handle)}}catch{{}}
@@ -1452,12 +1468,12 @@ async function poll(){{
   const r=await fetch('/oauth/authorize/poll?id='+encodeURIComponent(id));
   if(!r.ok)throw new Error('http '+r.status);
   const j=await r.json();fails=0;
-  if(j.status==='allowed'){{msg.textContent='Connected. Returning to the app…';location.href=j.redirect;return}}
+  if(j.status==='allowed'){{msg.textContent='Connected. Returning to the app...';location.href=j.redirect;return}}
   if(j.status==='denied'){{msg.textContent='Declined in Glyph.';polling=false;return}}
   if(j.status==='expired'){{msg.textContent='This sign-in expired. Start again in the app.';polling=false;return}}
  }}catch{{
   fails++;if(fails>=20){{msg.textContent='Connection lost. Reload or start again in the app.';polling=false;return}}
-  msg.textContent='Connection hiccup — retrying…';
+  msg.textContent='Connection hiccup, retrying...';
  }}
  setTimeout(poll,fails?Math.min(4000,1000*fails):1000)}}
 </script>"#,
@@ -1465,6 +1481,7 @@ async function poll(){{
                 code = esc(code),
                 id_esc = esc(id),
                 id = id,
+                id_href = esc(&id_href),
                 web_base = esc(web_base),
                 perms = perms,
             )
@@ -1472,8 +1489,10 @@ async function poll(){{
         None => format!("<h1>Something went wrong</h1><p class=\"sub\">{}</p>", esc(error)),
     };
     let html = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Glyph · Connect an app</title>
-<style>*{{box-sizing:border-box}}body{{background:#09090b;color:#f2f2f2;font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}}main{{width:100%;max-width:460px;padding:24px;border-radius:12px;background:#171717;display:flex;flex-direction:column;gap:16px}}.logo{{font:700 15px "JetBrains Mono",ui-monospace,monospace;color:#ff5fa2}}h1{{margin:0;font-size:20px;font-weight:700;color:rgba(255,255,255,.95)}}p{{margin:0}}.sub{{color:rgba(255,255,255,.7)}}.web-btn{{height:42px;border-radius:8px;background:#fff;color:#000;font-weight:600;text-decoration:none;display:flex;align-items:center;justify-content:center;cursor:pointer}}.web-btn:hover{{background:rgba(255,255,255,.88)}}.div{{display:flex;align-items:center;gap:10px;color:rgba(255,255,255,.4);font-size:12px}}.div::before,.div::after{{content:'';flex:1;height:1px;background:rgba(255,255,255,.1)}}form,#wait{{display:flex;flex-direction:column;gap:8px}}[hidden]{{display:none!important}}label{{font-size:13px;color:rgba(255,255,255,.55)}}input{{width:100%;height:40px;padding:0 12px;border-radius:8px;border:1px solid transparent;background:rgba(255,255,255,.07);color:#fff;font:inherit;font-size:14px;outline:none}}input:focus{{border-color:rgba(255,255,255,.2)}}input::placeholder{{color:rgba(255,255,255,.35)}}.row{{display:flex;justify-content:flex-end;margin-top:10px}}button{{height:40px;padding:0 20px;border-radius:8px;border:0;background:rgba(255,255,255,.12);color:#fff;font:inherit;font-weight:600;cursor:pointer}}button:hover{{background:rgba(255,255,255,.18)}}button:disabled{{opacity:.5;cursor:default}}.code-row{{display:flex;gap:8px;align-items:stretch}}.perms{{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}}.perms li{{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,.05)}}.perms b{{font-size:13.5px;font-weight:600}}.perms span{{font-size:12.5px;color:rgba(255,255,255,.6)}}.code{{flex:1;height:56px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:rgba(255,255,255,.07);font:700 24px "JetBrains Mono",ui-monospace,monospace;letter-spacing:2px;color:#ff5fa2}}.copy{{height:56px;padding:0 16px}}.muted{{color:rgba(255,255,255,.5);font-size:13px}}#msg:empty{{display:none}}</style></head><body><main><div class="logo">glyph</div>{body}</main></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Glyph ID · Connect an app</title><link rel="icon" type="image/svg+xml" href="/favicon-id.svg">
+<style>*{{box-sizing:border-box}}@keyframes fadein{{from{{opacity:0;transform:translateY(4px)}}to{{opacity:1;transform:none}}}}body{{background:#050505;color:#f2f2f2;font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}}main{{width:100%;max-width:460px;padding:26px;border-radius:14px;background:#111113;display:flex;flex-direction:column;gap:14px;animation:fadein .22s cubic-bezier(.22,1,.36,1) both}}.logo{{display:inline-flex;align-items:center;gap:6px;font:700 16px/1 Inter,system-ui,sans-serif;letter-spacing:-.03em;color:#fff}}.logo .mark{{width:22px;height:22px;flex:none;color:#fff}}.logo .mark .g{{fill:#ff5fd2}}.logo-sub{{margin-left:4px;padding-left:8px;border-left:1px solid rgba(255,255,255,.16);font:500 13px/1 Inter,system-ui,sans-serif;letter-spacing:-.01em;color:rgba(255,255,255,.64)}}h1{{margin:2px 0 0;font-size:20px;font-weight:600;letter-spacing:-.015em;color:#fff}}p{{margin:0}}.sub{{color:rgba(255,255,255,.68)}}.web-btn,.alt-btn{{height:40px;border-radius:8px;font-weight:600;font-size:13.5px;text-decoration:none;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:opacity .14s ease-out,background-color .14s ease-out,transform .18s cubic-bezier(.22,1,.36,1)}}.web-btn{{background:#fff;color:#000}}.web-btn:hover{{opacity:.88}}.web-btn:active,.alt-btn:active,button:active{{transform:scale(.98)}}.alt-btn{{background:rgba(255,255,255,.07);color:rgba(255,255,255,.88);height:36px;font-size:13px;font-weight:500}}.alt-btn:hover{{background:rgba(255,255,255,.12)}}.div{{display:flex;align-items:center;gap:10px;color:rgba(255,255,255,.4);font-size:12px;margin:2px 0}}.div::before,.div::after{{content:'';flex:1;height:1px;background:rgba(255,255,255,.08)}}form,#wait{{display:flex;flex-direction:column;gap:8px}}[hidden]{{display:none!important}}label{{font-size:12.5px;color:rgba(255,255,255,.55)}}input{{width:100%;height:38px;padding:0 12px;border-radius:8px;border:0;background:rgba(255,255,255,.07);color:#fff;font:inherit;font-size:13.5px;outline:none;transition:background-color .14s,box-shadow .14s}}input:focus{{background:rgba(255,255,255,.11);box-shadow:inset 0 0 0 1px rgba(255,95,210,.45)}}input::placeholder{{color:rgba(255,255,255,.35)}}.row{{display:flex;justify-content:flex-end;margin-top:6px}}button{{height:38px;padding:0 18px;border-radius:8px;border:0;background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:13px;font-weight:600;cursor:pointer;transition:background-color .14s,transform .18s cubic-bezier(.22,1,.36,1)}}button:hover{{background:rgba(255,255,255,.16)}}button:disabled{{opacity:.45;cursor:default}}.code-row{{display:flex;gap:8px;align-items:stretch}}.perms{{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}}.perms li{{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border-radius:9px;background:rgba(255,255,255,.045)}}.perms b{{font-size:13px;font-weight:600;color:#fff}}.perms span{{font-size:12px;color:rgba(255,255,255,.58)}}.code{{flex:1;height:52px;display:flex;align-items:center;justify-content:center;border-radius:9px;background:rgba(255,255,255,.06);font:700 22px "JetBrains Mono",ui-monospace,monospace;letter-spacing:2px;color:#ff5fd2}}.copy{{height:52px;padding:0 16px}}.muted{{color:rgba(255,255,255,.5);font-size:12.5px}}#msg:empty{{display:none}}</style></head><body><main><div class="logo">{mark}<span>glyph</span><span class="logo-sub">ID</span></div>{body}</main></body></html>"#,
+        mark = crate::site::LOCK_SM_SVG,
+        body = body,
     );
     Response {
         status: 200,
@@ -1482,7 +1501,7 @@ async function poll(){{
             ("cache-control".into(), "no-store".into()),
             ("x-frame-options".into(), "DENY".into()),
             ("referrer-policy".into(), "no-referrer".into()),
-            ("content-security-policy".into(), "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".into()),
+            ("content-security-policy".into(), "default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".into()),
         ],
         body: Body::Bytes(html.into_bytes()),
     }

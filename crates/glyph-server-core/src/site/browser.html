@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Glyph Browser</title>
+<meta name="description" content="A small browser for desktop and Android with Glyph ID bookmark sync and one-click handoff to Glyph Music.">
+<link rel="canonical" href="https://browser.glyph.my/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Glyph">
+<meta property="og:title" content="Glyph Browser">
+<meta property="og:description" content="A small browser for desktop and Android with Glyph ID bookmark sync and one-click handoff to Glyph Music.">
+<meta property="og:url" content="https://browser.glyph.my/">
+<meta property="og:image" content="https://glyph.my/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#030303">
+<link rel="icon" type="image/svg+xml" href="/favicon-browser.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap">
+<style>
+/*PANEL*/
+html { background: #030303; }
+body { height: auto !important; overflow: visible !important; display: block !important; background: #030303; }
+@media (min-width: 861px) { #menu { display: none; } }
+.titlebar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: 56px;
+  max-width: none;
+  margin: 0;
+  padding: 0 max(24px, calc((100% - 1040px) / 2));
+  background: rgba(3, 3, 3, .82);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.titlebar .logo { font-size: 17px; }
+.titlebar .tnav a.dl { margin-left: 8px; padding: 0 13px; background: #fff; color: #000; font-weight: 600; }
+.titlebar .tnav a.dl:hover { background: rgba(255, 255, 255, .88); }
+
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px 72px; }
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(180px, 280px);
+  align-items: center;
+  gap: 32px;
+  padding: clamp(48px, 9vh, 96px) 0 48px;
+}
+.hero h1 {
+  margin: 0;
+  font-size: clamp(36px, 5vw, 56px);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.06;
+  color: #fff;
+}
+.hero h1 em { font-style: normal; color: var(--pink); }
+.hero .lead {
+  margin: 18px 0 26px;
+  max-width: 48ch;
+  font-size: 15.5px;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, .6);
+}
+.cta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.cta-primary {
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 8px;
+  background: #fff;
+  color: #000;
+  font-size: 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: opacity .14s ease-out, transform .2s var(--ease);
+}
+.cta-primary:hover { opacity: .88; }
+.cta-primary:active { transform: scale(.97); }
+.cta-sec {
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 8px;
+  background: #202022;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: background-color .14s ease-out, transform .2s var(--ease);
+}
+.cta-sec:hover { background: #2a2a2e; }
+.cta-sec:active { transform: scale(.97); }
+
+.mark-box {
+  display: grid;
+  place-items: center;
+  width: 220px;
+  height: 220px;
+  margin-left: auto;
+  color: #fff;
+}
+.mark-box svg { width: 100%; height: 100%; }
+.mark-box svg .g { fill: var(--pink); }
+
+.preview {
+  margin: 12px 0 40px;
+  border-radius: 14px;
+  background: #0c0c0c;
+  border: 1px solid rgba(255, 255, 255, .07);
+  overflow: hidden;
+}
+.pbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 42px;
+  padding: 0 14px;
+  background: #030303;
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+}
+.pbrand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.02em;
+}
+.pbrand svg { width: 16px; height: 16px; }
+.pbrand svg .g { fill: var(--pink); }
+.pomni {
+  flex: 1;
+  max-width: 440px;
+  height: 26px;
+  margin: 0 auto;
+  padding: 0 12px;
+  border-radius: 7px;
+  background: #141416;
+  display: flex;
+  align-items: center;
+  font: 12px var(--mono);
+  color: rgba(255, 255, 255, .55);
+}
+.ppill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  background: #141416;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, .75);
+  display: inline-flex;
+  align-items: center;
+}
+.pcanvas {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 52px 24px;
+  background: #030303;
+}
+.pmark { width: 46px; height: 46px; color: #fff; }
+.pmark svg { width: 100%; height: 100%; }
+.pmark svg .g { fill: var(--pink); }
+.psearch {
+  width: min(460px, 100%);
+  height: 42px;
+  padding: 0 6px 0 14px;
+  border-radius: 10px;
+  background: #141416;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: rgba(255, 255, 255, .45);
+}
+.pseg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, .04);
+  font-size: 11px;
+}
+.pseg span { padding: 4px 8px; border-radius: 5px; color: rgba(255, 255, 255, .55); }
+.pseg span.on { background: #242428; color: #fff; font-weight: 500; }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.fcard {
+  padding: 18px 20px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .035);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fcard h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+}
+.fcard p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, .58);
+}
+
+.foot-row {
+  margin-top: 48px;
+  padding-top: 20px;
+  border-top: 1px solid rgba(255, 255, 255, .06);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, .45);
+}
+.flinks { display: flex; flex-wrap: wrap; gap: 16px; }
+.flinks a { color: rgba(255, 255, 255, .6); transition: color .12s; }
+.flinks a:hover { color: #fff; }
+
+@media (max-width: 780px) {
+  .hero { grid-template-columns: 1fr; padding-top: 32px; }
+  .mark-box { width: 120px; height: 120px; margin: 0; order: -1; }
+  .grid { grid-template-columns: 1fr; }
+  .cta-primary { flex: 1 1 100%; justify-content: center; }
+  .cta-sec { flex: 1 1 0; justify-content: center; }
+}
+</style>
+</head>
+<body>
+<!--TITLEBAR-->
+<aside class="nav" id="menu" aria-label="Menu">
+  <div class="mhead"><!--MBACK--><h2>Glyph Browser</h2><span class="sp"></span></div>
+  <!--MSITE-->
+</aside>
+
+<main class="wrap">
+  <section class="hero">
+    <div>
+      <h1>Browse clean.<br>Stay in <em>Glyph.</em></h1>
+      <p class="lead">A fast native browser for desktop and Android. Minimal start page, built-in <code>glyph://settings</code>, encrypted Glyph ID bookmark sync and one-click handoff to Glyph Music.</p>
+      <div class="cta">
+        <a class="cta-primary" href="<!--DL_HREF-->">Download Glyph Browser</a>
+        <a class="cta-sec" href="<!--ID_HREF-->">Glyph ID</a>
+        <a class="cta-sec" href="<!--DOCS_HREF-->">Docs</a>
+      </div>
+    </div>
+    <div class="mark-box" aria-hidden="true"><!--COMPASS--></div>
+  </section>
+
+  <section class="preview" aria-label="Glyph Browser start page preview">
+    <div class="pbar">
+      <span class="pbrand"><!--COMPASS_SM--><span>glyph</span></span>
+      <div class="pomni">glyph://settings</div>
+      <span class="ppill">Glyph ID</span>
+    </div>
+    <div class="pcanvas">
+      <div class="pmark" aria-hidden="true"><!--COMPASS--></div>
+      <div class="psearch">
+        <span>Search or enter an address</span>
+        <span class="pseg"><span class="on">Web</span><span>Music</span></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="grid" aria-label="Highlights">
+    <div class="fcard">
+      <h2>Glyph ID &amp; bookmarks</h2>
+      <p>Sign in once with a pairing code or passkey to sync bookmarks across every Glyph Browser and approve other devices.</p>
+    </div>
+    <div class="fcard">
+      <h2>Glyph Music handoff</h2>
+      <p>Spots Spotify, YouTube, Apple Music, SoundCloud and Bandcamp links and sends them straight to Glyph Music on localhost.</p>
+    </div>
+    <div class="fcard">
+      <h2>Same design, zero tracking</h2>
+      <p>Shared Glyph fonts and filled icons, native webviews, local browsing history and built-in error code links to errors.glyph.my.</p>
+    </div>
+  </section>
+
+  <footer class="foot-row">
+    <span>Glyph Browser · MIT / Apache-2.0</span>
+    <div class="flinks">
+      <a href="<!--DL_HREF-->">Download</a>
+      <a href="<!--MUSIC_HREF-->">Glyph Music</a>
+      <a href="<!--ID_HREF-->">Glyph ID</a>
+      <a href="<!--DOCS_HREF-->">Docs</a>
+      <a href="<!--ERRORS_HREF-->">Errors</a>
+      <a href="<!--PRIVACY_HREF-->">Privacy</a>
+    </div>
+  </footer>
+</main>
+
+<script>/*MENU*/</script>
+</body>
+</html>

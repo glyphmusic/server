@@ -6,25 +6,33 @@
 <meta name="color-scheme" content="dark">
 <meta name="robots" content="noindex">
 <title>Glyph ID</title>
-<link rel="icon" href="/favicon.ico">
+<link rel="icon" type="image/svg+xml" href="/favicon-id.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
 <style>/*PANEL*/</style>
 <style>
   [hidden] { display: none !important; }
-  .id-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 4px; }
+  @keyframes idfade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  @keyframes idspin { to { transform: rotate(360deg); } }
+  .id-anim { animation: idfade .22s var(--ease) both; }
+  .id-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 6px; }
   .id-head .lb { margin-bottom: 2px; }
   .id-auth { display: grid; place-items: center; min-height: calc(100vh - 220px); padding: 20px 0 60px; }
-  .id-authcard { width: 100%; max-width: 520px; padding: 28px; border-radius: 14px; background: #111113; }
+  .id-authcard { width: 100%; max-width: 520px; padding: 28px; border-radius: 14px; background: #111113; animation: idfade .24s var(--ease) both; }
   .id-authcard h2 { margin: 0 0 6px; font-size: 20px; font-weight: 600; color: #fff; }
-  .id-badge { display: inline-flex; align-items: center; height: 24px; margin-bottom: 16px; padding: 0 8px; border-radius: 6px; background: rgba(255, 95, 210, .12); font: 700 12px var(--mono); letter-spacing: .08em; color: var(--pink); }
+  .id-badge { display: inline-flex; align-items: center; height: 24px; margin-bottom: 16px; padding: 0 9px; border-radius: 6px; background: rgba(255, 95, 210, .12); font: 600 12px var(--font); color: var(--pink); }
   .id-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
-  .id-btn { height: 40px; padding: 0 18px; border-radius: 8px; background: #fff; font-size: 13.5px; font-weight: 600; color: #000; transition: opacity .14s ease-out, transform .22s var(--ease); }
+  .id-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 38px; padding: 0 16px; border-radius: 8px; background: #fff; font-size: 13px; font-weight: 600; color: #000; transition: opacity .14s ease-out, transform .18s var(--ease); }
   .id-btn:hover { opacity: .88; }
   .id-btn:active { transform: scale(.97); }
-  .id-btn:disabled { opacity: .5; }
-  .id-btn.quiet { background: rgba(255, 255, 255, .08); color: #fff; }
+  .id-btn:disabled { opacity: .45; cursor: default; }
+  .id-btn.alt { background: rgba(255, 255, 255, .08); color: #fff; }
+  .id-btn.alt:hover { background: rgba(255, 255, 255, .13); opacity: 1; }
+  .id-btn.danger { background: rgba(239, 68, 68, .16); color: #fca5a5; }
+  .id-btn.danger:hover { background: rgba(239, 68, 68, .25); opacity: 1; }
+  .id-btn.sm { height: 30px; padding: 0 11px; font-size: 12px; border-radius: 7px; }
   .id-code { margin: 18px 0 10px; padding: 16px 0; border: 1px dashed rgba(255, 255, 255, .22); border-radius: 10px; text-align: center; font: 700 28px var(--mono); letter-spacing: .12em; color: var(--pink); }
   .id-note { margin: 8px 0 0; font-size: 12.5px; line-height: 1.65; color: var(--faint); }
   .id-note b { color: var(--dim); font-weight: 500; }
@@ -32,42 +40,99 @@
   .id-note a:hover { text-decoration-color: var(--pink); }
   .id-wait { display: flex; align-items: center; gap: 9px; margin-top: 12px; font-size: 12.5px; color: var(--dim); }
   .id-spin { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .16); border-top-color: var(--pink); animation: idspin .8s linear infinite; }
-  @keyframes idspin { to { transform: rotate(360deg); } }
-  .id-err { margin: 12px 0 0; font-size: 12.5px; color: hsl(355 86% 70%); }
-  .id-profile { display: flex; align-items: center; gap: 16px; padding: 14px 0 22px; }
-  .id-avatar { flex: none; width: 64px; height: 64px; display: grid; place-items: center; overflow: hidden; border-radius: 50%; background: #242428; font-size: 25px; font-weight: 600; color: #fff; }
+  .id-err { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 12px 0 0; font-size: 12.5px; color: hsl(355 86% 72%); animation: idfade .18s var(--ease) both; }
+  .id-ok { margin: 8px 2px 0; font-size: 12.5px; color: #9be7b4; animation: idfade .18s var(--ease) both; }
+  .id-ecode { display: inline-flex; align-items: center; height: 21px; padding: 0 7px; border-radius: 5px; background: rgba(255, 255, 255, .07); font: 600 11px var(--mono); color: rgba(255, 255, 255, .86); transition: background-color .14s; }
+  .id-ecode:hover { background: rgba(255, 255, 255, .13); }
+  .id-ehelp { font-size: 12px; font-weight: 500; color: var(--pink); }
+  .id-ehelp:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .id-profile { display: flex; align-items: center; gap: 16px; padding: 14px 0 18px; }
+  .id-avatar { flex: none; width: 64px; height: 64px; display: grid; place-items: center; overflow: hidden; border-radius: 50%; background: #222226; font-size: 25px; font-weight: 600; color: #fff; }
   .id-avatar img { width: 100%; height: 100%; object-fit: cover; }
   .id-ident { flex: 1; min-width: 0; }
   .id-handle { font-size: 24px; line-height: 1.2; font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .id-meta { margin-top: 4px; font-size: 12.5px; color: var(--faint); }
+  .id-profile-act { display: flex; align-items: center; gap: 8px; flex: none; }
+  .id-panelbox { margin: 0 0 18px; padding: 16px 18px; border-radius: 12px; background: #111113; animation: idfade .2s var(--ease) both; }
+  .id-panelbox h3 { margin: 0 0 4px; font-size: 13.5px; font-weight: 600; color: #fff; }
+  .id-inlineform { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
   .id-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .id-card { padding: 16px 18px; border-radius: 10px; background: #111113; }
+  .id-card { padding: 16px 18px; border-radius: 12px; background: #111113; }
   .id-cardhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .id-card h2, .id-sechead h2 { margin: 0; font-size: 14px; font-weight: 600; color: #fff; }
   .id-big { margin-top: 8px; font-size: 24px; line-height: 1.25; font-weight: 600; letter-spacing: -.01em; color: #fff; }
   .id-bar { height: 6px; margin: 12px 0 8px; overflow: hidden; border-radius: 99px; background: rgba(255, 255, 255, .08); }
-  .id-bar span { display: block; height: 100%; width: 0; border-radius: 99px; background: var(--pink); transition: width .3s var(--ease); }
+  .id-bar span { display: block; height: 100%; width: 0; border-radius: 99px; background: var(--pink); transition: width .35s var(--ease); }
   .id-bar span.full { background: var(--warn); }
-  .id-sechead { display: flex; align-items: baseline; gap: 10px; margin: 32px 0 2px; }
+  .id-sechead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 32px 0 6px; }
+  .id-sechead .left { display: flex; align-items: baseline; gap: 10px; }
   .id-count { font-size: 11.5px; color: var(--faint); }
-  .id-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; margin-top: 10px; }
-  .id-svc { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; border-radius: 9px; background: #111113; transition: background-color .14s ease-out; }
+  .id-group { border-radius: 12px; background: #111113; padding: 2px 16px; }
+  .id-group .rows > * + * { border-top: 1px solid rgba(255, 255, 255, .06); }
+  .id-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; margin-top: 10px; }
+  .id-svc { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; border-radius: 10px; background: #111113; transition: background-color .14s ease-out, transform .18s var(--ease); }
   .id-svc:hover { background: #17171a; }
-  .id-svc b { font-size: 13.5px; font-weight: 600; color: #fff; }
+  .id-svc:active { transform: scale(.99); }
+  .id-svctop { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; }
+  .id-svc b { font-size: 13.5px; font-weight: 600; color: #fff; white-space: nowrap; }
+  .id-svc .tag { font-size: 11px; color: var(--pink); white-space: nowrap; }
   .id-svc span { font-size: 12px; line-height: 1.5; color: var(--faint); }
-  .id-rowfoot { margin-top: 10px; }
+  .id-pairbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; padding: 14px 16px; border-radius: 12px; background: #111113; }
+  .id-pairbar .l { flex: 1 1 200px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .id-pairbar .lab { font-size: 13.5px; font-weight: 500; color: #fff; }
+  .id-pairbar .st { font-size: 12px; color: var(--faint); }
+  .id-pairform { display: flex; align-items: center; gap: 8px; flex: none; }
+  .id-input { width: 160px; height: 34px; padding: 0 11px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, .07); font: 600 13px var(--mono); letter-spacing: .06em; color: #fff; outline: none; transition: background-color .14s ease-out, box-shadow .14s ease-out; }
+  .id-input.text { width: 220px; font: 500 13px var(--font); letter-spacing: 0; }
+  .id-input:focus { background: rgba(255, 255, 255, .11); box-shadow: inset 0 0 0 1px rgba(255, 95, 210, .45); }
+  .id-input::placeholder { color: rgba(255, 255, 255, .32); font-weight: 400; letter-spacing: .02em; }
+  .id-secret { margin-top: 12px; padding: 14px 16px; border-radius: 10px; background: #0a0a0c; border: 1px solid rgba(255, 255, 255, .08); animation: idfade .2s var(--ease) both; }
+  .id-secret-val { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, .05); font: 600 13px/1.5 var(--mono); color: #fff; word-break: break-all; user-select: all; }
+  .id-rowfoot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .id-switch { position: relative; width: 38px; height: 22px; border-radius: 99px; background: rgba(255, 255, 255, .14); transition: background-color .16s ease-out; flex: none; }
+  .id-switch[aria-checked="true"] { background: #fff; }
+  .id-switch i { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .18s var(--ease), background-color .16s ease-out; }
+  .id-switch[aria-checked="true"] i { transform: translateX(16px); background: #000; }
+  .id-switch:disabled { opacity: .45; cursor: default; }
+  .id-confirm { display: inline-flex; align-items: center; gap: 6px; animation: idfade .16s var(--ease) both; }
   .id-loading { display: flex; align-items: center; gap: 10px; padding: 40px 0; font-size: 13px; color: var(--faint); }
-  .srow button { text-align: left; }
-  button.srow { width: 100%; font: inherit; color: inherit; text-align: left; background: none; }
+  .id-danger { margin-top: 14px; border-radius: 12px; background: rgba(239, 68, 68, .05); border: 1px solid rgba(239, 68, 68, .18); padding: 14px 16px; }
+  .id-danger h3 { margin: 0 0 4px; font-size: 13.5px; font-weight: 600; color: #fca5a5; }
+  .id-oauth { margin: 14px 0 22px; padding: 20px 22px; border-radius: 14px; background: #141417; border: 1px solid rgba(255, 95, 210, .28); animation: idfade .22s var(--ease) both; }
+  .id-oauth h2 { margin: 0 0 4px; font-size: 17px; font-weight: 600; color: #fff; }
+  .id-oauth-scopes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .id-oauth-code { display: inline-flex; align-items: center; margin-top: 12px; padding: 8px 14px; border-radius: 8px; background: rgba(255, 255, 255, .06); font: 700 18px var(--mono); letter-spacing: .12em; color: var(--pink); }
   .id-navfoot { margin-top: auto; padding: 6px; }
+  .id-page { animation: idfade .2s var(--ease) both; }
+  .id-page > .id-sechead:first-child { margin-top: 14px; }
+  .title a.crumb { transition: color .12s ease-out; }
+  .kc.on { background: rgba(255, 95, 210, .12); color: var(--pink); }
+  .title a.crumb:hover { color: #fff; }
+  .tbtn { transition: background-color .12s, color .12s, transform .15s var(--ease); }
+  .tbtn:active { transform: scale(.96); }
+  .tbtn.danger { color: #fca5a5; }
+  .tbtn.danger:hover { background: rgba(239, 68, 68, .16); color: #fecaca; }
   @media (max-width: 860px) {
     .id-head { align-items: flex-start; flex-direction: column; }
     .id-grid { grid-template-columns: 1fr; }
     .id-auth { min-height: 50vh; }
     .id-authcard { padding: 22px; }
-    .id-profile { gap: 12px; }
+    .id-profile { flex-wrap: wrap; gap: 12px 14px; }
+    .id-ident { flex: 1 1 0; }
+    .id-profile-act { flex: 1 1 100%; flex-wrap: wrap; }
+    .id-profile-act .lb { flex: 1 1 0; justify-content: center; text-align: center; }
     .id-avatar { width: 52px; height: 52px; font-size: 21px; }
     .id-handle { font-size: 20px; }
+    .id-inlineform .id-input, .id-pairform .id-input { flex: 1 1 140px; width: auto; min-width: 0; }
+    .id-pairform { flex: 1 1 100%; }
+    .id-secret .id-rowfoot .id-btn { flex: 1 1 auto; }
+  }
+  @media (max-width: 560px) {
+    .id-auth { place-items: start stretch; min-height: 0; padding: 4px 0 32px; }
+    .id-authcard { padding: 4px 2px; background: none; }
+    .id-danger .id-cardhead { flex-direction: column; align-items: stretch; }
+    .id-inlineform .id-input { flex: 1 1 100%; }
+    .id-inlineform .id-btn { flex: 1 1 0; }
   }
 </style>
 </head>
@@ -78,15 +143,18 @@
   <aside class="nav" id="menu" aria-label="Glyph ID">
     <div class="mhead"><!--MBACK--><h2>Glyph ID</h2><span class="sp"></span></div>
     <div class="list">
-      <div class="gl">Glyph ID</div>
-      <a class="pg on" href="#top" data-close><span class="nm">Overview</span></a>
-      <a class="pg" href="#devices" data-close><span class="nm">Devices</span></a>
-      <a class="pg" href="#services" data-close><span class="nm">Connected apps</span></a>
-      <a class="pg" href="#storage" data-close><span class="nm">Storage</span></a>
+      <div class="gl">Account</div>
+      <a class="pg on" href="#top" data-sec="top" data-close><span class="nm">Overview</span></a>
+      <a class="pg" href="#devices" data-sec="devices" data-close><span class="nm">Devices</span></a>
+      <a class="pg" href="#services" data-sec="services" data-close><span class="nm">Connected apps</span></a>
+      <a class="pg" href="#security" data-sec="security" data-close><span class="nm">Security</span></a>
+      <a class="pg" href="#catalog" data-sec="catalog" data-close><span class="nm">Apps &amp; data</span></a>
       <div class="gl">Glyph</div>
-      <a class="pg" href="/web/"><span class="nm">Web player</span></a>
-      <a class="pg" href="/download"><span class="nm">Download</span></a>
+      <a class="pg" href="<!--MUSIC_HREF-->"><span class="nm">Glyph Music</span></a>
+      <!--BROWSER--><a class="pg" href="<!--BROWSER_HREF-->"><span class="nm">Glyph Browser</span></a><!--/BROWSER-->
+      <a class="pg" href="<!--WEB_HREF-->"><span class="nm">Glyph Web</span></a>
       <a class="pg" href="https://docs.glyph.my"><span class="nm">Docs</span></a>
+      <a class="pg" href="<!--ERRORS_HREF-->"><span class="nm">Errors</span></a>
     </div>
     <div class="id-navfoot" id="navfoot" hidden>
       <button type="button" class="pg" id="signout-this"><span class="nm">Sign out</span></button>
@@ -97,103 +165,288 @@
   <main class="content" id="top">
     <div class="id-head">
       <div>
-        <h1 class="title">Glyph ID</h1>
-        <p class="subt">One account for every Glyph service.</p>
+        <h1 class="title" id="page-title">Glyph ID</h1>
+        <p class="subt" id="page-subt">One private account across Glyph Music, <!--BROWSER-->Glyph Browser <!--/BROWSER-->and every Glyph service.</p>
       </div>
-      <a class="lb" href="/web/">Open web player</a>
+      <a class="lb" href="<!--WEB_HREF-->">Open Glyph Web</a>
     </div>
 
     <div id="auth" class="id-auth" hidden>
       <div class="id-authcard">
-        <div class="id-badge">GLYPH ID</div>
-        <h2>Sign in to your Glyph ID</h2>
-        <p class="id-note">Approve this browser on a device where Glyph is already signed in. Your library and settings stay end-to-end encrypted.</p>
+        <div class="id-badge">Glyph ID</div>
+        <h2 id="auth-title">Sign in to your Glyph ID</h2>
+        <p class="id-note" id="auth-desc">Approve this browser in Glyph Music, <!--BROWSER-->Glyph Browser <!--/BROWSER-->or another signed-in device, or sign in with your password or passkey. Your library, bookmarks and settings stay end-to-end encrypted.</p>
         <div class="id-actions" id="pair-start">
           <button type="button" class="id-btn" id="pair-btn">Show a pairing code</button>
-          <a class="id-btn quiet" href="/web/#settings/account">Password or passkey</a>
+          <button type="button" class="id-btn alt" id="passkey-btn">Password or passkey</button>
         </div>
         <div id="pairing" hidden>
           <div class="id-code" id="pair-code"></div>
-          <p class="id-note">On the signed-in device, open <b>Settings › Account</b> and enter this code under <b>Add a device</b>.</p>
-          <div class="id-wait" id="pair-wait"><span class="id-spin"></span><span id="pair-status">Waiting for approval…</span></div>
+          <p class="id-note">On a signed-in device, open <b>Settings &rsaquo; Account</b> in Glyph Music<!--BROWSER--> or <b>Settings &rsaquo; Glyph ID</b> in Glyph Browser<!--/BROWSER--> and enter this code.</p>
+          <div class="id-wait" id="pair-wait"><span class="id-spin"></span><span id="pair-status">Waiting for approval...</span></div>
           <div class="id-actions" id="pair-reset" hidden>
-            <button type="button" class="id-btn quiet" id="pair-again">Show a new code</button>
+            <button type="button" class="id-btn alt" id="pair-again">Show a new code</button>
           </div>
         </div>
-        <p class="id-err" id="auth-err" hidden></p>
+        <div class="id-err" id="auth-err" hidden></div>
       </div>
     </div>
 
-    <div id="dash" hidden>
+    <div id="dash" class="id-anim" hidden>
+      <section class="id-oauth" id="oauth-card" hidden>
+        <div class="id-badge">Sign in with Glyph</div>
+        <h2 id="oauth-title">Connect app</h2>
+        <p class="id-note" id="oauth-sub">Make sure this verification code matches the page that asked to connect:</p>
+        <div class="id-oauth-code" id="oauth-code"></div>
+        <div class="id-oauth-scopes" id="oauth-scopes"></div>
+        <div class="id-actions" id="oauth-actions">
+          <button type="button" class="id-btn" id="oauth-allow">Allow</button>
+          <button type="button" class="id-btn alt" id="oauth-deny">Deny</button>
+        </div>
+        <p class="id-ok" id="oauth-ok" hidden></p>
+        <div class="id-err" id="oauth-err" hidden></div>
+      </section>
+
+      <div class="id-page" data-page="top">
       <section class="id-profile">
         <div class="id-avatar" id="avatar">G</div>
         <div class="id-ident">
           <div class="id-handle" id="handle"></div>
           <div class="id-meta" id="meta"></div>
         </div>
-        <a class="lb" id="profile-link" hidden>Public profile</a>
+        <div class="id-profile-act">
+          <button type="button" class="lb" id="rename-handle-toggle">Change handle</button>
+          <a class="lb" id="profile-link" hidden>Public profile</a>
+        </div>
       </section>
+
+      <div class="id-panelbox" id="handle-box" hidden>
+        <h3>Change @handle</h3>
+        <p class="id-note">Your handle is used across Glyph Music<!--BROWSER-->, Glyph Browser and<!--/BROWSER--><!--NOBROWSER--> and<!--/NOBROWSER--> your public profile. You can change it once every 30 days.</p>
+        <form class="id-inlineform" id="handle-form">
+          <input class="id-input text" id="handle-input" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="new-handle" aria-label="New handle">
+          <button type="submit" class="id-btn sm" id="handle-save">Save handle</button>
+          <button type="button" class="id-btn alt sm" id="handle-cancel">Cancel</button>
+          <span class="id-note" id="handle-hint" style="margin:0"></span>
+        </form>
+        <div class="id-err" id="handle-err" hidden></div>
+      </div>
 
       <div class="id-grid">
         <section class="id-card" id="storage">
           <div class="id-cardhead"><h2>Storage</h2><span class="kc" id="storage-pct"></span></div>
-          <div class="id-big" id="storage-big">—</div>
+          <div class="id-big" id="storage-big">-</div>
           <div class="id-bar"><span id="storage-fill"></span></div>
-          <p class="id-note" id="storage-note">Synced library data, pictures and plugin files.</p>
+          <p class="id-note" id="storage-note">Synced music library, <!--BROWSER-->browser bookmarks, <!--/BROWSER-->pictures and plugin files.</p>
         </section>
         <section class="id-card" id="sync">
-          <div class="id-cardhead"><h2>Sync</h2><span class="kc" id="sync-state">On</span></div>
-          <p class="id-note" id="sync-note">Every signed-in device keeps your library, playlists and settings in sync. Data is end-to-end encrypted before it leaves a device.</p>
-          <p class="id-note"><a href="/web/#settings/account">Sync settings</a></p>
+          <div class="id-cardhead"><h2>Sync &amp; privacy</h2><span class="kc" id="sync-state">Encrypted</span></div>
+          <p class="id-note" id="sync-note">Signed-in Glyph apps keep your music library, <!--BROWSER-->browser bookmarks <!--/BROWSER-->and settings in sync. Data is end-to-end encrypted before it leaves your device.</p>
+          <p class="id-note">Browsing history stays local on each device.</p>
         </section>
       </div>
 
-      <section id="devices">
-        <div class="id-sechead"><h2>Signed-in devices</h2><span class="id-count" id="device-count"></span></div>
-        <div class="rows" id="device-list"></div>
-        <div class="id-rowfoot"><button type="button" class="tbtn" id="signout-all">Sign out all devices</button></div>
+      <div class="id-sechead"><div class="left"><h2>Your account</h2></div></div>
+      <nav class="id-cards" aria-label="Glyph ID pages">
+        <a class="id-svc" href="#devices"><span class="id-svctop"><b>Devices</b><span class="tag" id="go-devices"></span></span><span>See signed-in devices, add one with a pairing code or sign them out.</span></a>
+        <a class="id-svc" href="#services"><span class="id-svctop"><b>Connected apps</b><span class="tag" id="go-services"></span></span><span>Apps and AI assistants that can use your Glyph ID.</span></a>
+        <a class="id-svc" href="#security"><span class="id-svctop"><b>Security</b></span><span>Passkeys, password, recovery code and deleting your account.</span></a>
+        <a class="id-svc" href="#catalog"><span class="id-svctop"><b>Apps &amp; data</b><span class="tag" id="go-catalog"></span></span><span><!--BROWSER-->Glyph Music and Glyph Browser<!--/BROWSER--><!--NOBROWSER-->Glyph Music<!--/NOBROWSER-->: where you are signed in, and deleting their data.</span></a>
+      </nav>
+      </div>
+
+      <section class="id-page" id="devices" data-page="devices" hidden>
+        <div class="id-sechead">
+          <div class="left"><h2>Signed-in devices</h2><span class="id-count" id="device-count"></span></div>
+        </div>
+        <div class="id-group"><div class="rows" id="device-list"></div></div>
+        <div class="id-pairbar">
+          <div class="l">
+            <span class="lab">Add a device</span>
+            <span class="st">Enter the pairing code shown in Glyph Music, <!--BROWSER-->Glyph Browser <!--/BROWSER-->or another browser.</span>
+          </div>
+          <form class="id-pairform" id="approve-form">
+            <input class="id-input" id="approve-code" type="text" maxlength="14" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" aria-label="Pairing code">
+            <button type="submit" class="id-btn sm" id="approve-btn">Approve</button>
+          </form>
+        </div>
+        <p class="id-ok" id="approve-ok" hidden></p>
+        <div class="id-err" id="approve-err" hidden></div>
+        <div class="id-rowfoot" id="signout-all-wrap">
+          <button type="button" class="tbtn danger" id="signout-all">Sign out all devices</button>
+        </div>
       </section>
 
-      <section id="services">
-        <div class="id-sechead"><h2>Connected apps</h2><span class="id-count" id="service-count"></span></div>
-        <div class="rows" id="service-list"></div>
-        <p class="id-note" id="service-empty" hidden>No app is connected yet. Apps that support Glyph ID can ask to sign in here.</p>
+      <section class="id-page" id="services" data-page="services" hidden>
+        <div class="id-sechead">
+          <div class="left"><h2>Connected apps &amp; AI assistants</h2><span class="id-count" id="service-count"></span></div>
+        </div>
+        <div class="id-group">
+          <div class="rows">
+            <div class="srow" id="mcp-toggle-row" hidden>
+              <div class="l">
+                <span class="lab">AI assistant access (MCP)</span>
+                <span class="st">Allow connected AI assistants to control your Glyph apps over the server relay.</span>
+              </div>
+              <div class="c">
+                <button type="button" class="id-switch" id="mcp-switch" role="switch" aria-checked="false" aria-label="AI assistant access"><i></i></button>
+              </div>
+            </div>
+            <div class="srow" id="mcp-token-row">
+              <div class="l">
+                <span class="lab">Manual MCP token</span>
+                <span class="st">Create a personal bearer token for clients that do not use OAuth sign-in.</span>
+              </div>
+              <div class="c">
+                <button type="button" class="lb" id="mcp-token-toggle">Create token</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="id-panelbox" id="mcp-token-box" style="margin-top:8px" hidden>
+          <h3>Create manual MCP token</h3>
+          <p class="id-note">Give this token a label so you can tell which tool uses it later.</p>
+          <form class="id-inlineform" id="mcp-token-form">
+            <input class="id-input text" id="mcp-token-name" type="text" maxlength="60" placeholder="e.g. Claude Desktop" aria-label="Token label">
+            <button type="submit" class="id-btn sm" id="mcp-token-create">Generate token</button>
+            <button type="button" class="id-btn alt sm" id="mcp-token-cancel">Cancel</button>
+          </form>
+          <div class="id-secret" id="mcp-token-result" hidden>
+            <div class="id-cardhead"><b style="font-size:13px;color:#fff">Your new token</b><button type="button" class="id-btn alt sm" id="mcp-token-copy">Copy token</button></div>
+            <div class="id-secret-val" id="mcp-token-val"></div>
+            <p class="id-note" id="mcp-token-url" style="margin:0"></p>
+          </div>
+          <div class="id-err" id="mcp-token-err" hidden></div>
+        </div>
+        <div class="id-group" style="margin-top:8px" id="service-group">
+          <div class="rows" id="service-list"></div>
+        </div>
+        <p class="id-note" id="service-empty" hidden>No app or assistant is connected yet. Apps that support Glyph ID can ask to sign in here.</p>
       </section>
 
-      <section id="catalog">
-        <div class="id-sechead"><h2>Glyph services</h2><span class="id-count">One account</span></div>
-        <div class="id-cards" id="catalog-list"></div>
+      <section class="id-page" id="security" data-page="security" hidden>
+        <div class="id-sechead">
+          <div class="left"><h2>Security</h2><span class="id-count">Sign-in &amp; recovery</span></div>
+        </div>
+        <div class="id-group">
+          <div class="rows">
+            <div class="srow">
+              <div class="l">
+                <span class="lab">Passkeys &amp; password</span>
+                <span class="st">Add a passkey or set a new password directly on this host.</span>
+              </div>
+              <div class="c">
+                <button type="button" class="lb" id="sec-link-btn">Manage sign-in</button>
+              </div>
+            </div>
+            <div class="srow">
+              <div class="l">
+                <span class="lab">Recovery code</span>
+                <span class="st">Generate a fresh one-time recovery code. Replaces any previous code.</span>
+              </div>
+              <div class="c" id="recovery-act">
+                <button type="button" class="lb" id="recovery-btn">New recovery code</button>
+              </div>
+            </div>
+            <div class="srow">
+              <div class="l">
+                <span class="lab">This browser</span>
+                <span class="st">Sign out and remove this browser from your signed-in devices.</span>
+              </div>
+              <div class="c" id="signout-this-wrap">
+                <button type="button" class="tbtn" id="signout-this-2">Sign out</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="id-secret" id="recovery-box" hidden>
+          <div class="id-cardhead"><b style="font-size:13px;color:#fff">Save your new recovery code</b><button type="button" class="id-btn alt sm" id="recovery-copy">Copy code</button></div>
+          <div class="id-secret-val" id="recovery-val" style="font-size:16px;letter-spacing:.08em;color:var(--pink)"></div>
+          <p class="id-note" style="margin:0">Keep this code somewhere safe. It is only shown once and lets you recover your Glyph ID if you lose your devices.</p>
+        </div>
+        <div class="id-err" id="sec-err" hidden></div>
+
+        <div class="id-danger">
+          <div class="id-cardhead">
+            <div>
+              <h3>Delete account</h3>
+              <p class="id-note" style="margin-top:2px">Permanently deletes your Glyph ID, synced library, bookmarks, uploads and connected sessions.</p>
+            </div>
+            <button type="button" class="id-btn danger sm" id="delete-toggle">Delete account</button>
+          </div>
+          <form class="id-inlineform" id="delete-form" hidden>
+            <input class="id-input text" id="delete-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="Type your @handle to confirm" aria-label="Confirm handle">
+            <button type="submit" class="id-btn danger sm" id="delete-submit">Delete permanently</button>
+            <button type="button" class="id-btn alt sm" id="delete-cancel">Cancel</button>
+          </form>
+          <div class="id-err" id="delete-err" hidden></div>
+        </div>
       </section>
 
-      <section id="security">
-        <div class="id-sechead"><h2>Security</h2></div>
-        <div class="rows">
-          <a class="srow" href="/web/#settings/account">
-            <span class="l"><span class="lab">Password, passkeys and recovery</span><span class="st">Manage how you sign in and get a new recovery code.</span></span>
-            <span class="c">Open settings</span>
-          </a>
-          <button type="button" class="srow" id="signout-this-2">
-            <span class="l"><span class="lab">Sign out this browser</span><span class="st">Removes this device from your account and clears the session here.</span></span>
-            <span class="c">Sign out</span>
-          </button>
+      <section class="id-page" id="catalog" data-page="catalog" hidden>
+        <div class="id-sechead"><div class="left"><h2>Your Glyph apps</h2></div></div>
+        <div class="id-group"><div class="rows">
+          <div class="srow">
+            <div class="l">
+              <span class="lab">Glyph Music</span>
+              <span class="st" id="app-music-st"></span>
+            </div>
+            <div class="c" id="app-music-act">
+              <span class="kc" id="app-music-kc"></span>
+              <a class="tbtn" href="<!--MUSIC_HREF-->">Open</a>
+              <button type="button" class="tbtn danger" data-del-app="music">Delete data</button>
+            </div>
+          </div>
+          <!--BROWSER-->
+          <div class="srow">
+            <div class="l">
+              <span class="lab">Glyph Browser</span>
+              <span class="st" id="app-browser-st"></span>
+            </div>
+            <div class="c" id="app-browser-act">
+              <span class="kc" id="app-browser-kc"></span>
+              <a class="tbtn" href="<!--BROWSER_HREF-->">Open</a>
+              <button type="button" class="tbtn danger" data-del-app="browser">Delete data</button>
+            </div>
+          </div>
+          <!--/BROWSER-->
+        </div></div>
+
+        <div class="id-danger">
+          <div class="id-cardhead">
+            <div>
+              <h3 id="del-data-title">Delete all your data</h3>
+              <p class="id-note" style="margin-top:2px" id="del-data-note">Deletes everything <!--BROWSER-->Glyph Music and Glyph Browser<!--/BROWSER--><!--NOBROWSER-->Glyph Music<!--/NOBROWSER--> synced: library, playlists, settings, <!--BROWSER-->bookmarks, <!--/BROWSER-->pictures and plugins. Your Glyph ID stays. To delete the account too, go to <a href="#security">Security</a>.</p>
+            </div>
+            <button type="button" class="id-btn danger sm" data-del-app="all" id="del-data-all">Delete all data</button>
+          </div>
+          <form class="id-inlineform" id="del-data-form" hidden>
+            <input class="id-input text" id="del-data-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="Type your @handle to confirm" aria-label="Confirm handle">
+            <button type="submit" class="id-btn danger sm" id="del-data-submit">Delete data</button>
+            <button type="button" class="id-btn alt sm" id="del-data-cancel">Cancel</button>
+          </form>
+          <p class="id-ok" id="del-data-ok" hidden></p>
+          <div class="id-err" id="del-data-err" hidden></div>
         </div>
       </section>
 
       <footer class="foot">
-        <span>Glyph ID works on every Glyph service. <a href="https://docs.glyph.my">Learn more</a></span>
-        <a href="/privacy">Privacy</a>
+        <span>Glyph ID works across every Glyph app and service. <a href="https://docs.glyph.my/glyph-id">Glyph ID docs</a></span>
+        <span><a href="<!--ERRORS_HREF-->">Errors</a> &middot; <a href="<!--PRIVACY_HREF-->">Privacy</a></span>
       </footer>
     </div>
 
-    <div id="loading" class="id-loading"><span class="id-spin"></span>Loading your Glyph ID…</div>
-    <p class="id-err" id="err" hidden></p>
+    <div id="loading" class="id-loading"><span class="id-spin"></span>Loading your Glyph ID...</div>
+    <div class="id-err" id="err" hidden></div>
   </main>
 </div>
 
 <script>
 const KEY = "glyph.web.account";
+const ERRORS_BASE = "<!--ERRORS_HREF-->".replace(/\/$/, "");
 const $ = (id) => document.getElementById(id);
 let session = null;
+let currentAccount = null;
 let catalogScopes = {};
 
 function loadSession() {
@@ -223,6 +476,45 @@ function clearSession() {
   session = null;
 }
 
+function normCode(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim().toUpperCase();
+  return /^GX-[A-Z]{2,4}-\d{3}$/.test(s) ? s : null;
+}
+
+function makeErr(message, code) {
+  const err = new Error(message || "Request failed");
+  err.gxCode = normCode(code);
+  return err;
+}
+
+function renderErr(box, e) {
+  if (!box) return;
+  box.textContent = "";
+  const msg = e instanceof Error ? e.message : String(e || "Something went wrong.");
+  const code = (e && e.gxCode) || (msg.match(/\b(GX-[A-Z]{2,4}-\d{3})\b/i) || [])[1] || null;
+  const clean = msg.replace(/\s*\(\s*GX-[A-Z]{2,4}-\d{3}\s*\)\s*$/i, "").trim();
+  box.append(el("span", null, clean || msg));
+  if (code) {
+    const up = code.toUpperCase();
+    const low = up.toLowerCase();
+    const pill = el("button", "id-ecode", low);
+    pill.type = "button";
+    pill.title = "Copy " + up;
+    pill.onclick = () => {
+      navigator.clipboard?.writeText(up).catch(() => {});
+      pill.textContent = "copied";
+      setTimeout(() => (pill.textContent = low), 1200);
+    };
+    const help = el("a", "id-ehelp", "Help");
+    help.href = ERRORS_BASE + "/" + low;
+    help.target = "_blank";
+    help.rel = "noopener";
+    box.append(pill, help);
+  }
+  box.hidden = false;
+}
+
 async function refresh() {
   if (!session || !session.refresh_token) return false;
   try {
@@ -248,22 +540,116 @@ async function api(path, options = {}, retry = true) {
     if (await refresh()) return api(path, options, false);
     clearSession();
     showAuth();
-    throw new Error("Your session expired. Sign in again.");
+    throw makeErr("Your session expired. Sign in again.", "GX-AUTH-002");
   }
   if (!r.ok) {
     const e = await r.json().catch(() => ({}));
-    throw new Error(e.message || e.error_description || e.code || ("Request failed (" + r.status + ")"));
+    const msg = e.message || e.error_description || e.error || ("Request failed (" + r.status + ")");
+    const code = e.error_code || e.code || (r.status === 401 ? "GX-AUTH-001" : r.status === 429 ? "GX-SRV-005" : r.status >= 500 ? "GX-SRV-012" : null);
+    throw makeErr(msg, code);
   }
   if (r.status === 204) return null;
   const text = await r.text();
   return text ? JSON.parse(text) : null;
 }
 
+function pendingOAuthId() {
+  const h = (location.hash || "").replace(/^#/, "");
+  const m = /^(?:oauth|mcp-connect)=([a-zA-Z0-9_-]{8,128})$/.exec(h);
+  if (m) return m[1];
+  const q = new URLSearchParams(location.search).get("oauth");
+  return q && /^[a-zA-Z0-9_-]{8,128}$/.test(q) ? q : null;
+}
+
+function clearOAuthHash() {
+  if (pendingOAuthId()) {
+    const u = new URL(location.href);
+    u.hash = "";
+    u.searchParams.delete("oauth");
+    history.replaceState(null, "", u);
+  }
+}
+
+let activeOAuthId = null;
+
+async function checkPendingOAuth() {
+  const oid = pendingOAuthId();
+  if (!oid) {
+    $("oauth-card").hidden = true;
+    return;
+  }
+  activeOAuthId = oid;
+  $("oauth-ok").hidden = true;
+  $("oauth-err").hidden = true;
+  $("oauth-actions").hidden = false;
+  $("oauth-allow").disabled = false;
+  $("oauth-deny").disabled = false;
+  try {
+    const claim = await api("/v1/mcp/oauth/claim", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: oid }),
+    });
+    $("oauth-title").textContent = "Connect " + (claim.client || "app");
+    $("oauth-code").textContent = claim.code || "";
+    const scBox = $("oauth-scopes");
+    scBox.textContent = "";
+    for (const sc of claim.scopes || []) scBox.append(el("span", "kc", scopeTitle(sc)));
+    $("oauth-card").hidden = false;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } catch (e) {
+    $("oauth-title").textContent = "Sign-in request unavailable";
+    $("oauth-code").textContent = "";
+    $("oauth-scopes").textContent = "";
+    $("oauth-actions").hidden = true;
+    renderErr($("oauth-err"), e);
+    $("oauth-card").hidden = false;
+    clearOAuthHash();
+  }
+}
+
+async function decideOAuth(allow) {
+  if (!activeOAuthId) return;
+  $("oauth-allow").disabled = true;
+  $("oauth-deny").disabled = true;
+  $("oauth-err").hidden = true;
+  try {
+    await api("/v1/mcp/approve", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: activeOAuthId, allow }),
+    });
+    clearOAuthHash();
+    activeOAuthId = null;
+    $("oauth-actions").hidden = true;
+    $("oauth-ok").textContent = allow
+      ? "Connected. Return to the app or close this tab."
+      : "Request declined. You can close this tab.";
+    $("oauth-ok").hidden = false;
+    if (allow) setTimeout(() => boot(), 600);
+  } catch (e) {
+    $("oauth-allow").disabled = false;
+    $("oauth-deny").disabled = false;
+    renderErr($("oauth-err"), e);
+  }
+}
+
+$("oauth-allow").addEventListener("click", () => decideOAuth(true));
+$("oauth-deny").addEventListener("click", () => decideOAuth(false));
+window.addEventListener("hashchange", () => { if (session) checkPendingOAuth(); });
+
 function showAuth() {
   $("loading").hidden = true;
   $("dash").hidden = true;
   $("auth").hidden = false;
   $("navfoot").hidden = true;
+  if (pendingOAuthId()) {
+    $("auth-title").textContent = "Sign in to approve app access";
+    $("auth-desc").textContent = "Sign in to your Glyph ID first, then confirm the app connection right here.";
+  } else {
+    $("auth-title").textContent = "Sign in to your Glyph ID";
+    $("auth-desc").textContent = "Approve this browser in Glyph Music, /*BROWSER*/Glyph Browser /*/BROWSER*/or another signed-in device, or sign in with your password or passkey. Your library, bookmarks and settings stay end-to-end encrypted.";
+  }
 }
 
 function el(tag, cls, text) {
@@ -292,7 +678,7 @@ function ago(ms) {
 }
 
 function date(ms) {
-  if (!ms) return "—";
+  if (!ms) return "-";
   return new Date(Number(ms)).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
 }
 
@@ -305,14 +691,29 @@ function scopeTitle(id) {
   return catalogScopes[id] || id;
 }
 
-function showErr(message) {
-  $("err").textContent = message;
-  $("err").hidden = false;
-}
-
-function authErr(message) {
-  $("auth-err").textContent = message;
-  $("auth-err").hidden = false;
+function inlineConfirm(container, triggerBtn, confirmLabel, onConfirm, danger = true) {
+  const wrap = el("span", "id-confirm");
+  const yes = el("button", "id-btn sm " + (danger ? "danger" : ""), confirmLabel);
+  yes.type = "button";
+  const no = el("button", "id-btn alt sm", "Cancel");
+  no.type = "button";
+  const restore = () => {
+    wrap.remove();
+    triggerBtn.hidden = false;
+  };
+  no.onclick = restore;
+  yes.onclick = async () => {
+    yes.disabled = true;
+    no.disabled = true;
+    try {
+      await onConfirm();
+    } finally {
+      if (wrap.isConnected) restore();
+    }
+  };
+  triggerBtn.hidden = true;
+  wrap.append(yes, no);
+  container.append(wrap);
 }
 
 async function boot() {
@@ -327,30 +728,34 @@ async function boot() {
   $("loading").hidden = false;
   try {
     const account = await api("/v1/account");
-    const [devices, storage, services, catalog] = await Promise.all([
+    currentAccount = account;
+    const [devices, storage, services, catalog, mcpAccess] = await Promise.all([
       api("/v1/devices"),
       api("/v1/account/storage"),
       api("/v1/account/services"),
       api("/v1/services", {}, false),
+      api("/v1/mcp/access").catch(() => null),
     ]);
     let profile = null;
     try {
       profile = await api("/v1/profiles/" + encodeURIComponent(account.handle), {}, false);
     } catch {}
     for (const s of (catalog && catalog.scopes) || []) catalogScopes[s.id] = s.title;
-    render(account, devices, storage, services || [], catalog || { services: [] }, profile);
+    render(account, devices, storage, services || [], catalog || { services: [] }, profile, mcpAccess);
     $("loading").hidden = true;
     $("dash").hidden = false;
     $("navfoot").hidden = false;
+    await checkPendingOAuth();
   } catch (e) {
     $("loading").hidden = true;
-    if (session) showErr(e.message || String(e));
+    if (session) renderErr($("err"), e);
   }
 }
 
-function render(account, devices, storage, services, catalog, profile) {
+function render(account, devices, storage, services, catalog, profile, mcpAccess) {
   const handle = account.handle;
   $("handle").textContent = "@" + handle;
+  $("delete-confirm").placeholder = "Type @" + handle + " to confirm";
   const limit = devices.device_limit || account.device_limit || 0;
   const count = (devices.devices || []).length;
   $("meta").textContent = "Joined " + date(account.created_at) + " · " + (limit ? count + " of " + limit + " devices" : count + (count === 1 ? " device" : " devices"));
@@ -366,40 +771,58 @@ function render(account, devices, storage, services, catalog, profile) {
     avatar.append(img);
   }
   const plink = $("profile-link");
-  plink.href = "/web/profile/" + encodeURIComponent(handle);
+  plink.href = "<!--WEB_HREF-->profile/" + encodeURIComponent(handle);
   plink.hidden = false;
 
   const used = Number(storage.used_bytes) || 0;
   const cap = Number(storage.limit_bytes) || 0;
   const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 1000) / 10) : 0;
   $("storage-big").textContent = bytes(used) + (cap > 0 ? " of " + bytes(cap) : "");
-  $("storage-pct").textContent = cap > 0 ? pct + "%" : "—";
+  $("storage-pct").textContent = cap > 0 ? pct + "%" : "-";
   const fill = $("storage-fill");
   fill.style.width = pct + "%";
   fill.classList.toggle("full", pct >= 90);
   $("storage-note").textContent = pct >= 90
     ? "Almost full. Delete playlists or pictures in Glyph to make room."
-    : "Synced library data, pictures and plugin files.";
+    : "Synced music library, /*BROWSER*/browser bookmarks, /*/BROWSER*/pictures and plugin files.";
 
+  // Devices
   const list = $("device-list");
   list.textContent = "";
   const rows = devices.devices || [];
   $("device-count").textContent = rows.length + (limit ? " of " + limit : "");
+  $("go-devices").textContent = rows.length + (limit ? " of " + limit : "");
+  function deviceApp(name) {
+    const n = String(name || "").toLowerCase();
+    if (n.includes("glyph browser")) return "Browser";
+    if (n.includes("glyph id") || n.includes("glyph web")) return "Web";
+    return "Music";
+  }
   for (const d of rows) {
     const row = el("div", "srow");
     const left = el("div", "l");
-    left.append(el("span", "lab", d.name || "Device"));
-    const bits = [platformName(d.platform), "seen " + ago(d.last_seen)];
+    const lab = el("span", "lab", d.name || "Device");
+    left.append(lab);
+    const bits = [deviceApp(d.name), platformName(d.platform), "seen " + ago(d.last_seen)];
     if (d.approximate_location) bits.push(d.approximate_location);
     left.append(el("span", "st", bits.join(" · ")));
     row.append(left);
     const right = el("div", "c");
+    const ren = el("button", "tbtn", "Rename");
+    ren.type = "button";
+    ren.onclick = () => startRenameDevice(row, left, right, d);
+    right.append(ren);
     if (d.current) {
       right.append(el("span", "kc", "This browser"));
     } else {
-      const b = el("button", "tbtn", "Remove");
+      const b = el("button", "tbtn danger", "Remove");
       b.type = "button";
-      b.onclick = () => removeDevice(d);
+      b.onclick = () => inlineConfirm(right, b, "Confirm remove", async () => {
+        try {
+          await api("/v1/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
+          await boot();
+        } catch (e) { renderErr($("err"), e); }
+      });
       right.append(b);
     }
     row.append(right);
@@ -407,9 +830,21 @@ function render(account, devices, storage, services, catalog, profile) {
   }
   if (!rows.length) list.append(el("p", "id-note", "No signed-in devices."));
 
+  // MCP relay toggle
+  if (mcpAccess && typeof mcpAccess === "object") {
+    $("mcp-toggle-row").hidden = false;
+    const sw = $("mcp-switch");
+    sw.setAttribute("aria-checked", String(mcpAccess.enabled !== false));
+  } else {
+    $("mcp-toggle-row").hidden = true;
+  }
+
+  // Connected apps / sessions
   const slist = $("service-list");
   slist.textContent = "";
-  $("service-count").textContent = services.length ? services.length + (services.length === 1 ? " app" : " apps") : "";
+  $("service-count").textContent = services.length ? services.length + " connected" : "";
+  $("go-services").textContent = $("service-count").textContent;
+  $("service-group").hidden = services.length === 0;
   $("service-empty").hidden = services.length > 0;
   for (const s of services) {
     const row = el("div", "srow");
@@ -422,58 +857,403 @@ function render(account, devices, storage, services, catalog, profile) {
     row.append(left);
     const right = el("div", "c");
     for (const sc of s.scopes || []) right.append(el("span", "kc", scopeTitle(sc)));
-    const b = el("button", "tbtn", "Revoke");
+    const ren = el("button", "tbtn", "Rename");
+    ren.type = "button";
+    ren.onclick = () => startRenameSession(row, left, right, s);
+    right.append(ren);
+    const b = el("button", "tbtn danger", "Revoke");
     b.type = "button";
-    b.onclick = () => revokeService(s);
+    b.onclick = () => inlineConfirm(right, b, "Confirm revoke", async () => {
+      try {
+        await api("/v1/account/services/" + encodeURIComponent(s.id), { method: "DELETE" });
+        await boot();
+      } catch (e) { renderErr($("err"), e); }
+    });
     right.append(b);
     row.append(right);
     slist.append(row);
   }
 
-  const cards = $("catalog-list");
-  cards.textContent = "";
-  for (const s of catalog.services || []) {
-    const a = el("a", "id-svc");
-    a.href = s.homepage || "#";
-    if (/^https:\/\//.test(s.homepage || "")) { a.target = "_blank"; a.rel = "noopener"; }
-    a.append(el("b", null, s.name));
-    a.append(el("span", null, s.description));
-    cards.append(a);
+  // Your Glyph apps: signed in or not, by the devices of each app.
+  for (const [app, label] of [["music", "Music"]/*BROWSER*/, ["browser", "Browser"]/*/BROWSER*/]) {
+    const on = rows.filter((d) => deviceApp(d.name) === label);
+    $("app-" + app + "-kc").textContent = on.length ? "Signed in" : "Not signed in";
+    $("app-" + app + "-kc").classList.toggle("on", on.length > 0);
+    $("app-" + app + "-st").textContent = on.length
+      ? "On " + on.map((d) => d.name || "Device").join(", ")
+      : "Sign in with your Glyph ID in the app to sync.";
   }
+  const appsOn = ["Music"/*BROWSER*/, "Browser"/*/BROWSER*/].filter((l) => rows.some((d) => deviceApp(d.name) === l)).length;
+  $("go-catalog").textContent = appsOn + " of " + /*BROWSER*/2/*/BROWSER*//*NOBROWSER*/1/*/NOBROWSER*/ + " signed in";
 }
 
-async function removeDevice(d) {
-  if (!confirm("Remove " + (d.name || "this device") + "? It will be signed out.")) return;
+function startRenameDevice(row, left, right, d) {
+  const form = el("form", "id-confirm");
+  const inp = el("input", "id-input text");
+  inp.type = "text";
+  inp.maxLength = 60;
+  inp.value = d.name || "";
+  inp.style.width = "180px";
+  const save = el("button", "id-btn sm", "Save");
+  save.type = "submit";
+  const cancel = el("button", "id-btn alt sm", "Cancel");
+  cancel.type = "button";
+  const savedKids = [...right.childNodes];
+  right.textContent = "";
+  cancel.onclick = () => { right.textContent = ""; right.append(...savedKids); };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const next = inp.value.trim();
+    if (!next) return;
+    save.disabled = true;
+    try {
+      await api("/v1/devices/" + encodeURIComponent(d.id), {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: next }),
+      });
+      await boot();
+    } catch (err) {
+      save.disabled = false;
+      renderErr($("err"), err);
+    }
+  };
+  form.append(inp, save, cancel);
+  right.append(form);
+  inp.focus();
+  inp.select();
+}
+
+function startRenameSession(row, left, right, s) {
+  const form = el("form", "id-confirm");
+  const inp = el("input", "id-input text");
+  inp.type = "text";
+  inp.maxLength = 60;
+  inp.value = s.name || s.client_name || "";
+  inp.style.width = "180px";
+  const save = el("button", "id-btn sm", "Save");
+  save.type = "submit";
+  const cancel = el("button", "id-btn alt sm", "Cancel");
+  cancel.type = "button";
+  const savedKids = [...right.childNodes];
+  right.textContent = "";
+  cancel.onclick = () => { right.textContent = ""; right.append(...savedKids); };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const next = inp.value.trim();
+    if (!next) return;
+    save.disabled = true;
+    try {
+      await api("/v1/mcp/sessions/" + encodeURIComponent(s.id), {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: next }),
+      });
+      await boot();
+    } catch (err) {
+      save.disabled = false;
+      renderErr($("err"), err);
+    }
+  };
+  form.append(inp, save, cancel);
+  right.append(form);
+  inp.focus();
+  inp.select();
+}
+
+// Handle rename with live availability check
+let handleTimer = null;
+$("rename-handle-toggle").addEventListener("click", () => {
+  const box = $("handle-box");
+  box.hidden = !box.hidden;
+  $("handle-err").hidden = true;
+  if (!box.hidden && currentAccount) {
+    $("handle-input").value = currentAccount.handle || "";
+    $("handle-hint").textContent = "";
+    $("handle-input").focus();
+    $("handle-input").select();
+  }
+});
+$("handle-cancel").addEventListener("click", () => { $("handle-box").hidden = true; });
+$("handle-input").addEventListener("input", () => {
+  clearTimeout(handleTimer);
+  const raw = ($("handle-input").value || "").trim().replace(/^@/, "").toLowerCase();
+  if (!raw || (currentAccount && raw === currentAccount.handle)) {
+    $("handle-hint").textContent = "";
+    return;
+  }
+  $("handle-hint").textContent = "Checking...";
+  handleTimer = setTimeout(async () => {
+    try {
+      const check = await api("/v1/account/handle/" + encodeURIComponent(raw), {}, false);
+      $("handle-hint").textContent = check && check.available ? "Available" : (check && check.reason ? "Not available (" + check.reason + ")" : "Taken");
+    } catch {
+      $("handle-hint").textContent = "";
+    }
+  }, 260);
+});
+$("handle-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const next = ($("handle-input").value || "").trim().replace(/^@/, "");
+  if (!next) return;
+  $("handle-err").hidden = true;
+  $("handle-save").disabled = true;
   try {
-    await api("/v1/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
+    const updated = await api("/v1/account", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ handle: next }),
+    });
+    if (session && updated && updated.handle) {
+      session.account = updated;
+      try { localStorage.setItem(KEY, JSON.stringify(session)); } catch {}
+    }
+    $("handle-box").hidden = true;
     await boot();
-  } catch (e) {
-    showErr(e.message || String(e));
+  } catch (err) {
+    renderErr($("handle-err"), err);
+  } finally {
+    $("handle-save").disabled = false;
   }
-}
+});
 
-async function revokeService(s) {
-  if (!confirm("Disconnect " + (s.name || s.client_name || "this app") + "? It loses access to your Glyph ID.")) return;
+// MCP toggle & manual token
+$("mcp-switch").addEventListener("click", async () => {
+  const sw = $("mcp-switch");
+  const next = sw.getAttribute("aria-checked") !== "true";
+  sw.disabled = true;
   try {
-    await api("/v1/account/services/" + encodeURIComponent(s.id), { method: "DELETE" });
-    await boot();
-  } catch (e) {
-    showErr(e.message || String(e));
+    await api("/v1/mcp/access", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: next }),
+    });
+    sw.setAttribute("aria-checked", String(next));
+  } catch (err) {
+    renderErr($("err"), err);
+  } finally {
+    sw.disabled = false;
   }
-}
+});
 
-async function signOut(all) {
-  const message = all ? "Sign out every device? You will need to sign in again everywhere." : "Sign out this browser?";
-  if (!confirm(message)) return;
+$("mcp-token-toggle").addEventListener("click", () => {
+  const box = $("mcp-token-box");
+  box.hidden = !box.hidden;
+  $("mcp-token-err").hidden = true;
+  if (!box.hidden) $("mcp-token-name").focus();
+});
+$("mcp-token-cancel").addEventListener("click", () => { $("mcp-token-box").hidden = true; });
+$("mcp-token-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("mcp-token-err").hidden = true;
+  $("mcp-token-create").disabled = true;
+  try {
+    const res = await api("/v1/mcp/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: ($("mcp-token-name").value || "").trim() || "Manual token" }),
+    });
+    $("mcp-token-val").textContent = res.token || "";
+    $("mcp-token-url").textContent = "MCP endpoint: " + (res.url || (location.origin + "/mcp"));
+    $("mcp-token-result").hidden = false;
+    $("mcp-token-name").value = "";
+    await boot();
+  } catch (err) {
+    renderErr($("mcp-token-err"), err);
+  } finally {
+    $("mcp-token-create").disabled = false;
+  }
+});
+$("mcp-token-copy").addEventListener("click", () => {
+  const val = $("mcp-token-val").textContent || "";
+  if (!val) return;
+  navigator.clipboard?.writeText(val).catch(() => {});
+  $("mcp-token-copy").textContent = "Copied";
+  setTimeout(() => ($("mcp-token-copy").textContent = "Copy token"), 1400);
+});
+
+// Security: same-origin passkey / password link, recovery code, sign out, delete
+$("sec-link-btn").addEventListener("click", async () => {
+  $("sec-err").hidden = true;
+  $("sec-link-btn").disabled = true;
+  try {
+    const res = await api("/v1/account/passkey/link", { method: "POST" });
+    if (res && res.url) {
+      try {
+        const loginPath = new URL(res.url).pathname;
+        window.open(location.origin + loginPath, "_blank", "noopener");
+      } catch {
+        window.open(res.url, "_blank", "noopener");
+      }
+    }
+  } catch (err) {
+    renderErr($("sec-err"), err);
+  } finally {
+    $("sec-link-btn").disabled = false;
+  }
+});
+
+$("recovery-btn").addEventListener("click", () => {
+  inlineConfirm($("recovery-act"), $("recovery-btn"), "Generate code", async () => {
+    $("sec-err").hidden = true;
+    try {
+      const res = await api("/v1/account/recovery_code", { method: "POST" });
+      if (res && res.recovery_code) {
+        $("recovery-val").textContent = res.recovery_code;
+        $("recovery-box").hidden = false;
+      }
+    } catch (err) {
+      renderErr($("sec-err"), err);
+    }
+  }, false);
+});
+
+$("recovery-copy").addEventListener("click", () => {
+  const val = $("recovery-val").textContent || "";
+  if (!val) return;
+  navigator.clipboard?.writeText(val).catch(() => {});
+  $("recovery-copy").textContent = "Copied";
+  setTimeout(() => ($("recovery-copy").textContent = "Copy code"), 1400);
+});
+
+async function doSignOut(all) {
   try {
     await api(all ? "/v1/devices/all/signout" : "/v1/devices/self/signout", { method: "POST" });
   } catch (e) {
-    showErr(e.message || String(e));
+    renderErr($("err"), e);
   }
   clearSession();
-  location.href = "/id";
+  location.reload();
 }
 
+$("signout-this").addEventListener("click", () => doSignOut(false));
+$("signout-this-2").addEventListener("click", () => {
+  inlineConfirm($("signout-this-wrap"), $("signout-this-2"), "Sign out", () => doSignOut(false), false);
+});
+$("signout-all").addEventListener("click", () => {
+  inlineConfirm($("signout-all-wrap"), $("signout-all"), "Sign out every device", () => doSignOut(true), true);
+});
+
+$("delete-toggle").addEventListener("click", () => {
+  const f = $("delete-form");
+  f.hidden = !f.hidden;
+  $("delete-err").hidden = true;
+  if (!f.hidden) $("delete-confirm").focus();
+});
+$("delete-cancel").addEventListener("click", () => { $("delete-form").hidden = true; $("delete-confirm").value = ""; });
+$("delete-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("delete-err").hidden = true;
+  const typed = ($("delete-confirm").value || "").trim().replace(/^@/, "");
+  if (!typed) return;
+  $("delete-submit").disabled = true;
+  try {
+    await api("/v1/account", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ confirm_handle: typed }),
+    });
+    clearSession();
+    location.reload();
+  } catch (err) {
+    renderErr($("delete-err"), err);
+    $("delete-submit").disabled = false;
+  }
+});
+
+// Delete the synced data of one app (or all) and keep the account.
+const DEL_DATA = {
+  music: ["Delete Glyph Music data", "Deletes your synced library, playlists, likes, settings, pictures and plugins on every device. Your Glyph ID and your bookmarks stay."],
+  browser: ["Delete Glyph Browser data", "Deletes your synced bookmarks on every device. Your Glyph ID and your music library stay."],
+  all: [$("del-data-title").textContent, $("del-data-note").innerHTML],
+};
+let delApp = "all";
+function openDeleteData(app) {
+  delApp = app;
+  $("del-data-title").textContent = DEL_DATA[app][0];
+  if (app === "all") $("del-data-note").innerHTML = DEL_DATA.all[1];
+  else $("del-data-note").textContent = DEL_DATA[app][1];
+  $("del-data-ok").hidden = true;
+  $("del-data-err").hidden = true;
+  $("del-data-form").hidden = false;
+  $("del-data-all").hidden = true;
+  $("del-data-confirm").value = "";
+  $("del-data-confirm").focus();
+  $("del-data-form").closest(".id-danger").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+document.querySelectorAll("[data-del-app]").forEach((b) => b.addEventListener("click", () => openDeleteData(b.dataset.delApp)));
+$("del-data-cancel").addEventListener("click", () => {
+  $("del-data-form").hidden = true;
+  $("del-data-all").hidden = false;
+  $("del-data-title").textContent = DEL_DATA.all[0];
+  $("del-data-note").innerHTML = DEL_DATA.all[1];
+});
+$("del-data-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("del-data-err").hidden = true;
+  const typed = ($("del-data-confirm").value || "").trim().replace(/^@/, "").toLowerCase();
+  if (!currentAccount || typed !== currentAccount.handle) {
+    renderErr($("del-data-err"), new Error("The handle does not match."));
+    return;
+  }
+  $("del-data-submit").disabled = true;
+  try {
+    await api("/v1/account/data", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ app: delApp, confirm_handle: typed }),
+    });
+    $("del-data-form").hidden = true;
+    $("del-data-all").hidden = false;
+    $("del-data-ok").textContent = "Done. Your devices remove their copy the next time they sync.";
+    $("del-data-ok").hidden = false;
+    await boot();
+  } catch (err) {
+    renderErr($("del-data-err"), err);
+  } finally {
+    $("del-data-submit").disabled = false;
+  }
+});
+
+// One page per part of the account (#devices, #services, ...); the overview is #top or no hash.
+const PAGES = {
+  top: ["Glyph ID", "One private account across Glyph Music, /*BROWSER*/Glyph Browser /*/BROWSER*/and every Glyph service."],
+  devices: ["Devices", "Devices signed in to your Glyph ID."],
+  services: ["Connected apps", "Apps and AI assistants that can use your Glyph ID."],
+  security: ["Security", "How you sign in, your recovery code and your account."],
+  catalog: ["Apps & data", "Glyph Music/*BROWSER*/ and Glyph Browser/*/BROWSER*/ on your Glyph ID."],
+};
+function pageName() {
+  const h = (location.hash || "").replace(/^#/, "");
+  return Object.prototype.hasOwnProperty.call(PAGES, h) ? h : "top";
+}
+function showPage() {
+  const name = pageName();
+  document.querySelectorAll("#dash [data-page]").forEach((el) => { el.hidden = el.dataset.page !== name; });
+  document.querySelectorAll(".nav a[data-sec]").forEach((a) => a.classList.toggle("on", a.dataset.sec === name));
+  const [title, subt] = PAGES[name];
+  const t = $("page-title");
+  t.textContent = "";
+  if (name !== "top") {
+    const back = document.createElement("a");
+    back.className = "crumb";
+    back.href = "#top";
+    back.textContent = "Glyph ID";
+    const sep = document.createElement("span");
+    sep.className = "sep";
+    sep.textContent = "/";
+    t.append(back, sep);
+  }
+  t.append(title);
+  $("page-subt").textContent = subt;
+  document.title = name === "top" ? "Glyph ID" : title + " - Glyph ID";
+  document.querySelector(".content").scrollTo(0, 0);
+  window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", showPage);
+showPage();
+
+// Sign-in flow (pairing code or same-origin passkey/password)
 function devicePlatform() {
   const ua = navigator.userAgent.toLowerCase();
   if (ua.includes("android")) return "android";
@@ -492,21 +1272,12 @@ function deviceName() {
 
 let pairing = false;
 
-function resetPair() {
-  pairing = false;
-  $("pair-start").hidden = false;
-  $("pair-btn").hidden = false;
-  $("pair-btn").disabled = false;
-  $("pairing").hidden = true;
-  $("pair-reset").hidden = true;
-  $("pair-status").textContent = "Waiting for approval…";
-}
-
-async function startPairing() {
+async function startPairing(openLoginPage = false) {
   if (pairing) return;
   pairing = true;
   $("auth-err").hidden = true;
   $("pair-btn").disabled = true;
+  $("passkey-btn").disabled = true;
   try {
     const r = await fetch("/v1/account/login/start", {
       method: "POST",
@@ -516,19 +1287,28 @@ async function startPairing() {
     });
     if (!r.ok) {
       const e = await r.json().catch(() => ({}));
-      throw new Error(e.message || "Could not start the sign-in.");
+      throw makeErr(e.message || "Could not start the sign-in.", e.error_code || e.code);
     }
     const start = await r.json();
     $("pair-code").textContent = start.user_code;
     $("pair-start").hidden = true;
     $("pairing").hidden = false;
     $("pair-reset").hidden = true;
-    $("pair-status").textContent = "Waiting for approval…";
+    $("pair-status").textContent = openLoginPage ? "Complete sign-in in the new tab..." : "Waiting for approval...";
+    if (openLoginPage && start.url) {
+      try {
+        const loginPath = new URL(start.url).pathname;
+        window.open(location.origin + loginPath, "_blank", "noopener");
+      } catch {
+        window.open(start.url, "_blank", "noopener");
+      }
+    }
     pollPair(start);
   } catch (e) {
     pairing = false;
     $("pair-btn").disabled = false;
-    authErr(e.message || String(e));
+    $("passkey-btn").disabled = false;
+    renderErr($("auth-err"), e);
   }
 }
 
@@ -558,7 +1338,7 @@ async function pollPair(start) {
     }
     if (j.status === "expired") {
       pairing = false;
-      authErr("This code expired. Show a new one.");
+      renderErr($("auth-err"), makeErr("This code expired. Show a new one.", "GX-AUTH-009"));
       $("pair-reset").hidden = false;
       $("pair-wait").hidden = true;
       return;
@@ -566,19 +1346,47 @@ async function pollPair(start) {
   }
   if (!pairing) return;
   pairing = false;
-  authErr("This code expired. Show a new one.");
+  renderErr($("auth-err"), makeErr("This code expired. Show a new one.", "GX-AUTH-009"));
   $("pair-reset").hidden = false;
   $("pair-wait").hidden = true;
 }
 
-$("pair-btn").addEventListener("click", startPairing);
-$("pair-again").addEventListener("click", () => { $("pair-wait").hidden = false; startPairing(); });
-$("signout-this").addEventListener("click", () => signOut(false));
-$("signout-this-2").addEventListener("click", () => signOut(false));
-$("signout-all").addEventListener("click", () => signOut(true));
+async function approvePairing(e) {
+  e.preventDefault();
+  const input = $("approve-code");
+  const code = (input.value || "").trim();
+  if (!code) return;
+  $("approve-ok").hidden = true;
+  $("approve-err").hidden = true;
+  $("approve-btn").disabled = true;
+  try {
+    const r = await api("/v1/account/login/approve", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user_code: code }),
+    });
+    input.value = "";
+    if (r && r.device_limit_reached) {
+      renderErr($("approve-err"), makeErr((r.device_name || "This device") + " is waiting, but your account is at its device limit. Remove a device above.", "GX-AUTH-010"));
+    } else {
+      $("approve-ok").textContent = "Approved " + (r && r.device_name ? r.device_name : "device") + ".";
+      $("approve-ok").hidden = false;
+      await boot();
+    }
+  } catch (err) {
+    renderErr($("approve-err"), err);
+  } finally {
+    $("approve-btn").disabled = false;
+  }
+}
+
+$("approve-form").addEventListener("submit", approvePairing);
+$("pair-btn").addEventListener("click", () => startPairing(false));
+$("passkey-btn").addEventListener("click", () => startPairing(true));
+$("pair-again").addEventListener("click", () => { $("pair-wait").hidden = false; startPairing(false); });
 
 boot();
 </script>
-<!--MENU-->
+<script>/*MENU*/</script>
 </body>
 </html>

@@ -40,6 +40,8 @@ pub enum Area {
     Mob,
     /// Web Player: Browser playback restrictions, web client errors, and web-only limits.
     Web,
+    /// Glyph Browser: Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync.
+    Brw,
     /// AI Assistants (MCP): Model Context Protocol local server, cloud relay, OAuth, and tool execution.
     Mcp,
     /// Server: HTTP API, storage, proxy streaming, and operator policy errors returned by a Glyph server.
@@ -69,6 +71,7 @@ impl Area {
         Area::Fs,
         Area::Mob,
         Area::Web,
+        Area::Brw,
         Area::Mcp,
         Area::Srv,
         Area::Cmp,
@@ -94,6 +97,7 @@ impl Area {
             Area::Fs => "FS",
             Area::Mob => "MOB",
             Area::Web => "WEB",
+            Area::Brw => "BRW",
             Area::Mcp => "MCP",
             Area::Srv => "SRV",
             Area::Cmp => "CMP",
@@ -120,6 +124,7 @@ impl Area {
             Area::Fs => "Local Files & Storage",
             Area::Mob => "Android & Wear OS",
             Area::Web => "Web Player",
+            Area::Brw => "Glyph Browser",
             Area::Mcp => "AI Assistants (MCP)",
             Area::Srv => "Server",
             Area::Cmp => "Companion",
@@ -146,6 +151,7 @@ impl Area {
             Area::Fs => "Disk access, permissions, local audio files, and cache storage.",
             Area::Mob => "Android native bridge, WebView, background service, Keystore, and Wear OS.",
             Area::Web => "Browser playback restrictions, web client errors, and web-only limits.",
+            Area::Brw => "Tab navigation, address checks, Glyph Music handoff, Glyph ID bridge, and bookmark sync.",
             Area::Mcp => "Model Context Protocol local server, cloud relay, OAuth, and tool execution.",
             Area::Srv => "HTTP API, storage, proxy streaming, and operator policy errors returned by a Glyph server.",
             Area::Cmp => "Glyph Companion resolver container, r-dlp auto-updates, and internal proxy routes.",
@@ -172,6 +178,7 @@ impl Area {
             "FS" => Some(Area::Fs),
             "MOB" => Some(Area::Mob),
             "WEB" => Some(Area::Web),
+            "BRW" => Some(Area::Brw),
             "MCP" => Some(Area::Mcp),
             "SRV" => Some(Area::Srv),
             "CMP" => Some(Area::Cmp),
@@ -741,6 +748,18 @@ pub mod codes {
     pub const GX_RDLP_014: &str = "GX-RDLP-014";
     /// Internal r-dlp state error
     pub const GX_RDLP_015: &str = "GX-RDLP-015";
+    /// Page failed to load
+    pub const GX_BRW_001: &str = "GX-BRW-001";
+    /// Invalid or blocked address
+    pub const GX_BRW_002: &str = "GX-BRW-002";
+    /// Glyph Music handoff failed
+    pub const GX_BRW_003: &str = "GX-BRW-003";
+    /// Glyph ID server unreachable or bridge rejected
+    pub const GX_BRW_004: &str = "GX-BRW-004";
+    /// Bookmark sync failed
+    pub const GX_BRW_005: &str = "GX-BRW-005";
+    /// Pairing code expired or rejected
+    pub const GX_BRW_006: &str = "GX-BRW-006";
 }
 
 /// Complete catalog of all Glyph error codes.
@@ -3724,6 +3743,72 @@ pub const CATALOG: &[ErrorSpec] = &[
         what_to_do: "Restart Glyph or the Companion service.",
         when_to_report: "Open an issue in glyphmusic/r-dlp with the details.",
         docs_anchor: "gx-rdlp-015",
+        deprecated: false,
+    },
+    ErrorSpec {
+        code: "GX-BRW-001",
+        area: Area::Brw,
+        title: "Page failed to load",
+        i18n_key: "browser.page.load_failed",
+        what_happened: "Glyph Browser could not create or navigate the webview for the requested page.",
+        what_to_do: "Check your internet connection and reload the tab. On desktop, make sure your system WebView runtime (WebView2 on Windows or WebKitGTK on Linux) is installed and up to date.",
+        when_to_report: "Open an issue if every website fails to load while other browsers work normally.",
+        docs_anchor: "gx-brw-001",
+        deprecated: false,
+    },
+    ErrorSpec {
+        code: "GX-BRW-002",
+        area: Area::Brw,
+        title: "Invalid or blocked address",
+        i18n_key: "browser.page.invalid_address",
+        what_happened: "The address could not be opened because its URL scheme is unsupported, malformed, or blocked by browser safety checks.",
+        what_to_do: "Check the spelling of the address or start it with https://. Use glyph://settings for built-in browser settings.",
+        when_to_report: "Open an issue if a valid https:// website or glyph://settings link is rejected.",
+        docs_anchor: "gx-brw-002",
+        deprecated: false,
+    },
+    ErrorSpec {
+        code: "GX-BRW-003",
+        area: Area::Brw,
+        title: "Glyph Music handoff failed",
+        i18n_key: "browser.handoff.failed",
+        what_happened: "Glyph Browser could not reach the local Glyph Music app on loopback port 47613 or launch it via the glyph:// handler.",
+        what_to_do: "Install or open Glyph Music on this device, then try sending the link or search again. You can also check connection status under glyph://settings/music.",
+        when_to_report: "Open an issue if Glyph Music is open and running on the same device yet handoff always fails.",
+        docs_anchor: "gx-brw-003",
+        deprecated: false,
+    },
+    ErrorSpec {
+        code: "GX-BRW-004",
+        area: Area::Brw,
+        title: "Glyph ID server unreachable or bridge rejected",
+        i18n_key: "browser.id.bridge_failed",
+        what_happened: "The browser's Glyph API bridge could not reach your configured Glyph server, or the server URL was rejected.",
+        what_to_do: "Check your internet connection and verify the server address under glyph://settings/id (official server: https://glyph.my).",
+        when_to_report: "Open an issue if https://glyph.my is online in a tab while the Glyph ID panel cannot reach it.",
+        docs_anchor: "gx-brw-004",
+        deprecated: false,
+    },
+    ErrorSpec {
+        code: "GX-BRW-005",
+        area: Area::Brw,
+        title: "Bookmark sync failed",
+        i18n_key: "browser.bookmarks.sync_failed",
+        what_happened: "Glyph Browser could not pull or push your bookmarks with your Glyph ID account.",
+        what_to_do: "Check that you are signed in and online, then press Sync now under glyph://settings/id. Local bookmarks stay saved on this device.",
+        when_to_report: "Open an issue if bookmark sync fails repeatedly while your Glyph ID session is active and online.",
+        docs_anchor: "gx-brw-005",
+        deprecated: false,
+    },
+    ErrorSpec {
+        code: "GX-BRW-006",
+        area: Area::Brw,
+        title: "Pairing code expired or rejected",
+        i18n_key: "browser.id.pairing_failed",
+        what_happened: "The Glyph ID pairing code expired before approval, was typed incorrectly, or could not be approved because of a device limit.",
+        what_to_do: "Start a new pairing code in glyph://settings/id and approve it within a few minutes from Glyph Music or id.glyph.my. Remove an unused device if you hit the device limit.",
+        when_to_report: "Open an issue if a freshly generated pairing code is rejected immediately.",
+        docs_anchor: "gx-brw-006",
         deprecated: false,
     },
 ];

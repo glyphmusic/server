@@ -14,6 +14,12 @@ preview_urls = true
 # (canonical_address in src/lib.rs). Both need proxied DNS records.
 routes = [
   { pattern = "api.glyph.my", custom_domain = true },
+  # Glyph ID hub (id.glyph.my); glyph.my/id redirects here.
+  { pattern = "id.glyph.my", custom_domain = true },
+  # Glyph Music site & music-focused downloads (music.glyph.my/download).
+  { pattern = "music.glyph.my", custom_domain = true },
+  # Glyph Browser site (browser.glyph.my) comes back with its release; until
+  # then the site hides it (SITE_BROWSER, on only for the test copy).
   # Docs, rendered from github.com/glyphmusic/docs; glyph.my/docs redirects there.
   { pattern = "docs.glyph.my", custom_domain = true },
   # Public error code directory (site/errors.rs), also at <host>/errors.
@@ -107,6 +113,7 @@ RATE_LIMIT_PER_MIN = "60"
 # changing it later invalidates every passkey.
 PUBLIC_ORIGIN = "https://api.glyph.my"
 ACCOUNT_RP_ID = "glyph.my"
+ACCOUNT_EXTRA_ORIGINS = "https://id.glyph.my,https://music.glyph.my,https://glyph.my"
 SHARE_ORIGIN = "https://glyph.my"
 # Oldest app version that still works with this server. Set it after a change
 # that breaks older apps: they show "Update Glyph" and their API calls get 426.
@@ -137,3 +144,41 @@ YOUTUBE_DAILY_BUDGET_UNITS = "9000"
 # Hourly full R2 recount; minute ticks finish bounded inventory/eviction batches.
 [triggers]
 crons = ["* * * * *"]
+
+# Test copy, never production: `npx wrangler deploy --env debug` publishes the
+# Worker `server-debug` at debug.glyph.my (and id./music./browser./docs./errors.
+# under it). It has its own database, KV and user-upload bucket and no
+# secrets, so music providers stay off; prod is untouched.
+[env.debug]
+workers_dev = true
+routes = [
+  { pattern = "debug.glyph.my", custom_domain = true },
+  { pattern = "api.debug.glyph.my", custom_domain = true },
+  { pattern = "id.debug.glyph.my", custom_domain = true },
+  { pattern = "music.debug.glyph.my", custom_domain = true },
+  { pattern = "browser.debug.glyph.my", custom_domain = true },
+  { pattern = "docs.debug.glyph.my", custom_domain = true },
+  { pattern = "errors.debug.glyph.my", custom_domain = true },
+]
+triggers = { crons = [] }
+kv_namespaces = [{ binding = "GLYPH_KV", id = "29136a8dbab34be8ababc31fd25924ac" }]
+d1_databases = [{ binding = "GLYPH_DB", database_name = "glyph-debug", database_id = "8dc524e0-bdf5-486e-9d64-80e929f1d3a3", migrations_dir = "migrations" }]
+durable_objects = { bindings = [{ name = "JAM_ROOM", class_name = "JamRoom" }] }
+r2_buckets = [
+  { binding = "GLYPH_CACHE", bucket_name = "glyph-cache" },
+  { binding = "GLYPH_USERS", bucket_name = "glyph-users-debug" },
+]
+
+[env.debug.vars]
+# Higher limits for testing: every API/media/sync limit grows with
+# RATE_LIMIT_PER_MIN, the fixed per-action ones (logins, jams, ...) with
+# RATE_LIMIT_SCALE.
+RATE_LIMIT_PER_MIN = "1000"
+RATE_LIMIT_SCALE = "20"
+# Show Glyph Browser on the site (hidden on glyph.my until it is released).
+SITE_BROWSER = "1"
+PUBLIC_ORIGIN = "https://debug.glyph.my"
+ACCOUNT_RP_ID = "debug.glyph.my"
+ACCOUNT_EXTRA_ORIGINS = "https://id.debug.glyph.my,https://music.debug.glyph.my,https://api.debug.glyph.my"
+SHARE_ORIGIN = "https://debug.glyph.my"
+YOUTUBE_DAILY_BUDGET_UNITS = "0"

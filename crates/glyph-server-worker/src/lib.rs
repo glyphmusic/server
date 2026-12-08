@@ -71,7 +71,11 @@ impl HttpClient for FetchClient {
 
 // ------------------------------------------------------------------ runtime
 
-struct WorkerRuntime;
+/// `ctx`: the request's context, so slow follow-up work can run after the
+/// answer (`waitUntil`); none for cron runs, where it runs right away.
+struct WorkerRuntime {
+    ctx: Option<Arc<Context>>,
+}
 
 #[async_trait(?Send)]
 impl Runtime for WorkerRuntime {
@@ -80,6 +84,12 @@ impl Runtime for WorkerRuntime {
     }
     async fn sleep(&self, ms: u64) {
         worker::Delay::from(Duration::from_millis(ms)).await;
+    }
+    async fn defer(&self, work: glyph_server_core::Deferred) {
+        match &self.ctx {
+            Some(ctx) => ctx.wait_until(work),
+            None => work.await,
+        }
     }
 }
 
@@ -203,8 +213,8 @@ fn secret(env: &Env, name: &str) -> Option<String> {
         .ok()
 }
 
-fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>) -> Server {
-    let rt: Arc<dyn Runtime> = Arc::new(WorkerRuntime);
+fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Option<Arc<Context>>) -> Server {
+    let rt: Arc<dyn Runtime> = Arc::new(WorkerRuntime { ctx });
     let api: Arc<dyn Cache> = Arc::new(CacheApi { rt: rt.clone() });
     let cache: Arc<dyn Cache> = match env.kv("GLYPH_KV") {
         Ok(kv) => {
@@ -230,6 +240,10 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>) -> Server 
     config.server_bearer_hash = secret(env, "GLYPH_SERVER_BEARER").map(|t| glyph_server_core::access::token_hash(&t));
     if let Some(n) = secret(env, "RATE_LIMIT_PER_MIN").and_then(|v| v.parse().ok()) {
         config.rate_limit_per_min = n;
+    }
+    glyph_server_core::site::set_browser_public(secret(env, "SITE_BROWSER").is_some_and(|v| v == "1"));
+    if let Some(n) = secret(env, "RATE_LIMIT_SCALE").and_then(|v| v.parse::<u32>().ok()) {
+        config.limit_scale = n.clamp(1, 1_000);
     }
     if let Some(n) = secret(env, "YOUTUBE_DAILY_BUDGET_UNITS").and_then(|v| v.parse().ok()) {
         config.youtube_daily_budget_units = n;
@@ -374,7 +388,7 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
             if resp.status_code() != 200 { return None; }
             serde_json::from_slice(&resp.bytes().await.ok()?).ok()
         };
-        glyph_server_core::traits::with_timeout(&WorkerRuntime, if req.youtube_only || req.queue_check { 55_000 } else { 25_000 }, work).await.flatten()
+        glyph_server_core::traits::with_timeout(&WorkerRuntime { ctx: None }, if req.youtube_only || req.queue_check { 55_000 } else { 25_000 }, work).await.flatten()
     }
 
     async fn import_page(&self, req: &glyph_server_core::import::PageRequest) -> Option<Result<glyph_server_core::import::PageResponse, glyph_server_core::ApiErr>> {
@@ -398,7 +412,7 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
             if bytes.len() > 1024 * 1024 { return None; }
             Some(serde_json::from_slice(&bytes).map_err(|_| glyph_server_core::ApiErr::unavailable("invalid import response")))
         };
-        glyph_server_core::traits::with_timeout(&WorkerRuntime, 55_000, work).await.flatten()
+        glyph_server_core::traits::with_timeout(&WorkerRuntime { ctx: None }, 55_000, work).await.flatten()
     }
 
     /// LRCLIB rate-limits Cloudflare egress, so the companion (home
@@ -423,7 +437,7 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
                 _ => None,
             }
         };
-        glyph_server_core::traits::with_timeout(&WorkerRuntime, 20_000, work).await.flatten()
+        glyph_server_core::traits::with_timeout(&WorkerRuntime { ctx: None }, 20_000, work).await.flatten()
     }
 }
 
@@ -457,7 +471,7 @@ impl WorkerHost {
             }
             response.json::<T>().await
         };
-        glyph_server_core::traits::with_timeout(&WorkerRuntime,150_000,work).await
+        glyph_server_core::traits::with_timeout(&WorkerRuntime { ctx: None },150_000,work).await
             .ok_or_else(||HostError::Failed("companion management timed out; check its status before retrying an update".into()))?
             .map_err(|e|HostError::Failed(format!("companion management failed: {e}")))
     }
@@ -477,7 +491,7 @@ async fn saved_limits(env: &Env) -> Option<Limits> {
     if let Some((_, cached)) = LOCAL_LIMITS.with(|c| c.borrow().clone()).filter(|(exp, _)| *exp > now) {
         return cached;
     }
-    let rt: Arc<dyn Runtime> = Arc::new(WorkerRuntime);
+    let rt: Arc<dyn Runtime> = Arc::new(WorkerRuntime { ctx: None });
     let cache = CacheApi { rt };
     if let Some(hit) = glyph_server_core::cache::get_json::<Option<Limits>>(&cache, SETTINGS_CACHE_KEY).await {
         LOCAL_LIMITS.with(|c| *c.borrow_mut() = Some((now + SETTINGS_CACHE_S * 1000, hit.clone())));
@@ -542,7 +556,7 @@ async fn saved_bans(env: &Env) -> Arc<BanList> {
     if let Some((_, cached)) = LOCAL_BANS.with(|c| c.borrow().clone()).filter(|(exp, _)| *exp > now) {
         return cached;
     }
-    let rt: Arc<dyn Runtime> = Arc::new(WorkerRuntime);
+    let rt: Arc<dyn Runtime> = Arc::new(WorkerRuntime { ctx: None });
     let cache = CacheApi { rt };
     if let Some(hit) = glyph_server_core::cache::get_json::<BanList>(&cache, BANS_CACHE_KEY).await {
         let hit = Arc::new(hit);
@@ -798,7 +812,7 @@ fn canonical_address(url: &worker::Url) -> Option<worker::Url> {
     let host = url.host_str()?;
     let to_host = match host {
         "www.glyph.my" => "glyph.my",
-        "glyph.my" | "docs.glyph.my" if url.scheme() == "http" => host,
+        "glyph.my" | "docs.glyph.my" | "errors.glyph.my" | "id.glyph.my" | "music.glyph.my" | "browser.glyph.my" if url.scheme() == "http" => host,
         _ => return None,
     };
     let mut to = url.clone();
@@ -852,6 +866,7 @@ async fn web_player(req: &worker::Request, env: &Env, request: &glyph_server_cor
 }
 
 async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worker::Response> {
+    let ctx = Arc::new(ctx);
     let url = req.url()?;
     if let Some(to) = canonical_address(&url).filter(|_| matches!(req.method(), worker::Method::Get | worker::Method::Head)) {
         return worker::Response::redirect_with_status(to, 301);
@@ -877,7 +892,7 @@ async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worke
         }
     }
 
-    let server = build_server(&env, saved_limits(&env).await, saved_bans(&env).await);
+    let server = build_server(&env, saved_limits(&env).await, saved_bans(&env).await, Some(ctx.clone()));
     // Deployed Workers are HTTPS-only; `wrangler dev` serves http://localhost.
     let secure = url.scheme() == "https";
     let local = matches!(url.host_str(), Some("localhost") | Some("127.0.0.1") | Some("[::1]"));

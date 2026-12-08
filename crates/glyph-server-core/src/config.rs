@@ -124,6 +124,9 @@ pub struct Config {
     pub server_version: String,
     /// Anonymous requests/minute; verified accounts get 4x, fixed IP ceiling 8x.
     pub rate_limit_per_min: u32,
+    /// Multiplies the fixed per-action account limits (logins, jams,
+    /// profiles, ...); 1 = as built. Only for test copies (RATE_LIMIT_SCALE).
+    pub limit_scale: u32,
     pub provider_timeout_ms: u64,
     /// Stop YouTube Data API reads at this many units per UTC day.
     /// Search through yt-dlp does not consume this API budget.
@@ -181,6 +184,7 @@ impl Config {
             secrets: secrets.normalized(),
             server_version: crate::SERVER_VERSION.to_string(),
             rate_limit_per_min: 60,
+            limit_scale: 1,
             provider_timeout_ms: 4000,
             youtube_daily_budget_units: 9000,
             ytdlp_path: None,
