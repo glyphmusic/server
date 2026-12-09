@@ -67,6 +67,7 @@ struct Worker {
     requests: u32,
     native: bool,
     supports_video: bool,
+    supports_surround: bool,
 }
 
 impl Worker {
@@ -97,14 +98,19 @@ impl Worker {
             requests: 0,
             native,
             supports_video: false,
+            supports_surround: false,
         };
         let ready = worker.line().await?;
         if ready.get("ready").and_then(|v| v.as_bool()) != Some(true) { return Err(CommandError::Failed); }
-        worker.supports_video = native
-            && ready
-                .get("capabilities")
-                .and_then(|c| c.as_array())
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("video")));
+        let can = |kind: &str| {
+            native
+                && ready
+                    .get("capabilities")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(kind)))
+        };
+        worker.supports_video = can("video");
+        worker.supports_surround = can("surround");
         Ok(worker)
     }
 
@@ -134,6 +140,25 @@ impl Worker {
         if !super::platform::usable_audio_url(&bytes) { return Err(CommandError::Failed); }
         self.requests = self.requests.saturating_add(1);
         Ok(bytes)
+    }
+
+    /// Channels of the best multichannel stream (2 = stereo only).
+    async fn surround(&mut self, id: &str) -> Result<u8, CommandError> {
+        if !self.supports_surround {
+            return Err(CommandError::Unavailable);
+        }
+        let request = format!("{}\n", serde_json::json!({"id": id, "kind": "surround"}));
+        self.stdin.write_all(request.as_bytes()).await.map_err(|_| CommandError::Failed)?;
+        self.stdin.flush().await.map_err(|_| CommandError::Failed)?;
+        let response = self.line().await?;
+        if response.get("kind").and_then(|v| v.as_str()) != Some("surround")
+            || response.get("id").and_then(|v| v.as_str()) != Some(id)
+        {
+            return Err(CommandError::Failed);
+        }
+        self.requests = self.requests.saturating_add(1);
+        let channels = response.get("channels").and_then(|v| v.as_u64()).ok_or(CommandError::Failed)?;
+        Ok(channels.min(16) as u8)
     }
 
     async fn resolve_video(&mut self, id: &str, max_height: u32) -> Result<ResolvedVideo, CommandError> {
@@ -204,6 +229,29 @@ pub async fn resolve_video(program: &str, id: &str, max_height: u32) -> Result<R
     // Keep the healthy worker alive even if a single video was unavailable or
     // an older binary doesn't advertise video capability yet.
     if result.is_ok() || matches!(result, Err(CommandError::Unavailable)) {
+        *slot = Some(worker);
+    }
+    result
+}
+
+/// Surround check through the warm r-dlp pool. `Unavailable`: no r-dlp, or
+/// one too old to know the `surround` kind.
+pub async fn surround(id: &str) -> Result<u8, CommandError> {
+    if rdlp_path().is_none() || !enabled() {
+        return Err(CommandError::Unavailable);
+    }
+    let start = NEXT.fetch_add(1, Ordering::Relaxed) % WORKERS;
+    let mut slot = available_slot(pool(), start).await;
+    // Any native worker will do: the yt-dlp program only matters to the
+    // Python fallback, which cannot check surround anyway.
+    let mut worker = match slot.take() {
+        Some(worker) if worker.native => worker,
+        Some(worker) => { *slot = Some(worker); return Err(CommandError::Unavailable); }
+        None => Worker::start("yt-dlp").await?,
+    };
+    let result = worker.surround(id).await;
+    // A video r-dlp could not read (error answer) leaves the worker healthy.
+    if result.is_ok() || matches!(result, Err(CommandError::Unavailable | CommandError::Failed)) {
         *slot = Some(worker);
     }
     result

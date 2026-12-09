@@ -365,7 +365,7 @@ async fn handle(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<Socke
         Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
     };
 
-    if matches!(path_only.as_str(),"/internal/import"|"/internal/ytdlp"|"/internal/resolve"|"/internal/lyrics"|"/internal/status"
+    if matches!(path_only.as_str(),"/internal/import"|"/internal/ytdlp"|"/internal/resolve"|"/internal/lyrics"|"/internal/surround"|"/internal/status"
         |"/internal/update/check"|"/internal/update/apply"|"/internal/r-dlp/check"|"/internal/r-dlp/apply")
         || path_only.starts_with("/internal/audio/")
         || path_only.starts_with("/internal/video/") {
@@ -893,7 +893,7 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
             IMPORT_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
         }
         else if path == "/internal/resolve" { RESOLVE_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16))) }
-        else if path == "/internal/lyrics" { LYRICS_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16))) }
+        else if path == "/internal/lyrics" || path == "/internal/surround" { LYRICS_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16))) }
         else { SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))) };
     let Ok(_permit) = slots.clone().try_acquire_owned() else { return plain(StatusCode::TOO_MANY_REQUESTS, "busy, retry later") };
     let svc = server.services();
@@ -963,6 +963,20 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
             Err(_) => return plain(StatusCode::SERVICE_UNAVAILABLE, "lyrics upstream failed"),
         };
         return Response::builder().header("content-type", "application/json").header("cache-control", "no-store").body(Body::from(body)).unwrap();
+    }
+    if path == "/internal/surround" {
+        // Spatial check for the Worker: one r-dlp player call per video.
+        #[derive(serde::Deserialize)]
+        struct SurroundReq { id: String }
+        let Ok(req) = serde_json::from_slice::<SurroundReq>(body) else { return plain(StatusCode::BAD_REQUEST, "invalid surround request") };
+        if !glyph_server_core::media::valid_video_id(&req.id) { return plain(StatusCode::BAD_REQUEST, "invalid video id"); }
+        return match svc.cmds.surround(&req.id).await {
+            Some(Ok(channels)) => Response::builder().header("content-type", "application/json").header("cache-control", "no-store")
+                .body(Body::from(serde_json::json!({"channels": channels}).to_string())).unwrap(),
+            Some(Err(_)) => plain(StatusCode::BAD_GATEWAY, "surround check failed"),
+            // No r-dlp here: the Worker falls back to yt-dlp.
+            None => plain(StatusCode::NOT_IMPLEMENTED, "r-dlp missing"),
+        };
     }
     if path == "/internal/resolve" {
         // The Worker's whole resolve miss path runs here (CPU-limited there).

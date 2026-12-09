@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.4 - 2026-12-09
+
+### Added
+
+- Playback state of a device can carry its Jam (`jam`: id, members, max, optional join link), so a desktop relaying a phone to Discord can show the phone's Jam.
+
+### Changed
+
+- The surround check asks r-dlp (on this machine or the companion, `POST /internal/surround`) instead of running a full yt-dlp dump per video: one quick player call, so a page of songs is checked in a second or two instead of many seconds. yt-dlp stays the fallback where r-dlp is missing or too old (needs r-dlp 0.3.0).
+
 ## 0.15.3 - 2026-12-09
 
 ### Fixed

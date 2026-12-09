@@ -246,6 +246,13 @@ pub trait CommandRunner: MaybeSendSync {
     async fn lyrics(&self, _query: &LyricsQuery) -> Option<LyricsLookup> {
         None
     }
+
+    /// Channels of the video's best multichannel AAC-LC stream (2 = stereo)
+    /// through r-dlp: one player call, far faster than a yt-dlp dump.
+    /// `None` = no r-dlp here (or too old); the caller uses yt-dlp.
+    async fn surround(&self, _video_id: &str) -> Option<Result<u8, CommandError>> {
+        None
+    }
 }
 
 /// Lyrics request passed to the companion (`POST /internal/lyrics`).

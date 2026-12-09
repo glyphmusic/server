@@ -210,6 +210,17 @@ impl CommandRunner for TokioCommands {
         if remaining == 0 { return Err(CommandError::Timeout); }
         Self::run_once(program, args, remaining).await
     }
+
+    async fn surround(&self, video_id: &str) -> Option<Result<u8, CommandError>> {
+        if !glyph_server_core::media::valid_video_id(video_id) || super::ytdlp_pool::rdlp_path().is_none() {
+            return None;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), super::ytdlp_pool::surround(video_id)).await {
+            Ok(Err(CommandError::Unavailable)) => None,
+            Ok(result) => Some(result),
+            Err(_) => Some(Err(CommandError::Timeout)),
+        }
+    }
 }
 
 impl TokioCommands {

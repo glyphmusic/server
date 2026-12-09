@@ -1,7 +1,6 @@
-# Glyph server 0.15.3 - 2026-12-09
+# Glyph server 0.15.4 - 2026-12-09
 
-- **Song versions**: the server finds official slowed and sped up versions of a song once and keeps them for every listener.
-- **Invites**: shared playlist invites carry the songs and the people in it.
-- **Playback sync**: tighter limits on queues sent between devices and in Jam rooms.
+- **Faster 5.1 check**: spatial audio asks r-dlp with one quick player call instead of a full yt-dlp dump, so a page of songs is checked in a second or two. yt-dlp stays the fallback.
+- **Jam on Desktop**: a device's playback state carries its Jam, so a computer relaying a phone to Discord can show the phone's Jam and Join button.
 
 See CHANGELOG.md for the complete changes.

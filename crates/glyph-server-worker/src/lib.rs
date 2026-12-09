@@ -415,6 +415,32 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
         glyph_server_core::traits::with_timeout(&WorkerRuntime { ctx: None }, 55_000, work).await.flatten()
     }
 
+    /// Spatial check on the companion's warm r-dlp pool. 501 / 404 (no r-dlp,
+    /// older companion) or no answer: `None`, the Worker uses yt-dlp.
+    async fn surround(&self, video_id: &str) -> Option<std::result::Result<u8, glyph_server_core::CommandError>> {
+        use glyph_server_core::CommandError;
+        let body = serde_json::to_vec(&serde_json::json!({"id": video_id})).ok()?;
+        let url = format!("{}/internal/surround", self.url.trim_end_matches('/'));
+        let headers = self.creds.headers("POST", &url, &body).ok()?;
+        headers.set("content-type", "application/json").ok()?;
+        let mut init = RequestInit::new();
+        init.with_method(worker::Method::Post).with_headers(headers).with_redirect(worker::RequestRedirect::Manual)
+            .with_body(Some(worker::js_sys::Uint8Array::from(body.as_slice()).into()));
+        let request = worker::Request::new_with_init(&url, &init).ok()?;
+        let work = async {
+            let mut resp = Fetch::Request(request).send().await.ok()?;
+            match resp.status_code() {
+                200 => {
+                    let v: serde_json::Value = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
+                    Some(Ok(v.get("channels")?.as_u64()?.min(16) as u8))
+                }
+                502 => Some(Err(CommandError::Failed)),
+                _ => None,
+            }
+        };
+        glyph_server_core::traits::with_timeout(&WorkerRuntime { ctx: None }, 12_000, work).await.flatten()
+    }
+
     /// LRCLIB rate-limits Cloudflare egress, so the companion (home
     /// connection) answers first; only a missing/broken companion lets the
     /// Worker look lyrics up itself.

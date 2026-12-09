@@ -86,6 +86,8 @@ pub struct MockCommands {
     /// Lyrics answer of the mocked companion: unset = no companion at all,
     /// `Some(None)` = "this song has no lyrics".
     pub lyrics_answer: Mutex<Option<Option<glyph_protocol::LyricsResponse>>>,
+    /// r-dlp surround answers by video id; empty = no r-dlp.
+    pub surround: Mutex<Vec<(String, u8)>>,
 }
 
 impl MockCommands {
@@ -126,6 +128,15 @@ impl CommandRunner for MockCommands {
             }
         }
         Ok(b"{}".to_vec())
+    }
+
+    async fn surround(&self, video_id: &str) -> Option<Result<u8, CommandError>> {
+        let known = self.surround.lock().unwrap();
+        if known.is_empty() {
+            return None;
+        }
+        self.calls.lock().unwrap().push(format!("r-dlp surround {video_id}"));
+        Some(Ok(known.iter().find(|(id, _)| id == video_id).map(|(_, c)| *c).unwrap_or(2)))
     }
 
     async fn lyrics(&self, _query: &LyricsQuery) -> Option<LyricsLookup> {

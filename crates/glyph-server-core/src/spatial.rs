@@ -1,6 +1,7 @@
 //! Shared spatial-audio facts: which songs have a real 5.1 / 7.1 version.
 //!
-//! The server does the search itself (its own yt-dlp, or the companion) and
+//! The server does the search itself (r-dlp or yt-dlp, here or on the
+//! companion) and
 //! keeps the answer, so every listener gets the result at once instead of
 //! searching YouTube again. Only ids and channel counts are stored, never
 //! audio, and only a real multichannel AAC-LC stream counts. A client still
@@ -33,8 +34,10 @@ pub const MAX_ITEMS: usize = 8;
 /// Real surround layouts start at 3; 16 is the most a container carries.
 const MIN_CHANNELS: u8 = 3;
 const MAX_CHANNELS: u8 = 16;
-/// Pause after each YouTube call.
+/// Pause after each YouTube call: a yt-dlp dump is a full page load, an
+/// r-dlp check only one small player call.
 const PACE_MS: u64 = 900;
+const FAST_PACE_MS: u64 = 150;
 /// Failed checks of one video before it counts as stereo (for a day).
 const MAX_VIDEO_FAILS: u8 = 2;
 /// Search results looked at, and how many matching uploads are checked.
@@ -135,8 +138,8 @@ fn same_song(t: &Track, cand: &Track) -> bool {
     }
 }
 
-async fn pause(svc: &Services) {
-    svc.rt.sleep(PACE_MS).await;
+async fn pause(svc: &Services, fast: bool) {
+    svc.rt.sleep(if fast { FAST_PACE_MS } else { PACE_MS }).await;
 }
 
 /// Outcome of one video check.
@@ -160,7 +163,12 @@ async fn channels_of(svc: &Services, video_id: &str) -> VideoProbe {
     if let Some(channels) = cache::get_json::<u8>(&*svc.cache, &key).await {
         return if channels > 2 { VideoProbe::Found(channels) } else { VideoProbe::Stereo };
     }
-    let probe = match youtube::surround_channels(svc, video_id).await {
+    // r-dlp (here or on the companion) first; yt-dlp only where it is missing.
+    let (answer, fast) = match svc.cmds.surround(video_id).await {
+        Some(found) => (found.map(|c| (c > 2).then_some(c)).map_err(|_| ()), true),
+        None => (youtube::surround_channels(svc, video_id).await.map_err(|_| ()), false),
+    };
+    let probe = match answer {
         Ok(Some(channels)) => VideoProbe::Found(channels.clamp(MIN_CHANNELS, MAX_CHANNELS)),
         Ok(None) => VideoProbe::Stereo,
         Err(_) => {
@@ -169,7 +177,7 @@ async fn channels_of(svc: &Services, video_id: &str) -> VideoProbe {
             // it counts as stereo for a day.
             let fails_key = format!("spatialvid:fail:v2:{video_id}");
             let fails = cache::get_json::<u8>(&*svc.cache, &fails_key).await.unwrap_or(0) + 1;
-            pause(svc).await;
+            pause(svc, fast).await;
             if fails < MAX_VIDEO_FAILS {
                 cache::put_json(&*svc.cache, &fails_key, &fails, DAY).await;
                 return VideoProbe::Failed;
@@ -183,7 +191,7 @@ async fn channels_of(svc: &Services, video_id: &str) -> VideoProbe {
         _ => (2, NONE_TTL_S),
     };
     cache::put_json(&*svc.cache, &key, &channels, ttl).await;
-    pause(svc).await;
+    pause(svc, fast).await;
     probe
 }
 
@@ -421,6 +429,23 @@ mod tests {
             assert!(got.pending.is_empty());
             // The video's own answer is kept too, so an unfinished song resumes.
             assert_eq!(cache::get_json::<u8>(&*h.svc.cache, &video_key("aaaaaaaaaaa")).await, Some(6));
+        });
+    }
+
+    #[test]
+    fn asks_r_dlp_before_yt_dlp() {
+        let h = harness_with_ytdlp(Default::default());
+        instant(&h);
+        h.cmds.surround.lock().unwrap().push(("aaaaaaaaaaa".into(), 6));
+        let t = song("Money", ProviderId::YouTube);
+        let req = SpatialCheckRequest {
+            items: vec![SpatialCheckItem { track: t, video: Some(VideoId::parse("aaaaaaaaaaa").unwrap()) }],
+        };
+        block_on(async {
+            let got = check(&h.svc, "install", req).await.unwrap();
+            assert_eq!(got.facts[0].as_ref().unwrap().channels, 6);
+            assert_eq!(h.cmds.call_count("r-dlp surround aaaaaaaaaaa"), 1);
+            assert_eq!(h.cmds.call_count("--dump-json --skip-download"), 0, "no yt-dlp dump when r-dlp answers");
         });
     }
 }
