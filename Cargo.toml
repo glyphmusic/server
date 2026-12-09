@@ -29,7 +29,7 @@ base64 = "0.22"
 sha2 = "0.10"
 
 # RSA key generation in the passkey tests is very slow unoptimized.
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-primes]
 opt-level = 3
 
 [profile.release]

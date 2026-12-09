@@ -270,13 +270,14 @@ fn es256_key(key: &Cbor) -> Result<p256::ecdsa::VerifyingKey, WaError> {
     p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).map_err(|_| WaError::UnsupportedKey)
 }
 
-fn rs256_key(key: &Cbor) -> Result<rsa::RsaPublicKey, WaError> {
+fn rs256_key(key: &Cbor) -> Result<rsa::PublicKey, WaError> {
     let n = key.get_int(-1).and_then(Cbor::bytes).ok_or(WaError::UnsupportedKey)?;
     let e = key.get_int(-2).and_then(Cbor::bytes).ok_or(WaError::UnsupportedKey)?;
     if n.len() < 256 {
         return Err(WaError::UnsupportedKey); // < 2048 bit
     }
-    rsa::RsaPublicKey::new(rsa::BigUint::from_bytes_be(n), rsa::BigUint::from_bytes_be(e)).map_err(|_| WaError::UnsupportedKey)
+    rsa::PublicKey::new(rsa::BoxedUint::from_be_slice_vartime(n), rsa::BoxedUint::from_be_slice_vartime(e))
+        .map_err(|_| WaError::UnsupportedKey)
 }
 
 /// `navigator.credentials.get()` result against a stored credential. Returns
@@ -305,7 +306,7 @@ pub fn verify_assertion(
         }
         RS256 => {
             use rsa::signature::Verifier;
-            let vk = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(rs256_key(&key)?);
+            let vk = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(rs256_key(&key)?);
             let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| WaError::BadSignature)?;
             vk.verify(&msg, &sig).map_err(|_| WaError::BadSignature)?;
         }
@@ -485,9 +486,24 @@ mod tests {
         use rsa::pkcs1v15::SigningKey;
         use rsa::signature::{SignatureEncoding, Signer};
         use rsa::traits::PublicKeyParts;
-        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
-        use rand::SeedableRng;
-        let sk = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        // rsa 0.10 uses rand_core 0.10; wrap the test RNG for its traits.
+        struct TestRng(rand::rngs::StdRng);
+        impl rsa::rand_core::TryRng for TestRng {
+            type Error = std::convert::Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(rand::RngCore::next_u32(&mut self.0))
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(rand::RngCore::next_u64(&mut self.0))
+            }
+            fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+                rand::RngCore::fill_bytes(&mut self.0, dst);
+                Ok(())
+            }
+        }
+        impl rsa::rand_core::TryCryptoRng for TestRng {}
+        let mut rng = TestRng(rand::SeedableRng::seed_from_u64(1));
+        let sk = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
         let pk = sk.to_public_key();
         let mut cose = Vec::new();
         enc_head(5, 4, &mut cose);
@@ -496,9 +512,9 @@ mod tests {
         int(3, &mut cose);
         int(-257, &mut cose);
         int(-1, &mut cose);
-        bytes(&pk.n().to_bytes_be(), &mut cose);
+        bytes(&pk.n().to_be_bytes(), &mut cose);
         int(-2, &mut cose);
-        bytes(&pk.e().to_bytes_be(), &mut cose);
+        bytes(&pk.e().to_be_bytes(), &mut cose);
 
         let a = Authenticator::new(1, RP, ORIGIN);
         let cd = a.client_data("webauthn.get", "Y2g");
@@ -506,7 +522,7 @@ mod tests {
         ad.extend([0x05, 0, 0, 0, 0]);
         let mut msg = ad.clone();
         msg.extend_from_slice(&Sha256::digest(&cd));
-        let sig = SigningKey::<Sha256>::new(sk).sign(&msg).to_vec();
+        let sig = SigningKey::<rsa::sha2::Sha256>::new(sk).sign(&msg).to_vec();
         let origins = vec![ORIGIN.to_string()];
         assert_eq!(verify_assertion(&expect(&origins, "Y2g"), RS256, &b64(&cose), 0, &cd, &ad, &sig), Ok(0));
         let mut bad = sig.clone();

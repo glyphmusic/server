@@ -10,6 +10,10 @@
 
 - The surround check asks r-dlp (on this machine or the companion, `POST /internal/surround`) instead of running a full yt-dlp dump per video: one quick player call, so a page of songs is checked in a second or two instead of many seconds. yt-dlp stays the fallback where r-dlp is missing or too old (needs r-dlp 0.3.0).
 
+### Fixed
+
+- Security: passkey RSA checks use `rsa` 0.10, which fixes the Marvin timing advisory (Dependabot).
+
 ## 0.15.3 - 2026-12-09
 
 ### Fixed
