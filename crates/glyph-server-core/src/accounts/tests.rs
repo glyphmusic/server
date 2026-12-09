@@ -2248,6 +2248,25 @@ fn collab_invite_link_accept_edit_and_leave() {
     assert!(synced["track_added_by"].get("audius:b1").is_none());
     assert_eq!(synced["base"], serde_json::json!(["audius:a1", "audius:b1"]));
 
+    // Shown on the owner's profile, the playlist names who edits it.
+    assert_eq!(call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "playlists": ["p1"]}), Some(&owner.access_token)).0, 200);
+    let (s, v) = call(&t, Method::Get, "/v1/profiles/cowner/playlists/p1", serde_json::Value::Null, Some(&stranger.access_token));
+    assert_eq!((s, v["members"][0]["handle"].as_str(), v["members"].as_array().map(|a| a.len())), (200, Some("cfriend"), Some(1)), "{v}");
+    call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [collab_song("b3", "Beta 3")]}), Some(&friend.access_token));
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/cowner/playlists/p1", serde_json::Value::Null, Some(&stranger.access_token));
+    assert_eq!((v["added_by"]["audius:b3"].as_str(), v["added_by"].get("audius:a1")), (Some("cfriend"), None), "{v}");
+    call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"remove": ["audius:b3"]}), Some(&friend.access_token));
+
+    // A member renames and reorders it too; a wrong order is ignored.
+    call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [collab_song("b2", "Beta 2")]}), Some(&friend.access_token));
+    let (s, v) = call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"name": "  Road trip 2 ", "order": ["audius:b2", "audius:a1"]}), Some(&friend.access_token));
+    assert_eq!((s, v["name"].as_str(), v["tracks"][0]["id"].as_str()), (200, Some("Road trip 2"), Some("b2")), "{v}");
+    let (synced, _) = synced_playlist(&t, &owner.access_token, "p1");
+    assert_eq!((synced["name"].as_str(), synced["base"].clone()), (Some("Road trip 2"), serde_json::json!(["audius:a1", "audius:b2"])));
+    let (_, v) = call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"name": " ", "order": ["audius:a1"]}), Some(&friend.access_token));
+    assert_eq!((v["name"].as_str(), v["tracks"][0]["id"].as_str()), (Some("Road trip 2"), Some("b2")));
+    call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"remove": ["audius:b2"]}), Some(&friend.access_token));
+
     // Not a member: not found. A member does not invite.
     let (s, _) = call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [collab_song("c1", "Gamma")]}), Some(&stranger.access_token));
     assert_eq!(s, 404);

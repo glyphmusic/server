@@ -38,14 +38,19 @@
 .btn .ic { width: 15px; height: 15px; }
 .mine .lab::after { content: "this device"; margin-left: 8px; height: 18px; padding: 0 6px; display: inline-flex; align-items: center; vertical-align: 1px; border-radius: 4px; background: rgba(255, 95, 210, .14); font-size: 11px; font-weight: 400; color: var(--pink); }
 .lb[aria-disabled="true"] { opacity: .45; pointer-events: none; }
-.size { font: 11.5px var(--mono); color: rgba(255, 255, 255, .45); }
+/* A platform with several files: its Download button slides open the choice. */
+#plats .chev { width: 14px; height: 14px; transition: transform .2s ease-out; }
+#plats .srow.open .chev { transform: rotate(180deg); }
+#plats .c { position: relative; }
+#plats .pick { position: absolute; top: calc(100% + 6px); right: 0; z-index: 20; min-width: 200px; padding: 4px; display: flex; flex-direction: column; border-radius: 10px; background: #141414; border: 1px solid rgba(255, 255, 255, .08); box-shadow: 0 12px 32px rgba(0, 0, 0, .55); opacity: 0; transform: translateY(-4px); visibility: hidden; transition: opacity .15s ease-out, transform .15s ease-out, visibility 0s linear .15s; }
+#plats .srow.open .pick { opacity: 1; transform: none; visibility: visible; transition: opacity .15s ease-out, transform .15s ease-out, visibility 0s; }
+#plats .pick a { height: 34px; padding: 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 16px; border-radius: 6px; font-size: 13px; color: #fff; transition: background-color .12s ease-out; }
+#plats .pick a:hover, #plats .pick a:focus-visible { background: rgba(255, 255, 255, .08); outline: none; }
+#plats .pick .sz { font: 11.5px var(--mono); color: rgba(255, 255, 255, .45); }
 .status { min-height: 18px; margin: 6px 0 0; font-size: 12.5px; color: rgba(255, 255, 255, .55); }
 .status.ok { color: var(--pink); }
 .notes { padding-top: 6px; max-width: 720px; }
 .notes p { margin: 0 0 10px; }
-@media (max-width: 560px) {
-  .size { display: none; }
-}
 </style>
 </head>
 <body data-host-app="<!--HOST_APP-->" data-id-href="<!--ID_HREF-->" data-web-href="<!--WEB_HREF-->">
@@ -105,8 +110,9 @@
   <div class="sl">Good to know</div>
   <div class="prose notes" id="notes-music">
     <p><strong>Stable</strong> gets tested versions. <strong>Latest</strong> gets every new version first and can have more bugs. You can switch later in the app under Settings &gt; About &gt; Channel.</p>
-    <p>Windows: run the setup to install Glyph Music. New versions update the same installation and keep your library and settings. For the portable ZIP, unzip it and run <code>glyph.exe</code>. macOS and Linux: unpack the <code>.tar.gz</code> and run <code>glyph</code>.</p>
-    <p>Android (preview): open the <code>.apk</code> on your phone and allow installing it. To update, install the new APK over the old one.</p>
+    <p>Windows: run the setup to install Glyph Music. New versions update the same installation and keep your library and settings. For the portable ZIP, unzip it and run <code>glyph.exe</code>.</p>
+    <p>macOS: open the <code>.dmg</code> and drag Glyph to Applications. Linux: make the <code>.AppImage</code> executable and run it, or install the <code>.deb</code> / <code>.rpm</code>. The <code>.tar.gz</code> works on both: unpack it and run <code>glyph</code>.</p>
+    <p>Android and Wear OS (preview): open the <code>.apk</code> on your device and allow installing it. To update, install the new APK over the old one.</p>
     <p>iPhone &amp; iPad: open the <a href="<!--WEB_HREF-->?install=1" style="text-decoration:underline;text-underline-offset:2px">Web App</a> in Safari, tap <strong>Share</strong>, then choose <strong>Add to Home Screen</strong>. Glyph installs as a full-screen app and syncs with your Glyph ID.</p>
     <p>Each release has a <code>SHA256SUMS.txt</code> to check the download. The desktop app updates itself from the same releases.</p>
   </div>
@@ -149,12 +155,14 @@
       repo: "glyphmusic/apps",
       subt: "Glyph Music for Windows, macOS, Linux, Android and iPhone / iPad (Web App). Free, no ads, legal sources only.",
       plats: [
-        { os: "windows", target: "x86_64-pc-windows-msvc", name: "Windows", sub: "x64 · zip" },
-        { os: "macos", target: "aarch64-apple-darwin", name: "macOS", sub: "Apple silicon · tar.gz" },
-        { os: "macos-intel", target: "x86_64-apple-darwin", name: "macOS", sub: "Intel · tar.gz" },
-        { os: "linux", target: "x86_64-unknown-linux-gnu", name: "Linux", sub: "x64 · tar.gz" },
-        { os: "linux-arm", target: "aarch64-unknown-linux-gnu", name: "Linux", sub: "arm64 · tar.gz" },
-        { os: "android", target: "android", name: "Android", sub: "Preview · apk" },
+        // Every file a release has for the platform; the first one found is the main download.
+        { os: "windows", name: "Windows", sub: "x64", fmts: [["Installer", /-windows-x64-setup\.exe$/], ["zip", /-x86_64-pc-windows-msvc\.zip$/]] },
+        { os: "macos", name: "macOS", sub: "Apple silicon", fmts: [["dmg", /-macos-arm64\.dmg$/], ["tar.gz", /-aarch64-apple-darwin\.tar\.gz$/]] },
+        { os: "macos-intel", name: "macOS", sub: "Intel", fmts: [["dmg", /-macos-x64\.dmg$/], ["tar.gz", /-x86_64-apple-darwin\.tar\.gz$/]] },
+        { os: "linux", name: "Linux", sub: "x64", fmts: [["AppImage", /-linux-x64\.AppImage$/], ["deb", /-linux-x64\.deb$/], ["rpm", /-linux-x64\.rpm$/], ["tar.gz", /-x86_64-unknown-linux-gnu\.tar\.gz$/]] },
+        { os: "linux-arm", name: "Linux", sub: "arm64", fmts: [["AppImage", /-linux-arm64\.AppImage$/], ["deb", /-linux-arm64\.deb$/], ["rpm", /-linux-arm64\.rpm$/], ["tar.gz", /-aarch64-unknown-linux-gnu\.tar\.gz$/]] },
+        { os: "android", name: "Android", sub: "Preview", fmts: [["apk", /-android\.apk$/]] },
+        { os: "wearos", name: "Wear OS", sub: "Preview", fmts: [["apk", /-wearos\.apk$/]] },
         { os: "ios", target: "pwa", name: "iPhone & iPad", sub: "Web App · Add to Home Screen", href: WEB_HREF + "?install=1", cta: "Open Web App" },
       ],
     },
@@ -163,11 +171,11 @@
       repo: "glyphmusic/browser",
       subt: "A small browser with Glyph ID bookmark sync and one-click music handoff to Glyph Music.",
       plats: [
-        { os: "windows", target: "x86_64-pc-windows", name: "Windows", sub: "x64 · installer / zip" },
-        { os: "macos", target: "aarch64-apple-darwin", name: "macOS", sub: "Apple silicon · dmg" },
-        { os: "macos-intel", target: "x86_64-apple-darwin", name: "macOS", sub: "Intel · dmg" },
-        { os: "linux", target: "x86_64-unknown-linux", name: "Linux", sub: "x64 · AppImage / deb" },
-        { os: "android", target: "android", name: "Android", sub: "Preview · apk" },
+        { os: "windows", name: "Windows", sub: "x64", fmts: [["Installer", /(win|x64|x86_64).*(-setup\.exe|\.msi)$/i], ["zip", /(win|x64|x86_64).*\.zip$/i]] },
+        { os: "macos", name: "macOS", sub: "Apple silicon", fmts: [["dmg", /(aarch64|arm64).*\.dmg$/i]] },
+        { os: "macos-intel", name: "macOS", sub: "Intel", fmts: [["dmg", /(x64|x86_64).*\.dmg$/i]] },
+        { os: "linux", name: "Linux", sub: "x64", fmts: [["AppImage", /(linux|amd64|x86_64).*\.AppImage$/i], ["deb", /(linux|amd64|x86_64).*\.deb$/i], ["tar.gz", /(linux|amd64|x86_64).*\.tar\.gz$/i]] },
+        { os: "android", name: "Android", sub: "Preview", fmts: [["apk", /\.apk$/i]] },
       ],
     },
   };
@@ -176,6 +184,14 @@
     latest: "Every new version first. Newer features, maybe more bugs.",
   };
   const DL_ICON = document.querySelector("#dl-main .ic").outerHTML;
+  // The file menus of the platform list: one open at a time, closed by a click elsewhere or Escape.
+  const closeMenus = () => document.querySelectorAll("#plats .srow.open").forEach(r => {
+    r.classList.remove("open");
+    r.querySelector("[aria-expanded]").setAttribute("aria-expanded", "false");
+  });
+  document.addEventListener("click", e => { if (!e.target.closest("#plats .pick")) closeMenus(); });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") closeMenus(); });
+  const CHEV ='<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
   const ua = navigator.userAgent;
   const isIos = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const mine = isIos ? "ios" : /Android/.test(ua) ? "android" : /Windows/.test(ua) ? "windows" : /Mac OS X|Macintosh/.test(ua) ? "macos" : /Linux|X11/.test(ua) && !/Android/.test(ua) ? (/aarch64|arm64/i.test(ua) ? "linux-arm" : "linux") : "";
@@ -200,7 +216,8 @@
     }
     return 0;
   };
-  const newest = list => list.filter(r => !r.draft && ver(r.tag_name)).sort((a, b) => cmp(ver(b.tag_name), ver(a.tag_name)))[0] || null;
+  const sorted = list => list.filter(r => !r.draft && ver(r.tag_name)).sort((a, b) => cmp(ver(b.tag_name), ver(a.tag_name)));
+  const newest = list => sorted(list)[0] || null;
 
   const cache = {};
   async function loadRels(appId) {
@@ -211,12 +228,17 @@
       const r = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, { headers: { Accept: "application/vnd.github+json" } });
       if (r.ok) rels = await r.json();
     } catch (_) {}
+    // Every release of a channel, newest first: a platform whose file is
+    // missing from the newest one (still uploading, or a build failed) falls
+    // back to the newest older release that has it.
+    const list = {
+      stable: rels ? sorted(rels.filter(r => !r.prerelease)) : [],
+      latest: rels ? sorted(rels) : [],
+    };
     cache[appId] = {
       rels,
-      pick: {
-        stable: rels && newest(rels.filter(r => !r.prerelease)),
-        latest: rels && newest(rels),
-      },
+      list,
+      pick: { stable: list.stable[0] || null, latest: list.latest[0] || null },
     };
     return cache[appId];
   }
@@ -224,21 +246,18 @@
   const onStart = a => () => { $("status").textContent = `Downloading ${a.name} (${mb(a.size)})…`; $("status").className = "status ok"; };
   const label = { stable: "Stable", latest: "Latest" };
 
-  function matchAsset(appId, rel, target) {
-    if (!rel || !rel.assets) return null;
-    if (appId === "music") {
-      return (
-        (target === "x86_64-pc-windows-msvc" && rel.assets.find(a => /-windows-x64-setup\.exe$/.test(a.name))) ||
-        rel.assets.find(a => a.name.includes(`-${target}.`) && /\.(zip|tar\.gz|apk)$/.test(a.name))
-      );
+  // One file of a platform, from the newest release of the channel that has
+  // it: a file missing from the newest release (still uploading, or a build
+  // failed) comes from the newest older one instead.
+  function findAsset(list, re) {
+    for (const r of list) {
+      const a = (r.assets || []).find(a => re.test(a.name));
+      if (a) return { a, r, };
     }
-    if (target === "x86_64-pc-windows") return rel.assets.find(a => /(-setup\.exe|\.msi|\.zip)$/i.test(a.name) && /win|x64|x86_64/i.test(a.name));
-    if (target === "aarch64-apple-darwin") return rel.assets.find(a => /\.dmg$/i.test(a.name) && /aarch64|arm64/i.test(a.name));
-    if (target === "x86_64-apple-darwin") return rel.assets.find(a => /\.dmg$/i.test(a.name) && /x64|x86_64/i.test(a.name));
-    if (target === "x86_64-unknown-linux") return rel.assets.find(a => /\.(AppImage|deb|tar\.gz)$/i.test(a.name) && /linux|amd64|x86_64/i.test(a.name));
-    if (target === "android") return rel.assets.find(a => /\.apk$/i.test(a.name));
     return null;
   }
+  // Every file of a platform that some release has, in the platform's order.
+  const filesOf = (list, p) => p.fmts.map(([n, re]) => { const f = findAsset(list, re); return f && { n, ...f }; }).filter(Boolean);
 
   async function render(appId, ch) {
     const info = APPS[appId];
@@ -257,7 +276,7 @@
     $("notes-music").hidden = appId !== "music";
     if ($("notes-browser")) $("notes-browser").hidden = appId !== "browser";
 
-    const { rels, pick } = await loadRels(appId);
+    const { rels, list, pick } = await loadRels(appId);
     const fallback = { stable: `https://github.com/${info.repo}/releases/latest`, latest: `https://github.com/${info.repo}/releases` };
     for (const c of ["stable", "latest"]) $("kc-" + c).textContent = pick[c] ? pick[c].tag_name : "-";
 
@@ -266,7 +285,14 @@
     $("status").textContent = "";
     $("status").className = "status";
 
-    const subOf = (p, a) => a && a.name.endsWith("-setup.exe") ? "x64 · installer" : p.sub;
+    const fileLink = (cls, f) => {
+      const b = el("a", cls, f.n);
+      b.href = f.a.browser_download_url;
+      b.setAttribute("download", f.a.name);
+      b.title = `${f.a.name} · ${mb(f.a.size)}`;
+      b.addEventListener("click", onStart(f.a));
+      return b;
+    };
 
     $("ver-label").textContent = label[ch] + " release";
     const v = $("ver");
@@ -294,23 +320,41 @@
         btn.href = p.href;
         c.append(btn);
       } else {
-        const a = matchAsset(appId, rel, p.target);
-        l.append(el("span", "lab", p.name), el("span", "st", subOf(p, a)));
-        if (a) c.append(el("span", "size", mb(a.size)));
-        const btn = el("a", "lb", a || !rel ? "Download" : "Not in this release");
-        if (a) {
-          btn.href = a.browser_download_url;
-          btn.setAttribute("download", a.name);
-          btn.addEventListener("click", onStart(a));
-        } else if (rel) {
-          btn.setAttribute("aria-disabled", "true");
-        } else if (appId === "browser") {
-          btn.textContent = "Preview";
-          btn.setAttribute("aria-disabled", "true");
+        const files = filesOf(list[ch], p);
+        // Name the older version when a file comes from one.
+        const older = [...new Set(files.filter(f => f.r !== rel).map(f => f.r.tag_name))];
+        l.append(el("span", "lab", p.name), el("span", "st", p.sub + (files.length === 1 ? " · " + files[0].n + " · " + mb(files[0].a.size) : files.length ? " · " + files.map(f => f.n).join(", ") : "") + (older.length ? " · from " + older.join(", ") : "")));
+        if (files.length === 1) {
+          const b = fileLink("lb", files[0]);
+          b.textContent = "Download";
+          c.append(b);
+        } else if (files.length) {
+          const t = el("button", "lb", "Download");
+          t.type = "button";
+          t.setAttribute("aria-expanded", "false");
+          t.setAttribute("aria-haspopup", "menu");
+          t.insertAdjacentHTML("beforeend", CHEV);
+          const menu = el("div", "pick");
+          menu.setAttribute("role", "menu");
+          for (const f of files) {
+            const b = fileLink("", f);
+            b.setAttribute("role", "menuitem");
+            b.append(el("span", "sz", mb(f.a.size)));
+            b.addEventListener("click", () => closeMenus());
+            menu.append(b);
+          }
+          t.addEventListener("click", e => {
+            e.stopPropagation();
+            const open = !row.classList.contains("open");
+            closeMenus();
+            if (open) { row.classList.add("open"); t.setAttribute("aria-expanded", "true"); }
+          });
+          c.append(t, menu);
         } else {
-          btn.href = fallback[ch];
+          const btn = el("a", "lb", rel ? "Not in this release" : appId === "browser" ? "Preview" : "Download");
+          if (rel || appId === "browser") btn.setAttribute("aria-disabled", "true"); else btn.href = fallback[ch];
+          c.append(btn);
         }
-        c.append(btn);
       }
       row.append(l, c);
       $("plats").append(row);
@@ -322,7 +366,8 @@
     btn.innerHTML = DL_ICON;
     old.replaceWith(btn);
     const main = info.plats.find(p => p.os === mine);
-    const ma = main && !main.href && matchAsset(appId, rel, main.target);
+    const mf = main && !main.href ? filesOf(list[ch], main)[0] : null;
+    const ma = mf && mf.a;
     if (main && main.href) {
       $("main-lab").textContent = `${info.name} for ${main.name}`;
       btn.append(el("span", "", main.cta || "Open Web App"));
@@ -334,7 +379,7 @@
       btn.href = ma.browser_download_url;
       btn.setAttribute("download", ma.name);
       btn.addEventListener("click", onStart(ma));
-      v.prepend(subOf(main, ma) + " · " + mb(ma.size) + " · ");
+      v.prepend(main.sub + " · " + mf.n + " · " + mb(ma.size) + " · " + (mf.r !== rel ? "from " + mf.r.tag_name + " · " : ""));
     } else {
       $("main-lab").textContent = rel ? "Pick your platform below" : info.name;
       btn.append(el("span", "", rel ? "All platforms" : appId === "browser" ? "Open Glyph ID" : "Download"));

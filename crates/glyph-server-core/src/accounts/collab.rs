@@ -2,14 +2,15 @@
 //!
 //! A playlist with members (or an open invite link) stays readable on the
 //! server: the owner's devices push it as a plain `playlist` item. Members
-//! add and remove songs through `POST .../edit`, which writes the owner's
-//! item itself (device id `collab`), so the owner's devices merge it like a
-//! change from another device. Only the owner invites, removes members and
+//! add, remove and reorder songs and rename the playlist through
+//! `POST .../edit`, which writes the owner's item itself (device id
+//! `collab`), so the owner's devices merge it like a change from another
+//! device. Only the owner invites, removes members and
 //! revokes the link. Members can leave.
 //!
 //! * `GET    /v1/collab`                                 [`CollabList`]
 //! * `GET    /v1/collab/{handle}/{id}`                   [`CollabPlaylist`] (owner or member)
-//! * `POST   /v1/collab/{handle}/{id}/edit`              `{ add?: Track[], remove?: string[] }`
+//! * `POST   /v1/collab/{handle}/{id}/edit`              `{ add?: Track[], remove?: string[], name?: string, order?: string[] }`
 //! * `POST   /v1/collab/{handle}/{id}/invite`            owner; `{ handle? }` direct invite, else the open link
 //! * `DELETE /v1/collab/{handle}/{id}/invite`            owner; revokes the open link
 //! * `DELETE /v1/collab/{handle}/{id}/members/{member}`  owner removes, or a member leaves
@@ -118,6 +119,21 @@ struct EditReq {
     add: Vec<Value>,
     #[serde(default)]
     remove: Vec<String>,
+    /// New name of the playlist.
+    #[serde(default)]
+    name: Option<String>,
+    /// Every song id in the new order (a reorder; ignored unless it lists
+    /// exactly the songs the playlist has after `remove` and `add`).
+    #[serde(default)]
+    order: Option<Vec<String>>,
+}
+
+/// A playlist name as the apps keep it: trimmed, no control characters, at
+/// most 120 characters; `None` when nothing is left.
+fn clean_name(n: &str) -> Option<String> {
+    let n: String = n.trim().chars().filter(|c| !c.is_control()).take(120).collect();
+    let n = n.trim().to_string();
+    (!n.is_empty()).then_some(n)
 }
 
 #[derive(Deserialize, Default)]
@@ -196,7 +212,7 @@ impl Accounts {
         format!("{}/i/{code}", origin.trim_end_matches('/'))
     }
 
-    async fn person(&self, id: &str) -> Result<Option<Person>, ApiErr> {
+    pub(super) async fn person(&self, id: &str) -> Result<Option<Person>, ApiErr> {
         let Some(u) = self.store.user(id).await.map_err(store_err)? else { return Ok(None) };
         let avatar = self.store.profile(id).await.map_err(store_err)?.and_then(|p| p.avatar);
         Ok(Some(Person { id: u.id, handle: u.handle, avatar }))
@@ -542,7 +558,7 @@ impl Accounts {
     }
 
     async fn collab_edit(&self, svc: &Services, me: &User, owner: &User, pid: &str, is_owner: bool, r: EditReq) -> Result<Response, ApiErr> {
-        if r.add.len() > MAX_EDIT_TRACKS || r.remove.len() > MAX_EDIT_TRACKS {
+        if r.add.len() > MAX_EDIT_TRACKS || r.remove.len() > MAX_EDIT_TRACKS || r.order.as_ref().is_some_and(|o| o.len() > svc.config.playlist_max_tracks) {
             return Err(ApiErr::bad_request(format!("at most {MAX_EDIT_TRACKS} songs per change")));
         }
         let mut add: Vec<(String, Value)> = Vec::new();
@@ -593,6 +609,28 @@ impl Accounts {
                 map_mut(obj, "membership").insert(tid.clone(), serde_json::json!({ "at": now, "device": device, "present": true }));
                 map_mut(obj, "track_added_at").insert(tid.clone(), Value::from(now));
                 map_mut(obj, "track_added_by").insert(tid.clone(), Value::from(me.id.clone()));
+            }
+            if let Some(order) = &r.order {
+                let mut now_ids: Vec<String> = tracks.iter().filter_map(track_id_of).collect();
+                let mut want = order.clone();
+                now_ids.sort();
+                want.sort();
+                want.dedup();
+                if now_ids == want && want.len() == tracks.len() {
+                    let cur: Vec<String> = tracks.iter().filter_map(track_id_of).collect();
+                    if &cur != order {
+                        let mut by_id: std::collections::HashMap<String, Value> =
+                            tracks.drain(..).filter_map(|t| track_id_of(&t).map(|id| (id, t))).collect();
+                        tracks = order.iter().filter_map(|id| by_id.remove(id)).collect();
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(name) = r.name.as_deref().and_then(clean_name) {
+                if obj.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+                    obj.insert("name".into(), Value::from(name));
+                    changed = true;
+                }
             }
             if !changed {
                 return Ok(Response::json(200, &self.collab_playlist(svc, owner, pid, is_owner).await?));

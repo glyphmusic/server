@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.1 - 2026-12-09
+
+### Added
+
+- `POST /v1/spatial/check`: the server looks up which songs have a real 5.1 / 7.1 version and keeps the answer, so every listener gets it at once (capability `spatial`). Only ids and channel counts are stored.
+
+### Changed
+
+- Download page: systems with more than one file (like Linux: AppImage, deb, rpm, tar.gz) open a small menu under the Download button to pick the file.
+- `POST /v1/collab/{handle}/{id}/edit` also takes `name` (rename) and `order` (every song id in the new order), so members can rename and reorder a shared playlist.
+- `GET /v1/profiles/{handle}/playlists/{id}` now also returns the owner's `avatar`, `members` (`{ handle, avatar }`: who edits the playlist with the owner) and `added_by` (song id -> handle of who added it, songs the owner added left out).
+
 ## 0.15.0 - 2026-12-09
 
 ### Migrations

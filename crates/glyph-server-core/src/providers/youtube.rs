@@ -35,6 +35,26 @@ struct Entry {
     availability: Option<String>,
     #[serde(default)]
     live_status: Option<String>,
+    /// Full dumps list every stream; the surround check reads their channels.
+    #[serde(default)]
+    formats: Vec<Format>,
+}
+
+/// One stream of a full dump (only what the surround check needs).
+#[derive(Deserialize)]
+struct Format {
+    #[serde(default)]
+    vcodec: Option<String>,
+    #[serde(default)]
+    acodec: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    audio_channels: Option<u32>,
+    #[serde(default)]
+    abr: Option<f64>,
+    #[serde(default)]
+    tbr: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +162,38 @@ pub async fn video_info(svc: &Services, video_id: &str) -> PResult<Option<(Strin
         let ms = e.duration.filter(|s| *s > 0.0).map(|s| (s * 1000.0) as u64);
         (e.title, channel, ms)
     }))
+}
+
+/// Channels of the video's best multichannel AAC-LC stream, when it has one
+/// (`None`: stereo only, gone, or unknown). Metadata only, nothing is
+/// downloaded. The check matches what r-dlp would pick: audio-only MP4,
+/// `mp4a.40.2`, more than two channels.
+pub async fn surround_channels(svc: &Services, video_id: &str) -> PResult<Option<u8>> {
+    let bin = svc.config.ytdlp_path.clone().ok_or(ProviderError::NotConfigured)?;
+    let mut args = base_args();
+    args.push("--dump-json".into());
+    args.push("--skip-download".into());
+    args.push("--".into());
+    args.push(format!("https://www.youtube.com/watch?v={video_id}"));
+    let entries = run(svc, &bin, &args, DETAIL_TIMEOUT_MS).await?;
+    let Some(entry) = entries.into_iter().find(|e| e.id == video_id && e.live_status.as_deref() != Some("is_live")) else {
+        return Ok(None);
+    };
+    Ok(entry
+        .formats
+        .into_iter()
+        .filter(|f| {
+            f.vcodec.as_deref().unwrap_or("none") == "none"
+                && f.acodec.as_deref().is_some_and(|a| a.starts_with("mp4a.40.2"))
+                && f.mime_type.as_deref().is_some_and(|m| m.starts_with("audio/mp4"))
+                && f.audio_channels.is_some_and(|c| (3..=16).contains(&c))
+        })
+        .max_by(|a, b| {
+            let key = |f: &Format| (f.abr.unwrap_or(0.0), f.tbr.unwrap_or(0.0));
+            key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .and_then(|f| f.audio_channels)
+        .map(|c| c as u8))
 }
 
 const SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";

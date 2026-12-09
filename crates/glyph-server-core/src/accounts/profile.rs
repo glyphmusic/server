@@ -559,6 +559,38 @@ impl Accounts {
             (Some("playlists"), Some(id)) => {
                 let v = if open { self.shown_playlist(&user, &p, id).await? } else { None };
                 let v = v.ok_or_else(|| ApiErr::not_found("no such playlist"))?;
+                // Made together: who edits it besides the owner.
+                let mut members = Vec::new();
+                let mut handles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                handles.insert(user.id.clone(), user.handle.clone());
+                for (mid, _) in self.store.collab_members(&user.id, id).await.map_err(store_err)? {
+                    if let Some(m) = self.person(&mid).await? {
+                        handles.insert(m.id.clone(), m.handle.clone());
+                        members.push(serde_json::json!({ "handle": m.handle, "avatar": m.avatar }));
+                    }
+                }
+                // Who added which song (`{source}:{id}` -> handle), when it was not the owner.
+                let present: std::collections::HashSet<String> = v["tracks"]
+                    .as_array()
+                    .map(|t| t.iter().filter_map(|t| Some(format!("{}:{}", t["source"].as_str()?, t["id"].as_str()?))).collect())
+                    .unwrap_or_default();
+                let mut added_by = serde_json::Map::new();
+                if let Some(by) = v["track_added_by"].as_object() {
+                    for (tid, uid) in by {
+                        let Some(uid) = uid.as_str() else { continue };
+                        if !present.contains(tid) || uid == user.id {
+                            continue;
+                        }
+                        if !handles.contains_key(uid) && handles.len() < 100 {
+                            if let Some(p) = self.person(uid).await? {
+                                handles.insert(p.id, p.handle);
+                            }
+                        }
+                        if let Some(h) = handles.get(uid) {
+                            added_by.insert(tid.clone(), serde_json::Value::from(h.clone()));
+                        }
+                    }
+                }
                 Ok(Response::json(
                     200,
                     &serde_json::json!({
@@ -567,6 +599,9 @@ impl Accounts {
                         "tracks": v["tracks"].as_array().cloned().unwrap_or_default(),
                         "cover": v["cover"].as_str().filter(|s| is_sha256_hex(s)),
                         "handle": user.handle,
+                        "avatar": p.avatar,
+                        "members": members,
+                        "added_by": added_by,
                     }),
                 ))
             }
