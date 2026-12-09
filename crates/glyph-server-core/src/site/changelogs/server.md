@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.3 - 2026-12-09
+
+### Added
+
+- `POST /v1/versions/resolve` and `POST /v1/versions/pick`: official slowed, super slowed, ultra slowed and sped up versions of a song, found once and kept for every listener. What listeners pick ranks first.
+
+### Changed
+
+- Shared playlist invites also return the songs, the people who edit the playlist and who added each song, so the invite pop-up can show the playlist behind it.
+- Playback sync and Jam rooms keep at most `MAX_SYNC_UPCOMING` upcoming songs and refuse empty or too big queue adds and unknown repeat modes.
+
 ## 0.15.2 - 2026-12-09
 
 ### Fixed

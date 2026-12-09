@@ -237,8 +237,10 @@ impl DurableObject for JamRoom {
             return Ok(());
         }
         let Some(device) = self.device_of(&ws) else { return Ok(()) };
-        if let Ok(DeviceLive::Report { state }) = serde_json::from_str::<DeviceLive>(&text) {
+        if let Ok(DeviceLive::Report { mut state }) = serde_json::from_str::<DeviceLive>(&text) {
             if state.volume.is_finite() && (0.0..=1.0).contains(&state.volume) {
+                state.upcoming.truncate(glyph_protocol::playback::MAX_SYNC_UPCOMING);
+                state.manual_len = state.manual_len.min(state.upcoming.len());
                 self.report(&device, state).await?;
             }
         }

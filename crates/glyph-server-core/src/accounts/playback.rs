@@ -53,10 +53,12 @@ impl Accounts {
                 Ok(Response::json(200, &receipt))
             }
             Some("poll") => {
-                let state: State = json_body(req, BODY_LIMIT)?;
+                let mut state: State = json_body(req, BODY_LIMIT)?;
                 if !state.volume.is_finite() || !(0.0..=1.0).contains(&state.volume) {
                     return Err(ApiErr::bad_request("invalid volume"));
                 }
+                state.upcoming.truncate(glyph_protocol::playback::MAX_SYNC_UPCOMING);
+                state.manual_len = state.manual_len.min(state.upcoming.len());
                 let mut online = self.playback_states(&scope, &a.device.id, Some(&state), &devices, now).await?;
                 let mut outputs = Vec::new();
                 for device in devices {
@@ -125,6 +127,12 @@ impl Accounts {
                     }
                     Command::Seek { position_ms } if *position_ms > 604_800_000 => {
                         return Err(ApiErr::bad_request("invalid seek"))
+                    }
+                    Command::QueueAdd { tracks, .. } if tracks.is_empty() || tracks.len() > 100 => {
+                        return Err(ApiErr::bad_request("invalid queue add"))
+                    }
+                    Command::Repeat { mode } if !matches!(mode.as_str(), "off" | "all" | "one") => {
+                        return Err(ApiErr::bad_request("invalid repeat mode"))
                     }
                     _ => {}
                 }

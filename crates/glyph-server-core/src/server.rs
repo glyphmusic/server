@@ -168,6 +168,8 @@ enum Route {
     Download,
     YouTubeHint,
     SpatialCheck,
+    VersionsResolve,
+    VersionsPick,
     MatchAlternatives,
     MatchReport,
     TracksAvailability,
@@ -205,6 +207,8 @@ fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/download" => (Route::Download, Method::Post),
         "/v1/youtube/hint" => (Route::YouTubeHint, Method::Post),
         "/v1/spatial/check" => (Route::SpatialCheck, Method::Post),
+        "/v1/versions/resolve" => (Route::VersionsResolve, Method::Post),
+        "/v1/versions/pick" => (Route::VersionsPick, Method::Post),
         "/v1/match/alternatives" => (Route::MatchAlternatives, Method::Post),
         "/v1/match/report" => (Route::MatchReport, Method::Post),
         "/v1/tracks/availability" => (Route::TracksAvailability, Method::Post),
@@ -1161,6 +1165,26 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                     .or_else(|| req.limit_ip().map(|ip| format!("ip:{ip}")))
                     .ok_or_else(|| ApiErr::bad_request("missing install id"))?;
                 Ok(Response::json(200, &crate::spatial::check(svc, &voter, r).await?))
+            }
+            Route::VersionsResolve => {
+                let r: crate::versions::ResolveRequest = parse_body(&req)?;
+                let voter = req
+                    .header(INSTALL_ID_HEADER)
+                    .filter(|id| !id.is_empty() && id.len() <= 64)
+                    .map(|id| format!("id:{id}"))
+                    .or_else(|| req.limit_ip().map(|ip| format!("ip:{ip}")))
+                    .ok_or_else(|| ApiErr::bad_request("missing install id"))?;
+                Ok(Response::json(200, &crate::versions::resolve(svc, &voter, r).await?))
+            }
+            Route::VersionsPick => {
+                let r: crate::versions::PickRequest = parse_body(&req)?;
+                let voter = req
+                    .header(INSTALL_ID_HEADER)
+                    .filter(|id| !id.is_empty() && id.len() <= 64)
+                    .map(|id| format!("id:{id}"))
+                    .or_else(|| req.limit_ip().map(|ip| format!("ip:{ip}")))
+                    .ok_or_else(|| ApiErr::bad_request("missing install id"))?;
+                Ok(Response::json(200, &crate::versions::pick(svc, &voter, r).await?))
             }
             Route::MatchAlternatives => {
                 let r: glyph_protocol::MatchAlternativesRequest = parse_body(&req)?;

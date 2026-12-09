@@ -95,6 +95,12 @@ pub struct InviteInfo {
     pub cover: Option<String>,
     pub songs: u32,
     pub direct: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Person>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub added_by: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -340,14 +346,70 @@ impl Accounts {
         Ok(Some(CollabSummary { owner: owner_person, id: pid.to_string(), name, cover, songs, members, role }))
     }
 
-    async fn invite_info(&self, inv: &Invite) -> Result<Option<InviteInfo>, ApiErr> {
+    async fn invite_info(&self, inv: &Invite, full: bool) -> Result<Option<InviteInfo>, ApiErr> {
         let Some(owner) = self.person(&inv.owner_id).await? else { return Ok(None) };
-        let (name, cover, songs) = match self.lookup(&inv.owner_id, &inv.playlist_id).await? {
+        let (name, cover, songs, value) = match self.lookup(&inv.owner_id, &inv.playlist_id).await? {
             Lookup::Gone => return Ok(None),
-            Lookup::Ready { value, .. } => (value["name"].as_str().map(String::from).unwrap_or_else(|| inv.name.clone()), cover_of(&value), songs_of(&value)),
-            Lookup::Pending => (inv.name.clone(), None, 0),
+            Lookup::Ready { value, .. } => {
+                let name = value["name"].as_str().map(String::from).unwrap_or_else(|| inv.name.clone());
+                let cover = cover_of(&value);
+                let songs = songs_of(&value);
+                (name, cover, songs, if full { Some(value) } else { None })
+            }
+            Lookup::Pending => (inv.name.clone(), None, 0, None),
         };
-        Ok(Some(InviteInfo { code: inv.code.clone(), owner, playlist_id: inv.playlist_id.clone(), name, cover, songs, direct: inv.invitee_id.is_some() }))
+        let mut tracks = Vec::new();
+        let mut members = Vec::new();
+        let mut added_by = BTreeMap::new();
+        if let Some(value) = value {
+            tracks = value["tracks"].as_array().cloned().unwrap_or_default();
+            for (id, _) in self.store.collab_members(&inv.owner_id, &inv.playlist_id).await.map_err(store_err)? {
+                if let Some(p) = self.person(&id).await? {
+                    members.push(p);
+                }
+            }
+            let present: std::collections::HashSet<String> = tracks.iter().filter_map(track_id_of).collect();
+            let mut handles: BTreeMap<String, String> = BTreeMap::new();
+            handles.insert(owner.id.clone(), owner.handle.clone());
+            for m in &members {
+                handles.insert(m.id.clone(), m.handle.clone());
+            }
+            if let Some(map) = value["track_added_by"].as_object() {
+                let mut extra = 0;
+                for (k, v) in map {
+                    if !present.contains(k) {
+                        continue;
+                    }
+                    let Some(uid) = v.as_str() else { continue };
+                    let handle = if let Some(h) = handles.get(uid) {
+                        h.clone()
+                    } else if extra < MAX_EXTRA_PEOPLE {
+                        extra += 1;
+                        if let Some(p) = self.person(uid).await? {
+                            handles.insert(uid.to_string(), p.handle.clone());
+                            p.handle
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    };
+                    added_by.insert(k.clone(), handle);
+                }
+            }
+        }
+        Ok(Some(InviteInfo {
+            code: inv.code.clone(),
+            owner,
+            playlist_id: inv.playlist_id.clone(),
+            name,
+            cover,
+            songs,
+            direct: inv.invitee_id.is_some(),
+            tracks,
+            members,
+            added_by,
+        }))
     }
 
     /// The invite behind `code` as `me` may see it: direct invites only for
@@ -459,7 +521,7 @@ impl Accounts {
         }
         let mut invites = Vec::new();
         for inv in self.store.invites_for_invitee(&me.id).await.map_err(store_err)? {
-            if let Some(i) = self.invite_info(&inv).await? {
+            if let Some(i) = self.invite_info(&inv, false).await? {
                 invites.push(i);
             }
         }
@@ -513,7 +575,7 @@ impl Accounts {
         match m {
             Method::Get => {
                 let inv = self.invite_for(me, code).await?;
-                let info = self.invite_info(&inv).await?.ok_or_else(|| ApiErr::not_found("no such invite"))?;
+                let info = self.invite_info(&inv, true).await?.ok_or_else(|| ApiErr::not_found("no such invite"))?;
                 Ok(Response::json(200, &info))
             }
             Method::Post => {

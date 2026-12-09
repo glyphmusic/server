@@ -40,6 +40,7 @@ pub mod spatial;
 pub mod taste;
 pub mod traits;
 pub mod trust;
+pub mod versions;
 
 #[cfg(test)]
 pub(crate) mod testutil;
