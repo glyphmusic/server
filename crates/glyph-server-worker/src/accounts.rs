@@ -7,8 +7,8 @@
 
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
-    AccountStats, AccountStore, BlobStore, Device, Item, Login, Passkey, Profile, Share, StoreError, StoreResult, User,
-    UserSummary,
+    AccountStats, AccountStore, BlobStore, Device, Invite, Item, Login, Passkey, Profile, PublicPlaylist, Share, StoreError,
+    StoreResult, User, UserSummary,
 };
 use glyph_server_core::accounts::Entropy;
 use serde::de::DeserializeOwned;
@@ -141,6 +141,11 @@ struct DeviceRow {
     hw_hash: Option<String>,
     #[serde(default)]
     app_version: Option<String>,
+    #[serde(default = "music_service")]
+    service: String,
+}
+fn music_service() -> String {
+    "music".into()
 }
 impl From<DeviceRow> for Device {
     fn from(r: DeviceRow) -> Self {
@@ -158,6 +163,7 @@ impl From<DeviceRow> for Device {
             ip_hash: r.ip_hash,
             hw_hash: r.hw_hash,
             app_version: r.app_version,
+            service: r.service,
             refresh_exp: r.refresh_exp,
         }
     }
@@ -196,6 +202,21 @@ impl From<ItemRow> for Item {
 }
 
 #[derive(Deserialize)]
+struct InviteRow {
+    code: String,
+    owner_id: String,
+    playlist_id: String,
+    invitee_id: Option<String>,
+    name: String,
+    created_at: u64,
+}
+impl From<InviteRow> for Invite {
+    fn from(r: InviteRow) -> Self {
+        Invite { code: r.code, owner_id: r.owner_id, playlist_id: r.playlist_id, invitee_id: r.invitee_id, name: r.name, created_at: r.created_at }
+    }
+}
+
+#[derive(Deserialize)]
 struct RevRow {
     rev: u64,
 }
@@ -205,7 +226,7 @@ struct RevRow {
 const USER_COLS: &str = "id, handle, created_at,
     COALESCE(NULLIF(device_limit, 0), (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'default_device_limit'), 5) AS device_limit,
     device_limit AS device_limit_set, rev, purged_rev, recovery_hash, handle_changed_at, pw_salt, pw_hash";
-const DEVICE_COLS: &str = "id, user_id, name, platform, created_at, last_seen, access_hash, access_exp, refresh_hash, refresh_exp, approximate_location, ip_hash, hw_hash, app_version";
+const DEVICE_COLS: &str = "id, user_id, name, platform, created_at, last_seen, access_hash, access_exp, refresh_hash, refresh_exp, approximate_location, ip_hash, hw_hash, app_version, service";
 const ITEM_COLS: &str = "kind, key, value, updated_at, device_id, deleted, rev";
 
 #[async_trait(?Send)]
@@ -342,6 +363,9 @@ impl AccountStore for D1Store {
             self.stmt("DELETE FROM logins WHERE user_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM shares WHERE owner_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM profiles WHERE user_id = ?1", &[id.clone()])?,
+            self.stmt("DELETE FROM playlist_members WHERE owner_id = ?1 OR member_id = ?1", &[id.clone()])?,
+            self.stmt("DELETE FROM playlist_invites WHERE owner_id = ?1 OR invitee_id = ?1", &[id.clone()])?,
+            self.stmt("DELETE FROM public_playlists WHERE owner_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM user_follows WHERE follower_id = ?1 OR followee_id = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM mcp_mailbox WHERE scope = 'profile_now' AND key = ?1", &[id.clone()])?,
             self.stmt("DELETE FROM mcp_mailbox WHERE scope IN (?1, ?2, ?3, ?4, ?5)", &[id.clone(), sess_scope, plugin_scope, plugin_blob_scope, playback_scope])?,
@@ -446,7 +470,7 @@ impl AccountStore for D1Store {
 
     async fn put_device(&self, d: &Device) -> StoreResult<()> {
         self.run(
-            &format!("INSERT OR REPLACE INTO devices ({DEVICE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+            &format!("INSERT OR REPLACE INTO devices ({DEVICE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
             &[
                 s(&d.id),
                 s(&d.user_id),
@@ -462,18 +486,21 @@ impl AccountStore for D1Store {
                 opt(&d.ip_hash),
                 opt(&d.hw_hash),
                 opt(&d.app_version),
+                s(&d.service),
             ],
         )
         .await
         .map(|_| ())
     }
 
-    async fn add_device(&self, d: &Device, limit: u8) -> StoreResult<bool> {
+    async fn add_device(&self, d: &Device, limit: Option<u8>) -> StoreResult<bool> {
         // One statement: the count and the insert cannot interleave with another sign-in.
+        // Only devices of the same service count; no limit is a limit nobody reaches.
+        let limit = limit.map_or(1_000_000, u64::from);
         self.run(
             &format!(
-                "INSERT INTO devices ({DEVICE_COLS}) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
-                 WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ?2) < ?15"
+                "INSERT INTO devices ({DEVICE_COLS}) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+                 WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ?2 AND service = ?15) < ?16"
             ),
             &[
                 s(&d.id),
@@ -490,7 +517,8 @@ impl AccountStore for D1Store {
                 opt(&d.ip_hash),
                 opt(&d.hw_hash),
                 opt(&d.app_version),
-                n(limit as u64),
+                s(&d.service),
+                n(limit),
             ],
         )
         .await
@@ -820,6 +848,161 @@ impl AccountStore for D1Store {
 
     async fn delete_share(&self, user_id: &str, id: &str) -> StoreResult<bool> {
         Ok(self.run("DELETE FROM shares WHERE id = ?1 AND owner_id = ?2", &[s(id), s(user_id)]).await? > 0)
+    }
+
+    async fn collab_members(&self, owner_id: &str, playlist_id: &str) -> StoreResult<Vec<(String, u64)>> {
+        #[derive(Deserialize)]
+        struct Row {
+            member_id: String,
+            added_at: u64,
+        }
+        Ok(self
+            .all::<Row>(
+                "SELECT member_id, added_at FROM playlist_members WHERE owner_id = ?1 AND playlist_id = ?2 ORDER BY added_at, member_id",
+                &[s(owner_id), s(playlist_id)],
+            )
+            .await?
+            .into_iter()
+            .map(|r| (r.member_id, r.added_at))
+            .collect())
+    }
+
+    async fn collab_add_member(&self, owner_id: &str, playlist_id: &str, member_id: &str, now: u64) -> StoreResult<()> {
+        self.run(
+            "INSERT OR IGNORE INTO playlist_members (owner_id, playlist_id, member_id, added_at)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1) AND EXISTS (SELECT 1 FROM users WHERE id = ?3)",
+            &[s(owner_id), s(playlist_id), s(member_id), n(now)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn collab_remove_member(&self, owner_id: &str, playlist_id: &str, member_id: &str) -> StoreResult<bool> {
+        Ok(self
+            .run("DELETE FROM playlist_members WHERE owner_id = ?1 AND playlist_id = ?2 AND member_id = ?3", &[s(owner_id), s(playlist_id), s(member_id)])
+            .await?
+            > 0)
+    }
+
+    async fn collab_memberships(&self, member_id: &str) -> StoreResult<Vec<(String, String)>> {
+        #[derive(Deserialize)]
+        struct Row {
+            owner_id: String,
+            playlist_id: String,
+        }
+        Ok(self
+            .all::<Row>("SELECT owner_id, playlist_id FROM playlist_members WHERE member_id = ?1 ORDER BY added_at LIMIT 500", &[s(member_id)])
+            .await?
+            .into_iter()
+            .map(|r| (r.owner_id, r.playlist_id))
+            .collect())
+    }
+
+    async fn collab_member_playlists(&self, owner_id: &str) -> StoreResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Row {
+            playlist_id: String,
+        }
+        Ok(self
+            .all::<Row>("SELECT DISTINCT playlist_id FROM playlist_members WHERE owner_id = ?1 ORDER BY playlist_id LIMIT 500", &[s(owner_id)])
+            .await?
+            .into_iter()
+            .map(|r| r.playlist_id)
+            .collect())
+    }
+
+    async fn put_invite(&self, i: &Invite) -> StoreResult<()> {
+        self.run(
+            "INSERT OR REPLACE INTO playlist_invites (code, owner_id, playlist_id, invitee_id, name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &[s(&i.code), s(&i.owner_id), s(&i.playlist_id), opt(&i.invitee_id), s(&i.name), n(i.created_at)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn invite(&self, code: &str) -> StoreResult<Option<Invite>> {
+        Ok(self
+            .first::<InviteRow>("SELECT code, owner_id, playlist_id, invitee_id, name, created_at FROM playlist_invites WHERE code = ?1", &[s(code)])
+            .await?
+            .map(Into::into))
+    }
+
+    async fn delete_invite(&self, code: &str) -> StoreResult<bool> {
+        Ok(self.run("DELETE FROM playlist_invites WHERE code = ?1", &[s(code)]).await? > 0)
+    }
+
+    async fn invites_of_owner(&self, owner_id: &str) -> StoreResult<Vec<Invite>> {
+        Ok(self
+            .all::<InviteRow>(
+                "SELECT code, owner_id, playlist_id, invitee_id, name, created_at FROM playlist_invites WHERE owner_id = ?1 ORDER BY created_at, code LIMIT 1000",
+                &[s(owner_id)],
+            )
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    async fn invites_for_invitee(&self, invitee_id: &str) -> StoreResult<Vec<Invite>> {
+        Ok(self
+            .all::<InviteRow>(
+                "SELECT code, owner_id, playlist_id, invitee_id, name, created_at FROM playlist_invites WHERE invitee_id = ?1 ORDER BY created_at DESC, code LIMIT 200",
+                &[s(invitee_id)],
+            )
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    async fn replace_public_playlists(&self, owner_id: &str, rows: &[PublicPlaylist]) -> StoreResult<()> {
+        let mut stmts = vec![self.stmt("DELETE FROM public_playlists WHERE owner_id = ?1", &[s(owner_id)])?];
+        for r in rows {
+            stmts.push(self.stmt(
+                "INSERT OR REPLACE INTO public_playlists (owner_id, playlist_id, name, name_lc, songs, cover, updated_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+                &[s(owner_id), s(&r.playlist_id), s(&r.name), s(&r.name.to_lowercase()), n(r.songs as u64), opt(&r.cover), n(r.updated_at)],
+            )?);
+        }
+        self.batch(stmts).await.map(|_| ())
+    }
+
+    async fn put_public_playlist(&self, r: &PublicPlaylist) -> StoreResult<()> {
+        self.run(
+            "INSERT OR REPLACE INTO public_playlists (owner_id, playlist_id, name, name_lc, songs, cover, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+            &[s(&r.owner_id), s(&r.playlist_id), s(&r.name), s(&r.name.to_lowercase()), n(r.songs as u64), opt(&r.cover), n(r.updated_at)],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn delete_public_playlist(&self, owner_id: &str, playlist_id: &str) -> StoreResult<()> {
+        self.run("DELETE FROM public_playlists WHERE owner_id = ?1 AND playlist_id = ?2", &[s(owner_id), s(playlist_id)]).await.map(|_| ())
+    }
+
+    async fn search_public_playlists(&self, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
+        #[derive(Deserialize)]
+        struct Row {
+            owner_id: String,
+            playlist_id: String,
+            name: String,
+            songs: u32,
+            cover: Option<String>,
+            updated_at: u64,
+        }
+        let like = format!("%{}%", query_lc.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        Ok(self
+            .all::<Row>(
+                "SELECT p.owner_id, p.playlist_id, p.name, p.songs, p.cover, p.updated_at
+                 FROM public_playlists p JOIN profiles f ON f.user_id = p.owner_id AND f.public = 1
+                 WHERE p.name_lc LIKE ?1 ESCAPE '\\' ORDER BY p.updated_at DESC LIMIT ?2",
+                &[s(&like), n(limit as u64)],
+            )
+            .await?
+            .into_iter()
+            .map(|r| PublicPlaylist { owner_id: r.owner_id, playlist_id: r.playlist_id, name: r.name, songs: r.songs, cover: r.cover, updated_at: r.updated_at })
+            .collect())
     }
 
     async fn mcp_put(&self, scope: &str, key: &str, value: &str, expires: u64) -> StoreResult<()> {

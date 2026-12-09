@@ -758,7 +758,7 @@ function render(account, devices, storage, services, catalog, profile, mcpAccess
   $("delete-confirm").placeholder = "Type @" + handle + " to confirm";
   const limit = devices.device_limit || account.device_limit || 0;
   const count = (devices.devices || []).length;
-  $("meta").textContent = "Joined " + date(account.created_at) + " · " + (limit ? count + " of " + limit + " devices" : count + (count === 1 ? " device" : " devices"));
+  $("meta").textContent = "Joined " + date(account.created_at) + " · " + count + (count === 1 ? " device" : " devices");
 
   const avatar = $("avatar");
   avatar.textContent = (handle.charAt(0) || "G").toUpperCase();
@@ -790,20 +790,29 @@ function render(account, devices, storage, services, catalog, profile, mcpAccess
   const list = $("device-list");
   list.textContent = "";
   const rows = devices.devices || [];
-  $("device-count").textContent = rows.length + (limit ? " of " + limit : "");
-  $("go-devices").textContent = rows.length + (limit ? " of " + limit : "");
-  function deviceApp(name) {
-    const n = String(name || "").toLowerCase();
-    if (n.includes("glyph browser")) return "Browser";
-    if (n.includes("glyph id") || n.includes("glyph web")) return "Web";
-    return "Music";
+  // Music and Browser get the limit each; signing in here has none.
+  function deviceService(d) {
+    if (d.service) return d.service;
+    const n = String(d.name || "").toLowerCase();
+    if (n.startsWith("glyph browser")) return "browser";
+    if (n.startsWith("glyph id")) return "id";
+    return "music";
+  }
+  const perService = (s) => rows.filter((d) => deviceService(d) === s).length;
+  const usage = limit
+    ? "Music " + perService("music") + " of " + limit + " · Browser " + perService("browser") + " of " + limit
+    : String(rows.length);
+  $("device-count").textContent = usage;
+  $("go-devices").textContent = String(rows.length);
+  function deviceApp(d) {
+    return { music: "Music", browser: "Browser", id: "Glyph ID" }[deviceService(d)] || "Music";
   }
   for (const d of rows) {
     const row = el("div", "srow");
     const left = el("div", "l");
     const lab = el("span", "lab", d.name || "Device");
     left.append(lab);
-    const bits = [deviceApp(d.name), platformName(d.platform), "seen " + ago(d.last_seen)];
+    const bits = [deviceApp(d), platformName(d.platform), "seen " + ago(d.last_seen)];
     if (d.approximate_location) bits.push(d.approximate_location);
     left.append(el("span", "st", bits.join(" · ")));
     row.append(left);
@@ -1334,7 +1343,7 @@ async function pollPair(start) {
       return;
     }
     if (j.status === "device_limit") {
-      $("pair-status").textContent = "Your account is at its device limit. Remove a device in Glyph, then keep this page open.";
+      $("pair-status").textContent = "Your account is at its device limit for this app. Remove a device in Glyph, then keep this page open.";
     }
     if (j.status === "expired") {
       pairing = false;

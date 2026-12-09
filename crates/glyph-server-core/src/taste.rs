@@ -2575,7 +2575,7 @@ const THEME_POOL_MISS_TTL_S: u64 = HOUR;
 /// A user's personal theme mix stays this long (and only the same day).
 const THEME_MIX_TTL_S: u64 = 6 * HOUR;
 const THEME_POOL_MAX: usize = 80;
-const THEME_TAGGED_ARTISTS: usize = 24;
+const THEME_TAGGED_ARTISTS: usize = 80;
 
 /// The cached songs of one theme, with the genres of their artists.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2626,44 +2626,53 @@ fn deezer_genre_id(genre: &str) -> Option<u64> {
     })
 }
 
-/// Songs for `theme`, the same for every user: Deezer's chart of its genre,
-/// the top playlist named like it, and starter artists of the genre. Cached
-/// for everyone, so only the first search for a theme asks Deezer.
+/// Whether an artist with `tags` fits `theme`: `None` when its genres (or,
+/// for a mood theme, its moods) are not known.
+fn tags_fit_theme(theme: &MixTheme, tags: Option<&ArtistTags>) -> Option<bool> {
+    let at = tags?;
+    if !theme.genres.is_empty() {
+        if at.genres.is_empty() {
+            return None;
+        }
+        return Some(theme.genres.iter().any(|q| at.genres.iter().any(|g| genre_similarity(q, g) >= 0.65)));
+    }
+    if !theme.moods.is_empty() && !at.moods.is_empty() {
+        return Some(theme.moods.iter().any(|q| at.moods.iter().any(|m| mood_similarity(q, m) >= 0.7)));
+    }
+    None
+}
+
+/// Songs for `theme`, the same for every user: the top playlist named like
+/// it, starter artists of the genre and Deezer's chart of its genre. Songs
+/// whose artist is known to be of another genre are dropped; chart songs
+/// (Deezer's genre charts are mostly the general chart) stay only when their
+/// artist is known to fit. Cached for everyone, so only the first search for
+/// a theme asks Deezer.
 async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
-    let key = format!("tastetheme:v1:{}", theme.key());
+    let key = format!("tastetheme:v2:{}", theme.key());
     if let Some(hit) = cache::get_json::<ThemePool>(&*svc.cache, &key).await {
         return hit;
     }
     let timeout = svc.config.provider_timeout_ms.min(3_000);
-    let mut tracks: Vec<Track> = Vec::new();
+    // (song, from the chart)
+    let mut found: Vec<(Track, bool)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut add = |list: Vec<Track>, tracks: &mut Vec<Track>| {
+    let mut add = |list: Vec<Track>, chart: bool, found: &mut Vec<(Track, bool)>| {
         for t in list {
-            if tracks.len() < THEME_POOL_MAX && seen.insert(canonical_song_key(&t.title, &t.artist)) {
-                tracks.push(t);
+            if seen.insert(canonical_song_key(&t.title, &t.artist)) {
+                found.push((t, chart));
             }
         }
     };
 
-    // 1. The genre's chart.
-    if let Some(id) = theme.genres.iter().find_map(|g| deezer_genre_id(g)) {
-        let url = build_url(&format!("https://api.deezer.com/chart/{id}/tracks"), &[("limit", "40")]);
-        let chart: Vec<Track> = with_timeout(&*svc.rt, timeout, fetch_json::<DzTopTracksResp>(svc, HttpRequest::get(url)))
-            .await
-            .and_then(Result::ok)
-            .map(|r| r.data.into_iter().map(|t| deezer::to_candidate(t).track).collect())
-            .unwrap_or_default();
-        add(chart, &mut tracks);
-    }
-
-    // 2. The best playlist named like the theme ("Chill", "90s Hip-Hop").
+    // 1. The best playlist named like the theme ("Chill", "90s Hip-Hop").
     let name = theme.name();
     if !name.is_empty() {
         let url = build_url("https://api.deezer.com/search/playlist", &[("q", name.as_str()), ("limit", "5")]);
-        let found = with_timeout(&*svc.rt, timeout, fetch_json::<DzPlaylistSearchResp>(svc, HttpRequest::get(url)))
+        let hits = with_timeout(&*svc.rt, timeout, fetch_json::<DzPlaylistSearchResp>(svc, HttpRequest::get(url)))
             .await
             .and_then(Result::ok);
-        let pick = found.and_then(|r| r.data.into_iter().find(|p| p.nb_tracks.unwrap_or(0) >= 15).and_then(|p| p.id));
+        let pick = hits.and_then(|r| r.data.into_iter().find(|p| p.nb_tracks.unwrap_or(0) >= 15).and_then(|p| p.id));
         if let Some(id) = pick {
             let url = build_url(&format!("https://api.deezer.com/playlist/{id}/tracks"), &[("limit", "60")]);
             let list: Vec<Track> = with_timeout(&*svc.rt, timeout, fetch_json::<DzTopTracksResp>(svc, HttpRequest::get(url)))
@@ -2671,11 +2680,11 @@ async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
                 .and_then(Result::ok)
                 .map(|r| r.data.into_iter().map(|t| deezer::to_candidate(t).track).collect())
                 .unwrap_or_default();
-            add(list, &mut tracks);
+            add(list, false, &mut found);
         }
     }
 
-    // 3. Starter artists of the genre (their top songs are cached for a week).
+    // 2. Starter artists of the genre (their top songs are cached for a week).
     let starters: Vec<&str> = STARTER_ARTISTS
         .iter()
         .filter(|(_, g)| theme.genres.iter().any(|q| genre_similarity(q, g) >= 0.8))
@@ -2684,13 +2693,24 @@ async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
         .collect();
     for a in starters {
         let top = fetch_artist_top_tracks(svc, a, 8).await;
-        add(top, &mut tracks);
+        add(top, false, &mut found);
+    }
+
+    // 3. The genre's chart.
+    if let Some(id) = theme.genres.iter().find_map(|g| deezer_genre_id(g)) {
+        let url = build_url(&format!("https://api.deezer.com/chart/{id}/tracks"), &[("limit", "40")]);
+        let chart: Vec<Track> = with_timeout(&*svc.rt, timeout, fetch_json::<DzTopTracksResp>(svc, HttpRequest::get(url)))
+            .await
+            .and_then(Result::ok)
+            .map(|r| r.data.into_iter().map(|t| deezer::to_candidate(t).track).collect())
+            .unwrap_or_default();
+        add(chart, true, &mut found);
     }
 
     // Genres of the songs' artists (cache and built-ins only, no lookups).
     let mut artists: Vec<String> = Vec::new();
     let mut seen_a: HashSet<String> = HashSet::new();
-    for t in &tracks {
+    for (t, _) in &found {
         let a = primary_artist_display(&t.artist);
         if seen_a.insert(canonical_artist_key(&a)) {
             artists.push(a);
@@ -2701,6 +2721,17 @@ async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
     }
     let tagged = futures::future::join_all(artists.iter().map(|a| cached_or_builtin_tags(svc, a))).await;
     let artist_tags: Vec<ArtistTags> = tagged.into_iter().flatten().filter(|t| !t.genres.is_empty() || !t.moods.is_empty()).collect();
+    let by_artist: HashMap<String, &ArtistTags> = artist_tags.iter().map(|t| (canonical_artist_key(&t.artist), t)).collect();
+
+    let tracks: Vec<Track> = found
+        .into_iter()
+        .filter(|(t, chart)| {
+            let fit = tags_fit_theme(theme, by_artist.get(&canonical_artist_key(&primary_artist_display(&t.artist))).copied());
+            if *chart { fit == Some(true) } else { fit != Some(false) }
+        })
+        .map(|(t, _)| t)
+        .take(THEME_POOL_MAX)
+        .collect();
 
     let pool = ThemePool { tracks, artist_tags };
     let ttl = if pool.tracks.is_empty() { THEME_POOL_MISS_TTL_S } else { THEME_POOL_TTL_S };
@@ -2778,7 +2809,7 @@ pub async fn theme(svc: &Services, voter: Option<&str>, req: TasteThemeRequest) 
     let mix = match (&req.taste, voter) {
         (Some(taste), Some(v)) => {
             let mix_key = format!(
-                "tastetheme:mix:v1:{}:{}:{}:{}",
+                "tastetheme:mix:v2:{}:{}:{}:{}",
                 voter_hash(v),
                 theme.key(),
                 plain_words(&taste.date_key),
@@ -3124,7 +3155,9 @@ mod tests {
                 {"id":3,"title":"SICKO MODE","duration":312,"artist":{"name":"Travis Scott"},"album":{"title":"ASTROWORLD"}},
                 {"id":4,"title":"EARFQUAKE","duration":190,"artist":{"name":"Tyler, The Creator"},"album":{"title":"IGOR"}},
                 {"id":5,"title":"Feel Good Inc.","duration":221,"artist":{"name":"Gorillaz"},"album":{"title":"Demon Days"}},
-                {"id":6,"title":"Aruarian Dance","duration":200,"artist":{"name":"Nujabes"},"album":{"title":"Samurai Champloo"}}
+                {"id":6,"title":"Aruarian Dance","duration":200,"artist":{"name":"Nujabes"},"album":{"title":"Samurai Champloo"}},
+                {"id":7,"title":"Enter Sandman","duration":331,"artist":{"name":"Metallica"},"album":{"title":"Metallica"}},
+                {"id":8,"title":"Christmas Song","duration":200,"artist":{"name":"Some Unknown Singer"},"album":{"title":"Xmas"}}
             ]}"#,
         );
         h.http.on("api.deezer.com/search/playlist", 200, r#"{"data":[]}"#);
@@ -3132,7 +3165,9 @@ mod tests {
 
         let theme = MixTheme::from_query("hip hop").unwrap();
         let shared = block_on(theme_req(&h, None, &theme, None)).unwrap();
+        // Chart songs of another genre (Metallica) or of an unknown artist are dropped.
         assert_eq!(shared.tracks.len(), 6);
+        assert!(!shared.tracks.iter().any(|t| t.artist == "Metallica" || t.artist == "Some Unknown Singer"));
         assert!(shared.mix.is_none());
         assert!(shared.artist_tags.iter().any(|t| t.genres.iter().any(|g| g == "Hip-Hop")));
 

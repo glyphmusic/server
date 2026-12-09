@@ -666,6 +666,40 @@ pub fn jam_page(code: &str, host: Option<&str>, l: Lang) -> Response {
     localized(crate::site::html_response_csp(200, html, "no-store", PLAYER_CSP, false), l)
 }
 
+/// `/i/<code>`: an invite to a shared playlist. It opens the app on the
+/// invite (`glyph://invite/<code>`); without the app it offers the download.
+/// `found` = (playlist name, owner handle); `None`: the invite is gone.
+pub fn invite_page(code: &str, found: Option<(&str, &str)>, l: Lang) -> Response {
+    let de = l == Lang::De;
+    let Some((name, owner)) = found else {
+        let (title, sub) = if de {
+            ("Einladung ungültig", "Diese Einladung gibt es nicht mehr, oder der Link stimmt nicht.")
+        } else {
+            ("Invite not valid", "This invite is gone, or the link is wrong.")
+        };
+        let html = state_html(l, &State { status: 404, tag: None, icon: "users", title, sub, actions: &[("house", tr(l, "what"), "/")] });
+        return localized(crate::site::html_response_csp(404, html, "no-store", PLAYER_CSP, false), l);
+    };
+    let name = if name.trim().is_empty() { "Playlist" } else { name };
+    let (title, sub, open) = if de {
+        (format!("{name} von @{owner}"), format!("@{owner} lädt dich ein, gemeinsam an dieser Playlist zu arbeiten."), "In Glyph öffnen")
+    } else {
+        (format!("{name} by @{owner}"), format!("@{owner} invites you to add songs to this playlist together."), "Open in Glyph")
+    };
+    let app = format!("glyph://invite/{code}");
+    let html = state_html(
+        l,
+        &State { status: 200, tag: Some(if de { "Einladung" } else { "Invite" }), icon: "users", title: &title, sub: &sub, actions: &[("play", open, &app), ("download", tr(l, "download"), "/download")] },
+    );
+    // Straight into the app when it is installed (link previews stay put).
+    let html = html.replacen(
+        "</body>",
+        "<script>if(!/bot|crawler|spider|preview/i.test(navigator.userAgent))location.href=document.querySelector('.state-act a').href;</script></body>",
+        1,
+    );
+    localized(crate::site::html_response_csp(200, html, "no-store", PLAYER_CSP, false), l)
+}
+
 /// Sends people (not link-preview bots) on to the web player with the list
 /// open (`/web/p/<id>`), where they can listen, save it or open the app.
 /// Only when this server has the web player; else they stay on this page.

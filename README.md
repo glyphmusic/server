@@ -53,6 +53,10 @@ native server instead, use `glyph setup` and `glyph serve`. See
 | `POST /v1/share` | Signed in: `{code, name?, songs?, kind?}` -> `{id, url}` short playlist link |
 | `GET /v1/share/:id` | `{code, name, songs, kind, author}`; `DELETE` (owner) removes it |
 | `GET /p/:id` | Landing page of a short link; links are deleted with their account |
+| `GET /v1/playlists/search?q=` | Signed in: playlists shown on public profiles, `{playlists: [{owner, id, name, cover, songs}]}` |
+| `GET /v1/collab` | Signed in: shared playlists you joined, invites for you and your own shared playlist ids |
+| `GET /v1/collab/:handle/:id`, `POST .../edit`, `POST|DELETE .../invite`, `DELETE .../members/:member` | Shared playlists: read, add or remove songs, invite (link or by handle), remove or leave |
+| `GET|POST|DELETE /v1/collab/invites/:code` | Look at, accept or decline / revoke an invite; `GET /i/:code` is its page |
 | `GET /v1/services` | First-party Glyph services and the OAuth scopes this server supports |
 | `GET /v1/account/services` | Signed in: apps connected to the account; `DELETE /v1/account/services/{id}` revokes one |
 | `GET /oauth/userinfo` | Bearer token with the `identity` scope -> pairwise `sub`, `@handle`, picture |

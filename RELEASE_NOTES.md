@@ -1,7 +1,7 @@
-# Glyph server 0.14.4 - 2026-12-08
+# Glyph server 0.15.0 - 2026-12-09
 
-- **Glyph ID (`id.glyph.my`) and product subdomains (`music.glyph.my`)**: the account hub with devices, connected apps, passkeys and app data, OAuth 2.1 sign-in, and a product & service catalog. Glyph Browser stays hidden until its release (`SITE_BROWSER`).
-- **New website look**: the app's font and filled icons, new product pictures, and no more bracket labels.
-- **Faster artist pages and covers**, a per-account Companion block for admins, and a test copy (`debug.glyph.my`) that only Glyph test builds can use. No migration.
+- **Playlists made together**: invite people with a link (`/i/{code}`) or by handle, let them add and remove songs with a note of who added each one, remove members or leave, and list all shared playlists. Playlist search finds the playlists people show on their profile. Needs migrations `0027_playlist_collab.sql`.
+- **Device limits per service**: Glyph Music (desktop, phone, Glyph Web) and Glyph Browser each get the account's device limit on their own, and the Glyph ID page has none. Needs migration `0026_device_service.sql`.
+- **Theme mixes keep to their genre**, and old mixes are made again.
 
 See CHANGELOG.md for the complete changes.

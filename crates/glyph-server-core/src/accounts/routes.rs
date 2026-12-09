@@ -15,6 +15,9 @@ impl Accounts {
         if jam::owns(path) {
             return self.jam_route(svc, req, path).await;
         }
+        if collab::owns(path) {
+            return self.collab_route(svc, req, path).await;
+        }
         let m = req.method;
         if m == Method::Options {
             return Ok(Response { status: 204, headers: vec![("allow".into(), "GET, POST, PUT, PATCH, DELETE, OPTIONS".into())], body: Body::Bytes(vec![]) });
@@ -198,7 +201,7 @@ impl Accounts {
                     self.store.delete_login(&login.id).await.map_err(store_err)?;
                     return Ok(Response::json(200, &LoginPollResponse::Expired));
                 };
-                if self.store.devices(&user.id).await.map_err(store_err)?.len() >= user.device_limit as usize {
+                if self.service_full(&user, &login.device_name).await? {
                     return Ok(Response::json(200, &LoginPollResponse::DeviceLimit));
                 }
                 let session = self.new_device(&user, &login.device_name, &login.platform, now).await?;
@@ -216,11 +219,11 @@ impl Accounts {
                 login.user_id = Some(a.user.id.clone());
                 login.challenge = None;
                 self.store.put_login(&login).await.map_err(store_err)?;
-                let n = self.store.devices(&a.user.id).await.map_err(store_err)?.len();
+                let full = self.service_full(&a.user, &login.device_name).await?;
                 let pake = self.store.mcp_get(PAIR_SCOPE, &login.id, now).await.ok().flatten();
                 Ok(Response::json(
                     200,
-                    &ApproveResponse { device_name: login.device_name, platform: login.platform, device_limit_reached: n >= a.user.device_limit as usize, pake },
+                    &ApproveResponse { device_name: login.device_name, platform: login.platform, device_limit_reached: full, pake },
                 ))
             }
             ("/v1/account/login/devices", Method::Post) | ("/v1/account/login/remove_device", Method::Post) => {
@@ -505,7 +508,7 @@ impl Accounts {
                 let user = self.store.user_by_handle(&handle).await.map_err(store_err)?
                     .filter(|u| u.pw_hash.as_deref() == Some(key_hash(&key).as_str()))
                     .ok_or_else(failed)?;
-                if self.store.devices(&user.id).await.map_err(store_err)?.len() >= user.device_limit as usize {
+                if self.service_full(&user, &r.device_name).await? {
                     return Err(ApiErr::new(409, "device_limit", "remove a device first"));
                 }
                 let session = self.new_device(&user, &r.device_name, &r.platform, now).await?;
@@ -710,6 +713,8 @@ impl Accounts {
                 }
                 self.store.purge_tombstones(&a.user.id, now.saturating_sub(TOMBSTONE_TTL)).await.map_err(store_err)?;
                 let (accepted, rev) = self.store.push_items(&a.user.id, &items).await.map_err(store_err)?;
+                // The search shows readable shown playlists; a failure must not fail the push.
+                let _ = self.public_after_push(&a.user.id, &items, &accepted).await;
                 let lost: Vec<(String, String)> = items.iter().zip(&accepted).filter(|(_, ok)| !**ok).map(|(i, _)| (i.kind.clone(), i.key.clone())).collect();
                 let stale = if lost.is_empty() { vec![] } else { self.store.items(&a.user.id, &lost).await.map_err(store_err)? };
                 Ok(Response::json(

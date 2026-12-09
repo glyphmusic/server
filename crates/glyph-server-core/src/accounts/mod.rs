@@ -6,6 +6,7 @@
 //! behind [`Entropy`] (this crate has no RNG of its own). Hosts enable accounts
 //! with [`crate::Server::with_accounts`]; without it every route here is a 404.
 
+pub mod collab;
 pub mod favicon;
 pub mod jam;
 pub mod mcp;
@@ -60,7 +61,7 @@ pub const MAX_CACHED_COVER: usize = 2 * 1024 * 1024;
 const USER_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const RESERVED: &[&str] = &[
     "admin", "administrator", "glyph", "glyphmusic", "support", "help", "root", "system", "api", "www", "mod",
-    "moderator", "official", "staff", "security", "null", "undefined", "me", "account", "settings", "team",
+    "moderator", "official", "staff", "security", "null", "undefined", "me", "account", "settings", "team", "invites",
 ];
 
 /// Cryptographically secure random bytes from the host.
@@ -103,6 +104,8 @@ pub fn max_body_bytes(path: &str) -> Option<usize> {
         Some(n)
     } else if let Some(n) = jam::max_body_bytes(path) {
         Some(n)
+    } else if let Some(n) = collab::max_body_bytes(path) {
+        Some(n)
     } else if path.starts_with("/v1/sync/covers/") || path == "/v1/profile/avatar" {
         Some(MAX_OWN_COVER)
     } else if path.starts_with("/v1/sync/backgrounds/") {
@@ -119,6 +122,7 @@ pub fn owns(path: &str) -> bool {
     mcp::owns(path)
         || plugins::owns(path)
         || jam::owns(path)
+        || collab::owns(path)
         || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon", "/v1/services"]
             .iter()
             .any(|p| path == p.trim_end_matches('/') || path.starts_with(&format!("{}/", p.trim_end_matches('/'))))
@@ -167,6 +171,25 @@ fn clean_name(raw: &str) -> String {
     let s = s.trim();
     let s: String = s.chars().take(48).collect();
     if s.is_empty() { "Device".into() } else { s }
+}
+
+/// The service a device belongs to, from the name it signs in with: Glyph
+/// Browser, the Glyph ID page, or the music app (desktop, mobile, Glyph Web).
+pub fn device_service(name: &str) -> &'static str {
+    let n = name.trim().to_ascii_lowercase();
+    if n.starts_with("glyph browser") {
+        "browser"
+    } else if n.starts_with("glyph id") {
+        "id"
+    } else {
+        "music"
+    }
+}
+
+/// Device limit for one service: the ID page has none, every other service
+/// gets the account's limit on its own.
+fn service_limit(user: &User, service: &str) -> Option<u8> {
+    (service != "id").then_some(user.device_limit)
 }
 
 fn clean_platform(raw: &str) -> String {
@@ -314,6 +337,7 @@ fn wire_device(d: &Device, current: &str) -> glyph_protocol::Device {
         created_at: d.created_at,
         last_seen: d.last_seen,
         current: d.id == current,
+        service: d.service.clone(),
     }
 }
 
@@ -613,11 +637,21 @@ impl Accounts {
             ip_hash: None,
             hw_hash: None,
             app_version: None,
+            service: device_service(name).into(),
         };
-        if !self.store.add_device(&device, user.device_limit).await.map_err(store_err)? {
+        if !self.store.add_device(&device, service_limit(user, &device.service)).await.map_err(store_err)? {
             return Err(ApiErr::new(409, "device_limit", "remove a device first"));
         }
         Ok(Session { access_token: access, refresh_token: refresh, access_expires_in_s: ACCESS_TTL / SEC, device_id: device.id, account: account_of(user) })
+    }
+
+    /// `true` when a new device named `device_name` would not fit: its
+    /// service already has as many devices as the limit allows.
+    async fn service_full(&self, user: &User, device_name: &str) -> Result<bool, ApiErr> {
+        let service = device_service(device_name);
+        let Some(limit) = service_limit(user, service) else { return Ok(false) };
+        let n = self.store.devices(&user.id).await.map_err(store_err)?.iter().filter(|d| d.service == service).count();
+        Ok(n >= limit as usize)
     }
 
     pub async fn handle(&self, svc: &Arc<Services>, req: Request) -> Response {

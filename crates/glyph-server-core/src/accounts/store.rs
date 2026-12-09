@@ -73,6 +73,9 @@ pub struct Device {
     pub hw_hash: Option<String>,
     /// Last reported app version (e.g. `0.12.13`).
     pub app_version: Option<String>,
+    /// Which service signed in: `music`, `browser` or `id` (see
+    /// [`super::device_service`]). Set once at sign-in, so a rename keeps it.
+    pub service: String,
 }
 
 /// Counts for `glyph remote stats`.
@@ -141,6 +144,31 @@ pub struct Share {
     pub cover: Option<String>,
     /// `#rrggbb` accent of the theme the owner uses (card colour).
     pub color: Option<String>,
+}
+
+/// An invite to a collaborative playlist. `invitee_id` `None` is the open
+/// link (anyone signed in can use it); else it is for that one account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invite {
+    pub code: String,
+    pub owner_id: String,
+    pub playlist_id: String,
+    pub invitee_id: Option<String>,
+    /// Playlist name when the invite was made (shown while there is no readable copy).
+    pub name: String,
+    pub created_at: u64,
+}
+
+/// A playlist shown on a public profile (what the playlist search reads).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicPlaylist {
+    pub owner_id: String,
+    pub playlist_id: String,
+    pub name: String,
+    pub songs: u32,
+    /// sha256 of the cover.
+    pub cover: Option<String>,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -254,9 +282,10 @@ pub trait AccountStore: MaybeSendSync {
     async fn device_by_refresh(&self, hash: &str) -> StoreResult<Option<Device>>;
     /// Insert or replace by id.
     async fn put_device(&self, device: &Device) -> StoreResult<()>;
-    /// Insert a new device only while the user has fewer than `limit`
-    /// (atomic, so parallel sign-ins cannot pass the limit). `false`: full.
-    async fn add_device(&self, device: &Device, limit: u8) -> StoreResult<bool>;
+    /// Insert a new device only while the user has fewer than `limit` devices
+    /// of the same service (atomic, so parallel sign-ins cannot pass the
+    /// limit). `None`: no limit. `false`: full.
+    async fn add_device(&self, device: &Device, limit: Option<u8>) -> StoreResult<bool>;
     async fn touch_device(&self, id: &str, last_seen: u64, approximate_location: Option<&str>) -> StoreResult<()>;
     /// `false` when no such device belongs to the user.
     async fn delete_device(&self, user_id: &str, id: &str) -> StoreResult<bool>;
@@ -293,6 +322,65 @@ pub trait AccountStore: MaybeSendSync {
     async fn profile(&self, user_id: &str) -> StoreResult<Option<Profile>>;
     /// Insert or replace (`delete_user` removes it).
     async fn put_profile(&self, user_id: &str, profile: &Profile) -> StoreResult<()>;
+
+    // ---- Collaborative playlists (see `accounts::collab`).
+
+    /// Members of one playlist (without the owner) as `(member id, added_at)`, oldest first.
+    async fn collab_members(&self, _owner_id: &str, _playlist_id: &str) -> StoreResult<Vec<(String, u64)>> {
+        Ok(Vec::new())
+    }
+    async fn collab_add_member(&self, _owner_id: &str, _playlist_id: &str, _member_id: &str, _now: u64) -> StoreResult<()> {
+        Err(StoreError("collaborative playlists are not supported by this store".into()))
+    }
+    /// `false` when there was no such member.
+    async fn collab_remove_member(&self, _owner_id: &str, _playlist_id: &str, _member_id: &str) -> StoreResult<bool> {
+        Ok(false)
+    }
+    /// Playlists `member_id` is a member of, as `(owner id, playlist id)`.
+    async fn collab_memberships(&self, _member_id: &str) -> StoreResult<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+    /// Ids of `owner_id`'s playlists that have at least one member.
+    async fn collab_member_playlists(&self, _owner_id: &str) -> StoreResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Insert or replace an invite (by code).
+    async fn put_invite(&self, _invite: &Invite) -> StoreResult<()> {
+        Err(StoreError("collaborative playlists are not supported by this store".into()))
+    }
+    async fn invite(&self, _code: &str) -> StoreResult<Option<Invite>> {
+        Ok(None)
+    }
+    /// `false` when there was no such invite.
+    async fn delete_invite(&self, _code: &str) -> StoreResult<bool> {
+        Ok(false)
+    }
+    /// Every invite (links and direct ones) `owner_id` made, oldest first.
+    async fn invites_of_owner(&self, _owner_id: &str) -> StoreResult<Vec<Invite>> {
+        Ok(Vec::new())
+    }
+    /// Direct invites for `invitee_id`, newest first.
+    async fn invites_for_invitee(&self, _invitee_id: &str) -> StoreResult<Vec<Invite>> {
+        Ok(Vec::new())
+    }
+
+    // ---- Public playlist search (rows exist for playlists shown on a public profile).
+
+    /// Replaces all rows of `owner_id` with `rows`.
+    async fn replace_public_playlists(&self, _owner_id: &str, _rows: &[PublicPlaylist]) -> StoreResult<()> {
+        Ok(())
+    }
+    async fn put_public_playlist(&self, _row: &PublicPlaylist) -> StoreResult<()> {
+        Ok(())
+    }
+    async fn delete_public_playlist(&self, _owner_id: &str, _playlist_id: &str) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Rows whose lowercase name contains `query_lc` and whose owner has a
+    /// public profile, newest first.
+    async fn search_public_playlists(&self, _query_lc: &str, _limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
+        Ok(Vec::new())
+    }
 
     // ---- MCP relay mailbox: short-lived entries per scope (a user id or an
     // internal namespace). Expired entries read as absent.
@@ -448,6 +536,10 @@ struct Mem {
     items: BTreeMap<(String, String, String), Item>,
     shares: BTreeMap<String, Share>,
     profiles: BTreeMap<String, Profile>,
+    /// (owner, playlist, member) -> added_at.
+    members: BTreeMap<(String, String, String), u64>,
+    invites: BTreeMap<String, Invite>,
+    public_playlists: BTreeMap<(String, String), PublicPlaylist>,
     default_limit: Option<u8>,
     admins: Vec<String>,
     mailbox: BTreeMap<(String, String), (String, u64)>,
@@ -571,6 +663,9 @@ impl AccountStore for MemStore {
         m.logins.retain(|_, l| l.user_id.as_deref() != Some(user_id));
         m.shares.retain(|_, s| s.owner_id != user_id);
         m.profiles.remove(user_id);
+        m.members.retain(|(o, _, mem), _| o != user_id && mem != user_id);
+        m.invites.retain(|_, i| i.owner_id != user_id && i.invitee_id.as_deref() != Some(user_id));
+        m.public_playlists.retain(|(o, _), _| o != user_id);
         m.user_follows.retain(|(a, b), _| a != user_id && b != user_id);
         m.mailbox.remove(&(super::profile::NOW_SCOPE.to_string(), user_id.to_string()));
         let sess_scope = format!("mcp_sess:{user_id}");
@@ -630,10 +725,12 @@ impl AccountStore for MemStore {
         self.m.lock().unwrap().devices.insert(device.id.clone(), device.clone());
         Ok(())
     }
-    async fn add_device(&self, device: &Device, limit: u8) -> StoreResult<bool> {
+    async fn add_device(&self, device: &Device, limit: Option<u8>) -> StoreResult<bool> {
         let mut m = self.m.lock().unwrap();
-        if m.devices.values().filter(|d| d.user_id == device.user_id).count() >= limit as usize {
-            return Ok(false);
+        if let Some(limit) = limit {
+            if m.devices.values().filter(|d| d.user_id == device.user_id && d.service == device.service).count() >= limit as usize {
+                return Ok(false);
+            }
         }
         m.devices.insert(device.id.clone(), device.clone());
         Ok(true)
@@ -797,6 +894,94 @@ impl AccountStore for MemStore {
             m.profiles.insert(user_id.to_string(), profile.clone());
         }
         Ok(())
+    }
+
+    async fn collab_members(&self, owner_id: &str, playlist_id: &str) -> StoreResult<Vec<(String, u64)>> {
+        let m = self.m.lock().unwrap();
+        let mut v: Vec<(String, u64)> = m
+            .members
+            .iter()
+            .filter(|((o, p, _), _)| o == owner_id && p == playlist_id)
+            .map(|((_, _, mem), at)| (mem.clone(), *at))
+            .collect();
+        v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(v)
+    }
+    async fn collab_add_member(&self, owner_id: &str, playlist_id: &str, member_id: &str, now: u64) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        if m.users.contains_key(owner_id) && m.users.contains_key(member_id) {
+            m.members.entry((owner_id.into(), playlist_id.into(), member_id.into())).or_insert(now);
+        }
+        Ok(())
+    }
+    async fn collab_remove_member(&self, owner_id: &str, playlist_id: &str, member_id: &str) -> StoreResult<bool> {
+        Ok(self.m.lock().unwrap().members.remove(&(owner_id.into(), playlist_id.into(), member_id.into())).is_some())
+    }
+    async fn collab_memberships(&self, member_id: &str) -> StoreResult<Vec<(String, String)>> {
+        let m = self.m.lock().unwrap();
+        Ok(m.members.keys().filter(|(_, _, mem)| mem == member_id).map(|(o, p, _)| (o.clone(), p.clone())).collect())
+    }
+    async fn collab_member_playlists(&self, owner_id: &str) -> StoreResult<Vec<String>> {
+        let m = self.m.lock().unwrap();
+        let mut v: Vec<String> = m.members.keys().filter(|(o, _, _)| o == owner_id).map(|(_, p, _)| p.clone()).collect();
+        v.dedup();
+        Ok(v)
+    }
+    async fn put_invite(&self, invite: &Invite) -> StoreResult<()> {
+        self.m.lock().unwrap().invites.insert(invite.code.clone(), invite.clone());
+        Ok(())
+    }
+    async fn invite(&self, code: &str) -> StoreResult<Option<Invite>> {
+        Ok(self.m.lock().unwrap().invites.get(code).cloned())
+    }
+    async fn delete_invite(&self, code: &str) -> StoreResult<bool> {
+        Ok(self.m.lock().unwrap().invites.remove(code).is_some())
+    }
+    async fn invites_of_owner(&self, owner_id: &str) -> StoreResult<Vec<Invite>> {
+        let m = self.m.lock().unwrap();
+        let mut v: Vec<Invite> = m.invites.values().filter(|i| i.owner_id == owner_id).cloned().collect();
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.code.cmp(&b.code)));
+        Ok(v)
+    }
+    async fn invites_for_invitee(&self, invitee_id: &str) -> StoreResult<Vec<Invite>> {
+        let m = self.m.lock().unwrap();
+        let mut v: Vec<Invite> = m.invites.values().filter(|i| i.invitee_id.as_deref() == Some(invitee_id)).cloned().collect();
+        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.code.cmp(&b.code)));
+        Ok(v)
+    }
+
+    async fn replace_public_playlists(&self, owner_id: &str, rows: &[PublicPlaylist]) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        m.public_playlists.retain(|(o, _), _| o != owner_id);
+        if m.users.contains_key(owner_id) {
+            for r in rows {
+                m.public_playlists.insert((r.owner_id.clone(), r.playlist_id.clone()), r.clone());
+            }
+        }
+        Ok(())
+    }
+    async fn put_public_playlist(&self, row: &PublicPlaylist) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        if m.users.contains_key(&row.owner_id) {
+            m.public_playlists.insert((row.owner_id.clone(), row.playlist_id.clone()), row.clone());
+        }
+        Ok(())
+    }
+    async fn delete_public_playlist(&self, owner_id: &str, playlist_id: &str) -> StoreResult<()> {
+        self.m.lock().unwrap().public_playlists.remove(&(owner_id.to_string(), playlist_id.to_string()));
+        Ok(())
+    }
+    async fn search_public_playlists(&self, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
+        let m = self.m.lock().unwrap();
+        let mut v: Vec<PublicPlaylist> = m
+            .public_playlists
+            .values()
+            .filter(|r| r.name.to_lowercase().contains(query_lc) && m.profiles.get(&r.owner_id).is_some_and(|p| p.public))
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.owner_id.cmp(&b.owner_id)).then_with(|| a.playlist_id.cmp(&b.playlist_id)));
+        v.truncate(limit as usize);
+        Ok(v)
     }
 
     async fn mcp_put(&self, scope: &str, key: &str, value: &str, expires: u64) -> StoreResult<()> {

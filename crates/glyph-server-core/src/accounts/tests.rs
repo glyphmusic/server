@@ -542,13 +542,20 @@ fn pairing_code_and_device_limit() {
     let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
     assert_eq!(v["device_limit_reached"], true);
     assert_eq!(poll(&t, &l), LoginPollResponse::DeviceLimit);
+    // The limit is per service: Glyph Browser has its own 5, the ID page none.
+    for name in ["Glyph Browser (Windows)", "Glyph ID (Firefox)"] {
+        let b = start(&t, name);
+        let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": b.user_code}), Some(&s1.access_token));
+        assert_eq!(v["device_limit_reached"], false, "{name}");
+        assert!(matches!(poll(&t, &b), LoginPollResponse::Done { .. }), "{name}");
+    }
     // The client cannot raise its own limit.
     let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"device_limit": 10}), Some(&s1.access_token));
     assert_eq!((s, v["code"].as_str()), (403, Some("server_setting")));
     // Remove one device, then the waiting login completes.
     let (_, v) = call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&s1.access_token));
     let d: DevicesResponse = serde_json::from_value(v).unwrap();
-    let victim = d.devices.iter().find(|d| !d.current).unwrap().id.clone();
+    let victim = d.devices.iter().find(|d| !d.current && d.name.starts_with("Dev")).unwrap().id.clone();
     let (s, _) = call(&t, Method::Delete, &format!("/v1/devices/{victim}"), serde_json::Value::Null, Some(&s1.access_token));
     assert_eq!(s, 200);
     let LoginPollResponse::Done { session: s6 } = poll(&t, &l) else { panic!() };
@@ -2151,4 +2158,233 @@ fn profiles_show_follows_badges_and_the_song_playing_now() {
     // Unfollow.
     let (s, v) = call(&t, Method::Delete, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!((s, v["followers"].as_u64(), v["follows"].as_bool()), (200, Some(0), Some(false)));
+}
+
+fn collab_song(id: &str, title: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "source": "audius", "title": title, "artist": "Band"})
+}
+
+/// The owner's synced playlist value and its revision.
+fn synced_playlist(t: &T, token: &str, key: &str) -> (serde_json::Value, u64) {
+    let (s, v) = call(t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some(token));
+    assert_eq!(s, 200, "{v}");
+    let it = v["items"].as_array().unwrap().iter().find(|i| i["kind"] == "playlist" && i["key"] == key).expect("playlist item").clone();
+    (it["value"].clone(), it["rev"].as_u64().unwrap())
+}
+
+#[test]
+fn collab_invite_link_accept_edit_and_leave() {
+    let t = setup();
+    let (owner, _, _) = sign_up(&t, "cowner");
+    let (friend, _, _) = sign_up(&t, "cfriend");
+    let (stranger, _, _) = sign_up(&t, "cstranger");
+    let now = t.h.rt.now_ms();
+    let items = vec![item("playlist", "p1", Some(serde_json::json!({"name": "Road trip", "tracks": [collab_song("a1", "Alpha")], "public": true})), now)];
+    assert_eq!(call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items": items}), Some(&owner.access_token)).0, 200);
+    let (_, rev0) = synced_playlist(&t, &owner.access_token, "p1");
+
+    // Nobody but the owner sees it before they are in.
+    let (s, _) = call(&t, Method::Get, "/v1/collab/cowner/p1", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(s, 404);
+    // Only the owner makes the link; it is the same link every time.
+    let (s, v) = call(&t, Method::Post, "/v1/collab/cowner/p1/invite", serde_json::json!({}), Some(&owner.access_token));
+    assert_eq!(s, 200, "{v}");
+    let code = v["code"].as_str().unwrap().to_string();
+    assert!(code.len() >= 10);
+    assert_eq!(v["url"], format!("{ORIGIN}/i/{code}"));
+    let (_, again) = call(&t, Method::Post, "/v1/collab/cowner/p1/invite", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(again["code"], code.as_str());
+    let (_, own) = call(&t, Method::Get, "/v1/collab/cowner/p1", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!((own["role"].as_str(), own["link"].as_str().map(|l| l.ends_with(&code))), (Some("owner"), Some(true)));
+    let (_, profile) = call(&t, Method::Get, "/v1/profile", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(profile["collab"], serde_json::json!(["p1"]));
+
+    // The page needs no sign-in.
+    let page = block_on(t.s.handle(Request::new(Method::Get, &format!("/i/{code}"), vec![], vec![], None)));
+    assert_eq!(page.status, 200);
+    let html = String::from_utf8_lossy(page.bytes().unwrap()).to_string();
+    assert!(html.contains("Road trip") && html.contains("cowner") && html.contains(&format!("glyph://invite/{code}")));
+    let gone = block_on(t.s.handle(Request::new(Method::Get, "/i/nothingthere1", vec![], vec![], None)));
+    assert_eq!(gone.status, 404);
+
+    // Accept the link.
+    let (s, v) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!((s, v["name"].as_str(), v["songs"].as_u64(), v["direct"].as_bool()), (200, Some("Road trip"), Some(1), Some(false)));
+    let (s, v) = call(&t, Method::Post, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!((s, v["role"].as_str(), v["members"].as_u64()), (200, Some("member"), Some(1)), "{v}");
+    let (s, _) = call(&t, Method::Post, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(s, 400);
+    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!((list["playlists"].as_array().map(|a| a.len()), list["playlists"][0]["owner"]["handle"].as_str(), list["owned"].as_array().map(|a| a.len())), (Some(1), Some("cowner"), Some(0)));
+    // The link stays open for others.
+    let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&stranger.access_token));
+    assert_eq!(s, 200);
+
+    // A member adds a song: written into the owner's synced copy.
+    let friend_id = friend.account.id.clone();
+    let (s, v) = call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [collab_song("b1", "Beta")]}), Some(&friend.access_token));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["tracks"].as_array().map(|a| a.len()), v["role"].as_str()), (Some(2), Some("member")));
+    assert_eq!(v["added_by"]["audius:b1"], friend_id.as_str());
+    assert_eq!(v["people"].as_array().map(|a| a.len()), Some(2));
+    assert!(v["link"].is_null());
+    let (synced, rev1) = synced_playlist(&t, &owner.access_token, "p1");
+    assert!(rev1 > rev0);
+    assert_eq!(synced["track_added_by"]["audius:b1"], friend_id.as_str());
+    assert_eq!(synced["membership"]["audius:b1"]["present"], true);
+    assert_eq!(synced["membership"]["audius:b1"]["device"], format!("u:{friend_id}").as_str());
+    assert_eq!(synced["base"], serde_json::json!(["audius:a1"]));
+    assert_eq!(synced["public"], true);
+    assert!(synced["track_added_at"]["audius:b1"].as_u64().is_some());
+    // Adding the same song again changes nothing.
+    call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [collab_song("b1", "Beta")]}), Some(&friend.access_token));
+    assert_eq!(synced_playlist(&t, &owner.access_token, "p1").1, rev1);
+
+    // Removing it again.
+    let (s, v) = call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"remove": ["audius:b1"]}), Some(&friend.access_token));
+    assert_eq!((s, v["tracks"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
+    let (synced, _) = synced_playlist(&t, &owner.access_token, "p1");
+    assert_eq!(synced["membership"]["audius:b1"]["present"], false);
+    assert!(synced["track_added_by"].get("audius:b1").is_none());
+    assert_eq!(synced["base"], serde_json::json!(["audius:a1", "audius:b1"]));
+
+    // Not a member: not found. A member does not invite.
+    let (s, _) = call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [collab_song("c1", "Gamma")]}), Some(&stranger.access_token));
+    assert_eq!(s, 404);
+    let (s, _) = call(&t, Method::Post, "/v1/collab/cowner/p1/invite", serde_json::json!({}), Some(&friend.access_token));
+    assert_eq!(s, 403);
+    let (s, _) = call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [{"nope": 1}]}), Some(&friend.access_token));
+    assert_eq!(s, 400);
+
+    // Leaving; the link keeps the playlist shared until the owner revokes it.
+    let (s, _) = call(&t, Method::Delete, "/v1/collab/cowner/p1/members/cfriend", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(s, 200);
+    let (s, _) = call(&t, Method::Get, "/v1/collab/cowner/p1", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(s, 404);
+    let (_, profile) = call(&t, Method::Get, "/v1/profile", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(profile["collab"], serde_json::json!(["p1"]));
+    let (s, _) = call(&t, Method::Delete, "/v1/collab/cowner/p1/invite", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(s, 200);
+    let (_, profile) = call(&t, Method::Get, "/v1/profile", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(profile["collab"], serde_json::json!([]));
+    let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&stranger.access_token));
+    assert_eq!(s, 404);
+}
+
+#[test]
+fn collab_direct_invite_decline_accept_and_owner_removes_member() {
+    let t = setup();
+    let (owner, _, _) = sign_up(&t, "downer");
+    let (friend, _, _) = sign_up(&t, "dfriend");
+    let (other, _, _) = sign_up(&t, "dother");
+    let now = t.h.rt.now_ms();
+    // No readable copy yet: the invite carries the name.
+    let invite = |who: &str| call(&t, Method::Post, "/v1/collab/downer/p9/invite", serde_json::json!({"handle": who, "name": "Draft"}), Some(&owner.access_token));
+    assert_eq!(invite("nobody_here").0, 404);
+    assert_eq!(invite("downer").0, 400);
+    assert_eq!(invite("dfriend").0, 200);
+    assert_eq!(invite("dfriend").0, 200);
+    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(list["invites"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!((list["invites"][0]["direct"].as_bool(), list["invites"][0]["name"].as_str()), (Some(true), Some("Draft")));
+    let code = list["invites"][0]["code"].as_str().unwrap().to_string();
+    // Only the invitee sees it.
+    let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&other.access_token));
+    assert_eq!(s, 404);
+    let (s, _) = call(&t, Method::Delete, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&other.access_token));
+    assert_eq!(s, 404);
+    // Decline.
+    let (s, _) = call(&t, Method::Delete, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(s, 200);
+    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(list["invites"].as_array().map(|a| a.len()), Some(0));
+    // Invite again and accept: the invite is used up.
+    assert_eq!(invite("dfriend").0, 200);
+    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
+    let code = list["invites"][0]["code"].as_str().unwrap().to_string();
+    let (s, v) = call(&t, Method::Post, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!((s, v["name"].as_str(), v["role"].as_str()), (200, Some("Draft"), Some("member")), "{v}");
+    let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(s, 404);
+    assert_eq!(invite("dfriend").0, 400);
+
+    // Until the owner's device pushes the playlist plain, it is not ready.
+    let (s, v) = call(&t, Method::Get, "/v1/collab/downer/p9", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!((s, v["ready"].as_bool(), v["tracks"].as_array().map(|a| a.len())), (200, Some(false), Some(0)), "{v}");
+    let (s, v) = call(&t, Method::Post, "/v1/collab/downer/p9/edit", serde_json::json!({"add": [collab_song("a1", "Alpha")]}), Some(&friend.access_token));
+    assert_eq!((s, v["code"].as_str()), (409, Some("not_ready")), "{v}");
+    let items = vec![item("playlist", "p9", Some(serde_json::json!({"name": "Real name", "tracks": []})), now)];
+    call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items": items}), Some(&owner.access_token));
+    let (s, v) = call(&t, Method::Post, "/v1/collab/downer/p9/edit", serde_json::json!({"add": [collab_song("a1", "Alpha")]}), Some(&friend.access_token));
+    assert_eq!((s, v["ready"].as_bool(), v["name"].as_str()), (200, Some(true), Some("Real name")), "{v}");
+
+    // The member's limits: nobody removes somebody else but the owner.
+    let (s, _) = call(&t, Method::Delete, "/v1/collab/downer/p9/members/dother", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(s, 403);
+    let (s, _) = call(&t, Method::Delete, "/v1/collab/downer/p9/members/dfriend", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(s, 200);
+    let (s, _) = call(&t, Method::Delete, "/v1/collab/downer/p9/members/dfriend", serde_json::Value::Null, Some(&owner.access_token));
+    assert_eq!(s, 404);
+    let (s, _) = call(&t, Method::Get, "/v1/collab/downer/p9", serde_json::Value::Null, Some(&friend.access_token));
+    assert_eq!(s, 404);
+
+    // Deleting the account takes members and invites with it.
+    assert_eq!(invite("dother").0, 200);
+    call(&t, Method::Post, "/v1/collab/downer/p9/invite", serde_json::json!({"handle": "dfriend"}), Some(&owner.access_token));
+    let (s, _) = call(&t, Method::Delete, "/v1/account", serde_json::json!({"confirm_handle": "downer"}), Some(&owner.access_token));
+    assert_eq!(s, 200);
+    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&other.access_token));
+    assert_eq!((list["invites"].as_array().map(|a| a.len()), list["playlists"].as_array().map(|a| a.len())), (Some(0), Some(0)));
+}
+
+#[test]
+fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
+    let t = setup();
+    let (owner, _, _) = sign_up(&t, "sowner");
+    let (viewer, _, _) = sign_up(&t, "sviewer");
+    let now = t.h.rt.now_ms();
+    let shown = |name: &str, public: bool| {
+        let mut v = serde_json::json!({"name": name, "tracks": [collab_song("a1", "Alpha"), collab_song("b1", "Beta")]});
+        if public {
+            v["public"] = true.into();
+        }
+        v
+    };
+    let items = vec![
+        item("playlist", "p1", Some(shown("Summer Mix", true)), now),
+        item("playlist", "p2", Some(shown("Summer Hidden", true)), now),
+        item("playlist", "p3", Some(shown("Summer Plain", false)), now),
+    ];
+    assert_eq!(call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items": items}), Some(&owner.access_token)).0, 200);
+    let search = |q: &str| call(&t, Method::Get, &format!("/v1/playlists/search?q={q}"), serde_json::Value::Null, Some(&viewer.access_token));
+    let ids = |v: &serde_json::Value| -> Vec<String> { v["playlists"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect() };
+
+    assert_eq!(call(&t, Method::Get, "/v1/playlists/search?q=summer", serde_json::Value::Null, None).0, 401);
+    assert_eq!(search("").0, 400);
+    assert_eq!(search(&"a".repeat(101)).0, 400);
+    // Private profile: nothing.
+    assert!(ids(&search("summer").1).is_empty());
+    // Public, and only p1 and p3 shown: p3 has no readable copy, p2 is not shown.
+    let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "playlists": ["p1", "p3"]}), Some(&owner.access_token));
+    assert_eq!(s, 200);
+    let (s, v) = search("SUMMER");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(ids(&v), vec!["p1"]);
+    assert_eq!((v["playlists"][0]["owner"]["handle"].as_str(), v["playlists"][0]["name"].as_str(), v["playlists"][0]["songs"].as_u64()), (Some("sowner"), Some("Summer Mix"), Some(2)));
+    assert!(ids(&search("mix").1).contains(&"p1".to_string()));
+    assert!(ids(&search("winter").1).is_empty());
+
+    // A newer push of a shown playlist updates the row.
+    let (_, rev) = synced_playlist(&t, &owner.access_token, "p1");
+    let mut renamed = item("playlist", "p1", Some(shown("Winter Mix", true)), now + 10);
+    renamed["rev"] = rev.into();
+    call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items": [renamed]}), Some(&owner.access_token));
+    assert!(ids(&search("summer").1).is_empty());
+    assert_eq!(ids(&search("winter").1), vec!["p1"]);
+    // Showing p2 as well adds it.
+    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"playlists": ["p1", "p2"]}), Some(&owner.access_token));
+    assert_eq!(ids(&search("hidden").1), vec!["p2"]);
+    // Private again: gone from the search.
+    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": false}), Some(&owner.access_token));
+    assert!(ids(&search("winter").1).is_empty());
 }

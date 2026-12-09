@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 pub mod images;
 pub mod release;
+pub mod service;
 pub mod taste;
 pub mod trust;
 pub use taste::{
@@ -866,6 +867,10 @@ pub struct Device {
     /// The device making the request.
     #[serde(default)]
     pub current: bool,
+    /// Service the device signed in with: `music`, `browser` or `id`. The
+    /// device limit counts per service; `id` has none. Empty from older servers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service: String,
 }
 
 /// `GET /v1/devices`
@@ -919,6 +924,10 @@ pub struct ProfileSettings {
     /// Profile colour, `#rrggbb`.
     #[serde(default)]
     pub color: Option<String>,
+    /// Ids of my playlists that have collaborators or an open invite link
+    /// (kept readable for the server, like `playlists`). Older servers: empty.
+    #[serde(default)]
+    pub collab: Vec<String>,
 }
 
 /// A link on a profile: `kind` is `discord`, `website`, `github`, `x` or
@@ -1349,9 +1358,9 @@ pub mod mcp {
     /// Longest wait for the app's answer to one tool call (ms).
     pub const CALL_TIMEOUT_MS: u64 = 25_000;
     /// The docs' own MCP server; the app's `docs_search` / `docs_read` ask it.
-    pub const DOCS_MCP_URL: &str = "https://docs.glyph.my/mcp";
+    pub const DOCS_MCP_URL: &str = crate::glyph_origin!("docs", "/mcp");
     /// Public error-code MCP server (`errors.glyph.my/mcp`).
-    pub const ERRORS_MCP_URL: &str = "https://errors.glyph.my/mcp";
+    pub const ERRORS_MCP_URL: &str = crate::glyph_origin!("errors", "/mcp");
     /// How long one `pull` waits for a call before answering empty (ms).
     pub const PULL_WAIT_MS: u64 = 20_000;
 

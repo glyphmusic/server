@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.15.0 - 2026-12-09
+
+### Migrations
+
+- `0026_device_service.sql`: adds `devices.service` (`music`, `browser` or `id`), marks existing Glyph Browser and Glyph ID devices, and indexes the limit per service.
+- `0027_playlist_collab.sql`: adds `playlist_members`, `playlist_invites` and `public_playlists` for shared playlists and the playlist search.
+
+### Added
+
+- **Shared playlists**: the owner invites people with a link (`POST /v1/collab/{handle}/{id}/invite`, page `/i/{code}`) or by handle; they accept or decline (`/v1/collab/invites/{code}`), then add and remove songs (`POST /v1/collab/{handle}/{id}/edit`). Each song keeps who added it (`track_added_by`). The owner removes members, a member can leave (`DELETE /v1/collab/{handle}/{id}/members/{member}`), `GET /v1/collab` lists everything, and `GET /v1/profile` has a new `collab` list of the owner's shared playlists. A shared playlist stays readable on the server; all others stay end-to-end encrypted. Needs D1 migration `0027_playlist_collab.sql`. The handle `invites` can no longer be taken.
+- **Playlist search (`GET /v1/playlists/search?q=`)**: finds the playlists people show on their public profile. Needs D1 migration `0027_playlist_collab.sql`.
+
+### Changed
+
+- **Device limit per service**: Glyph Music (desktop, phone, Glyph Web) and Glyph Browser each get the account's device limit (default 5) on their own; signing in on the Glyph ID page has no limit. Each device keeps the service it signed in with (`service` in `GET /v1/devices`), so renaming it does not move it. Needs D1 migration `0026_device_service.sql`.
+
+### Fixed
+
+- **Theme mixes (`/v1/taste/theme`) keep to their genre**: songs whose artist is known to be of another genre are dropped, and songs from Deezer's genre chart stay only when their artist is known to fit (that chart is mostly the general chart). The theme cache keys moved to `v2`, so old mixes are made again. No migration.
+
 ## 0.14.4 - 2026-12-08
 
 ### Added

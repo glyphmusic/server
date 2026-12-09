@@ -449,6 +449,7 @@ fn accounts_list_and_max_accounts_cap() {
         ip_hash: None,
         hw_hash: None,
         app_version: None,
+        service: "music".into(),
     }))
     .unwrap();
     block_on(store.push_items("u_2", &[Item {
@@ -595,6 +596,7 @@ fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
         ip_hash: None,
         hw_hash: None,
         app_version: None,
+        service: "music".into(),
     };
     for (id, handle) in [("u_1", "alice"), ("u_2", "bob"), ("u_3", "carol")] {
         assert!(block_on(store.create_user(&user(id, handle), None, 1)).unwrap());
@@ -739,6 +741,7 @@ fn admin_lists_profile_images_and_resets_avatar_and_banner() {
         ip_hash: None,
         hw_hash: None,
         app_version: None,
+        service: "music".into(),
     };
     for (id, h) in [("u_1", "alice"), ("u_2", "bob"), ("u_3", "carol")] {
         assert!(block_on(store.create_user(&mk_user(id, h), None, 1)).unwrap());
@@ -917,6 +920,7 @@ fn admin_jams_lists_active_rooms_and_omits_ended_ones() {
             ip_hash: None,
             hw_hash: None,
             app_version: None,
+            service: "music".into(),
         }))
         .unwrap();
     }

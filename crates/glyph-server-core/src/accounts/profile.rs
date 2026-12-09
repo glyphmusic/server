@@ -18,8 +18,8 @@
 //! - `GET /v1/profiles/{handle}`: [`PublicProfile`].
 //! - `PUT|DELETE /v1/profiles/{handle}/follow`: follow a person or stop.
 //! - `GET /v1/profiles/{handle}/playlists/{id}`: one shown playlist with its songs.
-//! - `GET /v1/profiles/{handle}/images/{sha256}`: picture, banner or a shown
-//!   playlist's cover.
+//! - `GET /v1/profiles/{handle}/images/{sha256}`: picture, banner, a shown
+//!   playlist's cover or the cover of a shared playlist (see `collab`).
 
 use super::store::{Profile, ProfileLink, User};
 use super::{hex, image, is_sha256_hex, json_body, method, store_err, to_webp, Accounts};
@@ -94,6 +94,10 @@ pub struct ProfileSettings {
     /// Profile colour, `#rrggbb`.
     #[serde(default)]
     pub color: Option<String>,
+    /// Ids of the playlists with members or an open invite link: their
+    /// devices keep these readable (see `accounts::collab`).
+    #[serde(default)]
+    pub collab: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -216,7 +220,7 @@ pub fn badges_of(user: &User, p: &Profile, admin: bool) -> Vec<String> {
     out
 }
 
-fn settings_of(p: &Profile) -> ProfileSettings {
+fn settings_of(p: &Profile, collab: Vec<String>) -> ProfileSettings {
     ProfileSettings {
         public: p.public,
         show_recent: p.show_recent,
@@ -229,6 +233,7 @@ fn settings_of(p: &Profile) -> ProfileSettings {
         banner: p.banner.clone(),
         links: p.links.clone(),
         color: p.color.clone(),
+        collab,
     }
 }
 
@@ -289,9 +294,13 @@ impl Accounts {
         let now = svc.rt.now_ms();
         let mut p = self.profile_of(&a.user.id).await?;
         match (path, m) {
-            ("/v1/profile", Method::Get) => Ok(Response::json(200, &settings_of(&p))),
+            ("/v1/profile", Method::Get) => {
+                let collab = self.collab_owned(&a.user.id).await?;
+                Ok(Response::json(200, &settings_of(&p, collab)))
+            }
             ("/v1/profile", Method::Patch) => {
                 let r: ProfilePatch = json_body(req, 16 * 1024)?;
+                let rebuild = r.public.is_some() || r.playlists.is_some();
                 if let Some(v) = r.public {
                     p.public = v;
                 }
@@ -353,7 +362,11 @@ impl Accounts {
                 }
                 p.updated_at = now;
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
-                Ok(Response::json(200, &settings_of(&p)))
+                if rebuild {
+                    self.public_rebuild(&a.user.id, &p).await?;
+                }
+                let collab = self.collab_owned(&a.user.id).await?;
+                Ok(Response::json(200, &settings_of(&p, collab)))
             }
             ("/v1/profile/now", Method::Put) => {
                 self.limit(svc, &format!("prof-now:{}", a.user.id), 60, 60).await?;
@@ -451,7 +464,8 @@ impl Accounts {
                 }
                 p.updated_at = now;
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
-                Ok(Response::json(200, &settings_of(&p)))
+                let collab = self.collab_owned(&a.user.id).await?;
+                Ok(Response::json(200, &settings_of(&p, collab)))
             }
             ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/now" | "/v1/profile/artists" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
             _ => Err(ApiErr::not_found("unknown endpoint")),
@@ -565,6 +579,8 @@ impl Accounts {
                 let key = if p.avatar.as_deref() == Some(sha) || p.banner.as_deref() == Some(sha) {
                     blob_key(&user.id, sha)
                 } else if open && self.shown_cover(&user, &p, sha).await? {
+                    format!("users/{}/covers/{sha}", user.id)
+                } else if self.collab_cover_access(&user, viewer, sha).await? {
                     format!("users/{}/covers/{sha}", user.id)
                 } else {
                     return Err(missing());
