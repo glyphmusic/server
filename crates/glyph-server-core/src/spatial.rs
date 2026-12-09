@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 const FOUND_TTL_S: u64 = 60 * DAY;
 const NONE_TTL_S: u64 = 21 * DAY;
 /// Checks (requests, not songs) per install or IP per hour.
-const REQUESTS_PER_HOUR: u32 = 60;
+const REQUESTS_PER_HOUR: u32 = 180;
 /// Most songs one request may ask about.
 pub const MAX_ITEMS: usize = 8;
 /// Real surround layouts start at 3; 16 is the most a container carries.
@@ -145,13 +145,31 @@ enum VideoProbe {
     Failed,
 }
 
-/// Channels of `video_id` when it has a multichannel stream.
+/// Cache key of one checked video (its channel count, 2 = stereo).
+fn video_key(video_id: &str) -> String {
+    format!("spatialvid:v1:{video_id}")
+}
+
+/// Channels of `video_id` when it has a multichannel stream. Each video's
+/// answer is kept on its own, so a song whose check ran out of time goes on
+/// where it stopped on the next request instead of starting over.
 async fn channels_of(svc: &Services, video_id: &str) -> VideoProbe {
-    match youtube::surround_channels(svc, video_id).await {
-        Ok(Some(channels)) => VideoProbe::Found(channels),
-        Ok(None) => VideoProbe::Stereo,
-        Err(_) => VideoProbe::Failed,
+    let key = video_key(video_id);
+    if let Some(channels) = cache::get_json::<u8>(&*svc.cache, &key).await {
+        return if channels > 2 { VideoProbe::Found(channels) } else { VideoProbe::Stereo };
     }
+    let probe = match youtube::surround_channels(svc, video_id).await {
+        Ok(Some(channels)) => VideoProbe::Found(channels.clamp(MIN_CHANNELS, MAX_CHANNELS)),
+        Ok(None) => VideoProbe::Stereo,
+        Err(_) => return VideoProbe::Failed,
+    };
+    let (channels, ttl) = match probe {
+        VideoProbe::Found(c) => (c, FOUND_TTL_S),
+        _ => (2, NONE_TTL_S),
+    };
+    cache::put_json(&*svc.cache, &key, &channels, ttl).await;
+    pause(svc).await;
+    probe
 }
 
 /// What one song's check found.
@@ -174,7 +192,6 @@ async fn probe(svc: &Services, item: &SpatialCheckItem, now: u64, deadline_ms: u
             return Probe::Failed;
         }
         let found = channels_of(svc, video.as_str()).await;
-        pause(svc).await;
         match found {
             VideoProbe::Found(channels) => {
                 return Probe::Found(SpatialHint { channels, video_id: video.clone(), alternative: false, checked: now });
@@ -205,7 +222,6 @@ async fn probe(svc: &Services, item: &SpatialCheckItem, now: u64, deadline_ms: u
         }
         let Some(id) = VideoId::parse(&cand.id) else { continue };
         let found = channels_of(svc, id.as_str()).await;
-        pause(svc).await;
         match found {
             VideoProbe::Found(channels) => {
                 return Probe::Found(SpatialHint { channels, video_id: id, alternative: true, checked: now });
@@ -241,7 +257,8 @@ pub async fn check(
     let started = svc.rt.now_ms();
     let deadline = started + BUDGET_MS;
     let mut facts = Vec::with_capacity(req.items.len());
-    for item in &req.items {
+    let mut pending = Vec::new();
+    for (i, item) in req.items.iter().enumerate() {
         let now = svc.rt.now_ms() / 1000;
         let key = song_key(&item.track);
         if let Some(key) = &key {
@@ -251,6 +268,7 @@ pub async fn check(
             }
         }
         if svc.rt.now_ms() >= deadline {
+            pending.push(i as u32);
             facts.push(None);
             continue;
         }
@@ -277,10 +295,13 @@ pub async fn check(
             }
             // A temporary failure (companion offline, no yt-dlp) is not an
             // answer; the next request tries again.
-            Probe::Failed => facts.push(None),
+            Probe::Failed => {
+                pending.push(i as u32);
+                facts.push(None);
+            }
         }
     }
-    Ok(SpatialCheckResponse { facts })
+    Ok(SpatialCheckResponse { facts, pending })
 }
 
 #[cfg(test)]
@@ -354,7 +375,9 @@ mod tests {
             let req = || SpatialCheckRequest {
                 items: vec![SpatialCheckItem { track: t.clone(), video: None }],
             };
-            assert!(check(&h.svc, "install", req()).await.unwrap().facts[0].is_none());
+            let got = check(&h.svc, "install", req()).await.unwrap();
+            assert!(got.facts[0].is_none());
+            assert_eq!(got.pending, vec![0], "an unfinished check is reported, not taken for stereo");
             assert!(cache::get_json::<Entry>(&*h.svc.cache, &song_key(&t).unwrap()).await.is_none());
         });
     }
@@ -380,6 +403,9 @@ mod tests {
             assert_eq!((fact.channels, fact.video_id.as_str(), fact.alternative), (6, "aaaaaaaaaaa", false));
             let kept: Entry = cache::get_json(&*h.svc.cache, &song_key(&t).unwrap()).await.unwrap();
             assert_eq!((kept.channels, kept.video_id.as_deref()), (6, Some("aaaaaaaaaaa")));
+            assert!(got.pending.is_empty());
+            // The video's own answer is kept too, so an unfinished song resumes.
+            assert_eq!(cache::get_json::<u8>(&*h.svc.cache, &video_key("aaaaaaaaaaa")).await, Some(6));
         });
     }
 }

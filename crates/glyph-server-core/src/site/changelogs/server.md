@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.2 - 2026-12-09
+
+### Fixed
+
+- `POST /v1/spatial/check` never finished a song: one video check takes several seconds, so a song ran out of time and started over on every request. Each checked video is now kept on its own, so the next request goes on where the last one stopped. Songs not finished yet are listed in the new `pending` field, so apps ask again. Up to 180 checks per hour per install.
+
 ## 0.15.1 - 2026-12-09
 
 ### Added
