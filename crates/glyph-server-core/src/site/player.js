@@ -216,7 +216,7 @@ function glyphPlayer(base, count) {
     };
     const svg = (p) => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
     item(svg('<path fill="currentColor" d="M9.14 5.79L17.36 10.71Q19.5 12 17.36 13.29L9.14 18.21Q7 19.5 7 17L7 7Q7 4.5 9.14 5.79Z"/>'), ds.menuPlay, () => playSong(+r.dataset.n));
-    item(svg('<rect fill="currentColor" stroke="none" x="8" y="8" width="13.5" height="13.5" rx="3"/><path stroke-width="2.2" d="M5.5 16H4.8a2.6 2.6 0 0 1-2.6-2.6V4.8a2.6 2.6 0 0 1 2.6-2.6h8.6a2.6 2.6 0 0 1 2.6 2.6v.7"/>'), ds.menuCopy, () => copy(r.dataset.title + " — " + r.dataset.artist, ds.copiedSong));
+    item(svg('<rect fill="currentColor" stroke="none" x="8" y="8" width="13.5" height="13.5" rx="3"/><path stroke-width="2.2" d="M5.5 16H4.8a2.6 2.6 0 0 1-2.6-2.6V4.8a2.6 2.6 0 0 1 2.6-2.6h8.6a2.6 2.6 0 0 1 2.6 2.6v.7"/>'), ds.menuCopy, () => copy(r.dataset.title + " - " + r.dataset.artist, ds.copiedSong));
     item(svg('<path d="M9 17H7a5 5 0 0 1 0-10h2"/><path d="M15 7h2a5 5 0 0 1 0 10h-2"/><path d="M8.5 12h7"/>'), ds.menuLink, () => copy(location.origin + base, ds.copied));
     document.body.append(m);
     const w = m.offsetWidth, h = m.offsetHeight;

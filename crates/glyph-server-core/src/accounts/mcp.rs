@@ -5,7 +5,7 @@
 //!   - Docs (`docs_search`, `docs_read`), plugin validation/sync (`check_own_plugin`,
 //!     `install_own_plugin`, `install_plugin`, `list_plugins`, `uninstall_plugin`,
 //!     `enable_plugin`), and device listing (`list_devices`) can be answered
-//!     directly on the server — working in milliseconds even when zero devices
+//!     directly on the server, working in milliseconds even when zero devices
 //!     are online (offline devices receive synced/targeted plugins automatically
 //!     as soon as they reconnect).
 //!   - Live playback/library/settings tool calls are queued in the user's mailbox;
@@ -1354,7 +1354,7 @@ impl Accounts {
                 &serde_json::json!({
                     "account_devices": devs,
                     "network_devices": [],
-                    "note": "No device is currently online. You can still install plugins to any registered device (or all devices) — the server will deliver them as soon as each device reconnects."
+                    "note": "No device is currently online. You can still install plugins to any registered device (or all devices). The server will deliver them as soon as each device reconnects."
                 }),
                 false,
             ))));

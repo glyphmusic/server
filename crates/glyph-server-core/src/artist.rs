@@ -404,7 +404,7 @@ pub async fn sync_follows(
     Ok(ArtistFollowsSyncResponse { count })
 }
 
-/// MD5 of empty input — Deezer serves its generic grey placeholder under this hash.
+/// MD5 of empty input: Deezer serves its generic grey placeholder under this hash.
 const DEEZER_EMPTY_HASH: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
 /// Extracts the 32-hex MD5 image hash from a Deezer CDN artist or cover URL.

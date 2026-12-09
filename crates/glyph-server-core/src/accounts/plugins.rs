@@ -13,7 +13,7 @@
 //! Also provides server-side MCP execution for `check_own_plugin`,
 //! `install_own_plugin`, `install_plugin`, `list_plugins`, `uninstall_plugin`,
 //! and `enable_plugin` so AI assistants can install plugins even when zero
-//! devices are currently online — online devices install immediately and offline
+//! devices are currently online: online devices install immediately and offline
 //! devices receive them as soon as they reconnect.
 
 use super::*;
@@ -696,7 +696,7 @@ impl Accounts {
         Ok((Some(resolved), all_devices))
     }
 
-    /// Server-side `check_own_plugin` (runs directly on the server — no online device needed).
+    /// Server-side `check_own_plugin` (runs directly on the server, no online device needed).
     pub(super) fn mcp_check_own_plugin(&self, args: &Value) -> Value {
         match parse_and_check_own_plugin(args) {
             Ok(p) => glyph_protocol::mcp::text_result(

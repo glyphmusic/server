@@ -182,7 +182,7 @@ fn tool_error(text: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": tagged }], "isError": true })
 }
 
-/// Lightweight docs metadata (commit + navigation only — 1 fetch, never loads all pages).
+/// Lightweight docs metadata (commit + navigation only, 1 fetch, never loads all pages).
 struct Meta {
     nav: Nav,
     origin: String,
@@ -204,7 +204,7 @@ async fn load_meta(svc: &Services, origin: String) -> Result<Meta, String> {
     Ok(Meta { nav, origin, rev, pinned })
 }
 
-/// Cached section index for `rev` — built once per docs commit and reused for
+/// Cached section index for `rev`, built once per docs commit and reused for
 /// instant (< 2ms) `search_docs` calls without re-fetching or re-parsing pages.
 async fn load_sections(svc: &Services, meta: &Meta) -> Result<Vec<Section>, String> {
     let cache_key = format!("docs:mcp_sections:v1:{}", meta.rev);

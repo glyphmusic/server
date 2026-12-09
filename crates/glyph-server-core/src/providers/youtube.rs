@@ -625,7 +625,7 @@ async fn native_search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
     let out = parse_native(&v);
     if out.is_empty() {
         // A valid YouTube search payload with 0 results (e.g. an unindexed ISRC)
-        // is a genuine miss — do not burn seconds spawning yt-dlp for it.
+        // is a genuine miss; do not burn seconds spawning yt-dlp for it.
         if v.get("contents").is_some() {
             return Ok(out);
         }

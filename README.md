@@ -74,7 +74,7 @@ again; clients replace it by (`source`, `id`).
 Resolver embed ids: YouTube = video id, SoundCloud = numeric track id. Audius/Jamendo/Archive
 return stream references; Deezer returns the official 30 s preview. With `proxy_audio`
 (on by default, always on Workers) every stream/preview reference points to
-`/v1/audio/...`: the server resolves the provider URL itself — yt-dlp for YouTube —
+`/v1/audio/...`: the server resolves the provider URL itself (yt-dlp for YouTube)
 and streams the bytes with byte-range support, so the app never sees a short-lived
 provider URL and can seek normally. SoundCloud keeps its official embed.
 Deezer preview signatures are refreshed from the track API on every resolve,

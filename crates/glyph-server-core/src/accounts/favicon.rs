@@ -178,7 +178,7 @@ impl Accounts {
         if let Some(v) = svc.cache.get(&key).await {
             return if v.is_empty() { Err(ApiErr::not_found("no icon")) } else { Ok(image(200, v, "image/webp", CACHE)) };
         }
-        // Own site (e.g. glyph.my): serve embedded icon directly — avoids Worker self-fetch failures.
+        // Own site (e.g. glyph.my): serve embedded icon directly; avoids Worker self-fetch failures.
         if self.is_own_host(svc, req, &host) {
             if let Some(v) = icon_webp(crate::site::ICON_PNG) {
                 svc.cache.put(&key, v.clone(), HIT_TTL_S).await;

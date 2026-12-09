@@ -10,7 +10,7 @@ operators should run the latest release.
 | --- | --- |
 | Latest release (`0.10.x`) / `main` | Yes |
 | Public instance (`api.glyph.my`, `glyph.my`, `docs.glyph.my`) | Yes |
-| Older releases | No — update to the latest release |
+| Older releases | No, update to the latest release |
 
 ## Reporting a vulnerability
 
@@ -20,7 +20,7 @@ or the contact in [glyph.my/.well-known/security.txt](https://glyph.my/.well-kno
 
 Do **not** open a public issue or pull request for a security problem, and do
 not run automated high-volume scans or denial-of-service tests against the
-public instance — reproduce on a local or self-hosted server where possible.
+public instance. Reproduce on a local or self-hosted server where possible.
 
 Please include:
 

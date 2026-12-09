@@ -31,7 +31,7 @@ impl Release {
 }
 
 /// Releases of one CHANGELOG.md: `## 1.2.3 - 2026-10-19` headings (`-` or
-/// `—`), an optional summary line, then `### Added`-style sections of `- `
+/// an em dash), an optional summary line, then `### Added`-style sections of `- `
 /// items; other text lines inside a section become items too.
 pub fn parse(repo: &'static str, url: &'static str, text: &str) -> Vec<Release> {
     let mut out: Vec<Release> = Vec::new();
@@ -39,7 +39,7 @@ pub fn parse(repo: &'static str, url: &'static str, text: &str) -> Vec<Release> 
     for line in text.lines() {
         let line = line.trim_end();
         if let Some(head) = line.strip_prefix("## ") {
-            let (version, date) = head.split_once(" - ").or_else(|| head.split_once(" — ")).unwrap_or((head, ""));
+            let (version, date) = head.split_once(" - ").or_else(|| head.split_once(" \u{2014} ")).unwrap_or((head, ""));
             let version = version.trim().trim_start_matches('v');
             open = !version.eq_ignore_ascii_case("unreleased") && !version.is_empty();
             if open {
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn parses_headings_sections_and_skips_unreleased() {
-        let text = "# Changelog\n\nIntro line.\n\n## Unreleased\n\n- secret\n\n## 0.3.0 - 2026-10-19\n\nA **big** one.\n\n### Added\n\n- Add `x` <b>.\n  continued\n\n### Fixed\n\n- **Bug** gone.\n\n## 0.2.3 — 2026-10-18\n\n- Older.\n";
+        let text = "# Changelog\n\nIntro line.\n\n## Unreleased\n\n- secret\n\n## 0.3.0 - 2026-10-19\n\nA **big** one.\n\n### Added\n\n- Add `x` <b>.\n  continued\n\n### Fixed\n\n- **Bug** gone.\n\n## 0.2.3 \u{2014} 2026-10-18\n\n- Older.\n";
         let r = parse("server", "https://github.com/glyphmusic/server", text);
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].version, "0.3.0");
