@@ -433,24 +433,18 @@ mod tests {
     }
 
     #[test]
-    fn systemd_system_unit() {
+    fn unit_and_plist_generation() {
         let u = systemd_unit(&spec(false));
         assert!(u.contains("ExecStart=\"/usr/local/bin/glyph-server\" --config \"/etc/glyph/server.toml\" serve"));
         assert!(u.contains("User=alice"));
         assert!(u.contains("WantedBy=multi-user.target"));
         assert!(u.contains("Restart=on-failure"));
         assert!(!u.contains("password") && !u.contains("api_key"));
-    }
 
-    #[test]
-    fn systemd_user_unit_has_no_user_line() {
-        let u = systemd_unit(&spec(true));
-        assert!(!u.contains("User="));
-        assert!(u.contains("WantedBy=default.target"));
-    }
+        let user_u = systemd_unit(&spec(true));
+        assert!(!user_u.contains("User="));
+        assert!(user_u.contains("WantedBy=default.target"));
 
-    #[test]
-    fn launchd_plist_is_escaped_and_keeps_alive() {
         let mut s = spec(true);
         s.config = PathBuf::from("/Users/a/A&B/server.toml");
         let p = launchd_plist(&s);
@@ -461,17 +455,14 @@ mod tests {
     }
 
     #[test]
-    fn permission_errors_get_actionable_hints() {
+    fn error_hints_and_missing_config() {
         let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let m = permission_hint(&e, "write /etc/x");
         assert!(m.contains("No permission to write /etc/x"));
         assert!(m.contains("sudo") || m.contains("administrator"));
         let other = std::io::Error::other("boom");
         assert!(permission_hint(&other, "x").starts_with("Could not x"));
-    }
 
-    #[test]
-    fn install_without_config_explains_what_to_do() {
         let err = super::spec(Path::new("definitely-not-here.toml"), &ServiceArgs::default()).unwrap_err();
         assert!(err.contains("glyph setup"));
     }

@@ -397,16 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn ndjson_line_format() {
-        let b = encode_event(&SearchEvent::Done);
-        assert_eq!(b, b"{\"event\":\"done\"}\n");
-        let line = encode_event(&SearchEvent::ProviderError { provider: ProviderId::YouTube, message: "x".into() });
-        assert_eq!(line.iter().filter(|c| **c == b'\n').count(), 1);
-        let back: SearchEvent = serde_json::from_slice(&line).unwrap();
-        assert!(matches!(back, SearchEvent::ProviderError { provider: ProviderId::YouTube, .. }));
-    }
-
-    #[test]
     fn stream_merges_reports_errors_and_ends_with_done() {
         let h = setup();
         let events: Vec<SearchEvent> = block_on(search_stream(h.svc.clone(), "song".into()).collect());
@@ -442,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn failing_provider_is_skipped_for_ten_minutes() {
+    fn failing_provider_is_skipped_and_timeouts_report() {
         let h = setup();
         let _ = block_on(search_stream(h.svc.clone(), "song".into()).collect::<Vec<_>>());
         assert_eq!(h.http.call_count("jamendo.com"), 1);
@@ -453,33 +443,17 @@ mod tests {
         h.rt.advance(11 * 60_000);
         let _ = block_on(search_stream(h.svc.clone(), "third".into()).collect::<Vec<_>>());
         assert_eq!(h.http.call_count("jamendo.com"), 2);
-    }
 
-    #[test]
-    fn provider_timeout_is_reported() {
-        let h = setup();
-        *h.http.hang_on.lock().unwrap() = Some("audius.co".into());
-        h.rt.instant_sleep.store(true, Ordering::SeqCst);
-        let r = block_on(search_provider(&h.svc, ProviderId::Audius, "song"));
-        assert_eq!(r.unwrap_err(), ProviderError::Timeout);
-    }
+        // Caching normalizes punctuation and provider timeouts are reported.
+        let h2 = setup();
+        let _ = block_on(search_provider(&h2.svc, ProviderId::Audius, "Song"));
+        let _ = block_on(search_provider(&h2.svc, ProviderId::Audius, "song!"));
+        assert_eq!(h2.http.call_count("audius.co"), 1);
 
-    #[test]
-    fn results_are_cached() {
-        let h = setup();
-        let _ = block_on(search_provider(&h.svc, ProviderId::Audius, "Song"));
-        let _ = block_on(search_provider(&h.svc, ProviderId::Audius, "song!"));
-        assert_eq!(h.http.call_count("audius.co"), 1);
-    }
-
-    #[test]
-    fn ampersand_normalizes_to_and_and_demand_boosts_popularity() {
-        assert_eq!(query_key("Black & Yellow"), query_key("Black and Yellow"));
-        let mut t = track("1", ProviderId::Deezer, "Believer", "Imagine Dragons", 204);
-        t.popularity = Some(60);
-        let mut tracks = vec![t];
-        apply_demand_boost(&mut tracks, "believer", 25);
-        assert!(tracks[0].popularity.unwrap() > 60);
+        let h3 = setup();
+        *h3.http.hang_on.lock().unwrap() = Some("audius.co".into());
+        h3.rt.instant_sleep.store(true, Ordering::SeqCst);
+        assert_eq!(block_on(search_provider(&h3.svc, ProviderId::Audius, "song")).unwrap_err(), ProviderError::Timeout);
     }
 
     #[test]

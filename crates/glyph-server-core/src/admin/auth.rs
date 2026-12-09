@@ -141,10 +141,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hash_and_verify() {
+    fn hash_verify_and_password_policy() {
         let h = cheap_hash("correct horse battery");
-        assert!(h.starts_with("$argon2id$"));
-        assert!(is_valid_hash(&h));
+        assert!(h.starts_with("$argon2id$") && is_valid_hash(&h));
         assert!(verify_password("correct horse battery", &h));
         assert!(!verify_password("correct horse batterx", &h));
         assert!(!verify_password("", &h));
@@ -153,17 +152,9 @@ mod tests {
         assert!(!is_valid_hash("not a hash"));
         assert!(!is_valid_hash("$argon2i$v=19$m=8,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNo"));
         assert!(hash_password("x", &[1; 4]).is_err());
-    }
 
-    #[test]
-    fn default_params_hash_roundtrip() {
-        let h = hash_password("a long enough password", &[9u8; 16]).unwrap();
-        assert!(h.contains("m=19456,t=2,p=1"));
-        assert!(verify_password("a long enough password", &h));
-    }
-
-    #[test]
-    fn password_policy() {
+        let def = hash_password("a long enough password", &[9u8; 16]).unwrap();
+        assert!(def.contains("m=19456,t=2,p=1") && verify_password("a long enough password", &def));
         assert!(password_problem("short").is_some());
         assert!(password_problem("long enough pw").is_none());
     }
@@ -174,31 +165,25 @@ mod tests {
         let t = issue(&key, 'a', "sid1", 1_000_000, ACCESS_TTL_S);
         let c = verify_token(&key, &t, 'a', 1_000_000 + 1000).unwrap();
         assert_eq!((c.sid.as_str(), c.k), ("sid1", 'a'));
-        // still valid just before expiry, expired at expiry
         assert!(verify_token(&key, &t, 'a', 1_000_000 + (ACCESS_TTL_S - 1) * 1000).is_ok());
         assert_eq!(verify_token(&key, &t, 'a', 1_000_000 + ACCESS_TTL_S * 1000), Err(TokenError::Expired));
     }
 
     #[test]
-    fn token_rejects_tampering_wrong_kind_and_other_keys() {
+    fn token_rejects_tampering_wrong_kind_other_keys_and_session_ids() {
         let key = token_key("hash-a");
         let other = token_key("hash-b");
         let t = issue(&key, 'a', "s", 0, 100);
         assert_eq!(verify_token(&other, &t, 'a', 0), Err(TokenError::BadSignature));
         assert_eq!(verify_token(&key, &t, 'r', 0), Err(TokenError::WrongKind));
-        // flip a payload character
         let mut bad = t.clone().into_bytes();
         bad[3] = if bad[3] == b'A' { b'B' } else { b'A' };
         assert_eq!(verify_token(&key, &String::from_utf8(bad).unwrap(), 'a', 0), Err(TokenError::BadSignature));
         assert_eq!(verify_token(&key, "garbage", 'a', 0), Err(TokenError::Malformed));
         assert_eq!(verify_token(&key, "a.b", 'a', 0), Err(TokenError::Malformed));
-        // refresh token cannot be used as access token
         let r = issue(&key, 'r', "s", 0, 100);
         assert_eq!(verify_token(&key, &r, 'a', 0), Err(TokenError::WrongKind));
-    }
 
-    #[test]
-    fn session_ids_differ() {
         let k = token_key("h");
         assert_ne!(session_id(&k, 1, "ip"), session_id(&k, 2, "ip"));
         assert_eq!(session_id(&k, 1, "ip").len(), 16);

@@ -282,19 +282,13 @@ mod tests {
 
             clear(Some(&acc), &h.svc, &track("Unfindable Song", "Some Artist")).await;
             assert!(!is_unavailable(Some(&acc), &h.svc, &t).await);
-        });
-    }
 
-    #[test]
-    fn mark_lookup_and_clear_cache_fallback() {
-        let h = harness(Default::default());
-        let t = track("Ghost Track", "Ghost Band");
-        block_on(async {
-            assert!(!is_unavailable(None, &h.svc, &t).await);
-            mark(None, &h.svc, &t, Some("no_source")).await;
-            assert!(is_unavailable(None, &h.svc, &t).await);
-            clear(None, &h.svc, &t).await;
-            assert!(!is_unavailable(None, &h.svc, &t).await);
+            let t2 = track("Ghost Track", "Ghost Band");
+            assert!(!is_unavailable(None, &h.svc, &t2).await);
+            mark(None, &h.svc, &t2, Some("no_source")).await;
+            assert!(is_unavailable(None, &h.svc, &t2).await);
+            clear(None, &h.svc, &t2).await;
+            assert!(!is_unavailable(None, &h.svc, &t2).await);
         });
     }
 }

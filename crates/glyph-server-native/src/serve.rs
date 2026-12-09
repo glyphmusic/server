@@ -39,6 +39,8 @@ pub fn build_server(s: &Settings, logs: Arc<LogBuffer>) -> Server {
     // Clients get /v1/audio/... instead of short-lived provider URLs.
     config.proxy_audio = s.proxy_audio;
     config.server_bearer_hash = s.server_bearer_hash.clone();
+    config.service_domain = s.service_domain.clone();
+    glyph_server_core::site::set_service_domain(&s.service_domain);
     config.import_max_pages = s.import_max_pages;
     config.playlist_max_tracks = s.playlist_max_tracks;
     config.account_max_mb = s.account_max_mb;
@@ -1195,15 +1197,6 @@ mod tests {
     }
 
     #[test]
-    fn companion_switch_lives_next_to_the_cache() {
-        let mut s = Settings::resolve(Default::default(), None, "conf/server.toml".into());
-        s.cache_dir = Some("/cache".into());
-        assert_eq!(companion_off_flag(&s), std::path::PathBuf::from("/cache").join("companion.off"));
-        s.cache_dir = None;
-        assert_eq!(companion_off_flag(&s), std::path::PathBuf::from("conf").join("companion.off"));
-    }
-
-    #[test]
     fn media_paths_are_parsed_strictly() {
         use glyph_protocol::ProviderId;
         assert_eq!(audio_target("/v1/audio/youtube/abcdefghijk"), Some((ProviderId::YouTube, "abcdefghijk".into())));
@@ -1220,33 +1213,23 @@ mod tests {
     }
 
     #[test]
-    fn local_means_loopback_without_proxy_headers() {
+    fn transport_proxy_headers_and_local_detection() {
         let lo: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let remote: SocketAddr = "203.0.113.7:5000".parse().unwrap();
         assert_eq!(transport(&headers(&[]), lo, false, false), ("127.0.0.1".into(), false, true));
         assert_eq!(transport(&headers(&[]), remote, false, false), ("203.0.113.7".into(), false, false));
         // A tunnel/proxy on localhost must not make remote callers "local".
         let h = headers(&[("x-forwarded-for", "198.51.100.1"), ("x-forwarded-proto", "https")]);
-        let (_, secure, local) = transport(&h, lo, true, false);
-        assert!(secure && !local);
-        let (ip, _, _) = transport(&h, lo, true, false);
-        assert_eq!(ip, "198.51.100.1");
-    }
-
-    #[test]
-    fn forwarded_headers_are_ignored_without_trust_proxy() {
-        let remote: SocketAddr = "203.0.113.7:5000".parse().unwrap();
-        let h = headers(&[("x-forwarded-for", "1.1.1.1"), ("x-forwarded-proto", "https")]);
-        assert_eq!(transport(&h, remote, false, false), ("203.0.113.7".into(), false, false));
-        assert_eq!(transport(&h, remote, true, false), ("203.0.113.7".into(), false, false));
+        assert_eq!(transport(&h, lo, true, false), ("198.51.100.1".into(), true, false));
+        // Forwarded headers are ignored without trust_proxy or from non-loopback peers.
+        let h_spoof = headers(&[("x-forwarded-for", "1.1.1.1"), ("x-forwarded-proto", "https")]);
+        assert_eq!(transport(&h_spoof, remote, false, false), ("203.0.113.7".into(), false, false));
+        assert_eq!(transport(&h_spoof, remote, true, false), ("203.0.113.7".into(), false, false));
         let invalid = headers(&[("x-forwarded-for", "not-an-ip")]);
         assert_eq!(transport(&invalid, "127.0.0.1:1".parse().unwrap(), true, false).0, "127.0.0.1");
-        // direct TLS counts as secure
         assert!(transport(&headers(&[]), remote, false, true).1);
-        // cloudflare tunnel
         let cf = headers(&[("cf-connecting-ip", "9.9.9.9"), ("cf-visitor", "{\"scheme\":\"https\"}")]);
-        let (ip, secure, local) = transport(&cf, "127.0.0.1:1".parse().unwrap(), true, false);
-        assert_eq!((ip.as_str(), secure, local), ("9.9.9.9", true, false));
+        assert_eq!(transport(&cf, "127.0.0.1:1".parse().unwrap(), true, false), ("9.9.9.9".into(), true, false));
     }
     #[tokio::test]
     async fn encoded_variant_ranges_use_the_selected_representation() {

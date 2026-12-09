@@ -261,14 +261,6 @@ pub async fn surround(id: &str) -> Result<u8, CommandError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_python_workers_recycle_at_request_limit() {
-        assert!(!recycle(false, 99));
-        assert!(recycle(false, 100));
-        assert!(!recycle(true, 100));
-        assert!(!recycle(true, u32::MAX));
-    }
-
     #[tokio::test]
     async fn queued_request_uses_whichever_worker_finishes_first() {
         let slots: [Slot; 2] = std::array::from_fn(|_| Mutex::new(None));

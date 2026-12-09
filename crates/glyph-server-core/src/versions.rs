@@ -314,16 +314,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_suffix_handles_common_variants() {
+    fn strip_suffix_and_classify_variants() {
         assert_eq!(strip_variant_suffix("pyro - slowed"), "pyro");
         assert_eq!(strip_variant_suffix("pyro - super slowed"), "pyro");
         assert_eq!(strip_variant_suffix("ФРУКТОВЫЙ 2.0 (Ultra Slowed)"), "ФРУКТОВЫЙ 2.0");
         assert_eq!(strip_variant_suffix("Song (Sped Up)"), "Song");
         assert_eq!(strip_variant_suffix("Normal Song"), "Normal Song");
-    }
-
-    #[test]
-    fn classify_detects_all_tiers() {
         assert_eq!(classify_variant("pyro - slowed").map(|x| (x.0, x.1)), Some(("slowed", "Slowed")));
         assert_eq!(classify_variant("pyro - super slowed").map(|x| (x.0, x.1)), Some(("slowed", "Super Slowed")));
         assert_eq!(classify_variant("pyro (Ultra Slowed)").map(|x| (x.0, x.1)), Some(("slowed", "Ultra Slowed")));

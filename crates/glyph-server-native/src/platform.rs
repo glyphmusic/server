@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_ttl_and_disk_roundtrip() {
+    async fn disk_cache_ttl_and_lru_eviction() {
         let dir = tempfile::tempdir().unwrap();
         let c = LruDiskCache::new(100, Some(dir.path().to_path_buf()));
         c.put("short", b"a".to_vec(), 1).await;
@@ -431,15 +431,12 @@ mod tests {
         let c2 = LruDiskCache::new(100, Some(dir.path().to_path_buf()));
         assert_eq!(c2.get("long").await, Some(b"b".to_vec()));
         assert_eq!(c2.get("short").await, None);
-    }
 
-    #[tokio::test]
-    async fn lru_evicts() {
-        let c = LruDiskCache::new(16, None);
+        let mem = LruDiskCache::new(16, None);
         for i in 0..40 {
-            c.put(&format!("k{i}"), vec![1], 100).await;
+            mem.put(&format!("k{i}"), vec![1], 100).await;
         }
-        assert_eq!(c.get("k0").await, None);
-        assert!(c.get("k39").await.is_some());
+        assert_eq!(mem.get("k0").await, None);
+        assert!(mem.get("k39").await.is_some());
     }
 }

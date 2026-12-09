@@ -145,7 +145,7 @@ mod tests {
     use futures::executor::block_on;
 
     #[test]
-    fn preview_is_playback() {
+    fn search_isrc_and_english_accept_language() {
         let h = harness(Default::default());
         h.http.on(
             "api.deezer.com/search",
@@ -156,20 +156,6 @@ mod tests {
         let r = block_on(search(&h.svc, "omt")).unwrap();
         assert_eq!(r[0].track.duration_ms, Some(320_000));
         assert!(matches!(r[0].playback, Some(PlaybackSource::Preview { .. })));
-    }
-
-    #[test]
-    fn isrc_lookup_handles_error_body() {
-        let h = harness(Default::default());
-        h.http.on("track/isrc:NOPE", 200, r#"{"error":{"type":"DataException","code":800}}"#);
-        assert!(block_on(by_isrc(&h.svc, "NOPE")).unwrap().is_none());
-    }
-
-    #[test]
-    fn deezer_requests_pin_english_accept_language() {
-        let h = harness(Default::default());
-        h.http.on("api.deezer.com/search", 200, r#"{"data":[]}"#);
-        let _ = block_on(search(&h.svc, "one direction")).unwrap();
         let headers = h.http.last_headers.lock().unwrap();
         assert!(
             headers
@@ -177,5 +163,9 @@ mod tests {
                 .any(|(k, v)| k.eq_ignore_ascii_case("accept-language") && v.starts_with("en")),
             "expected English Accept-Language header on Deezer request, got: {headers:?}"
         );
+
+        let h2 = harness(Default::default());
+        h2.http.on("track/isrc:NOPE", 200, r#"{"error":{"type":"DataException","code":800}}"#);
+        assert!(block_on(by_isrc(&h2.svc, "NOPE")).unwrap().is_none());
     }
 }

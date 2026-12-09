@@ -164,6 +164,9 @@ pub struct Config {
     /// Origin of short playlist links (`https://glyph.my` -> `https://glyph.my/p/<id>`).
     /// `None` = links point at the host the request came in on.
     pub share_origin: Option<String>,
+    /// Service domain for site links, docs, error directory and product hosts
+    /// (`""` = `glyph.my`, `GLYPH_SERVICE_DOMAIN` / `SERVICE_DOMAIN`).
+    pub service_domain: String,
     /// Oldest app version that still works with this server (`"0.13.0"`),
     /// set after a change that breaks older apps. Those apps are told to
     /// update (`/v1/health`) and their other API calls get 426. `None` =
@@ -203,6 +206,7 @@ impl Config {
             audius_app_name: "glyph".to_string(),
             admin_password_hash: None,
             share_origin: None,
+            service_domain: String::new(),
             min_app_version: None,
             stable_app_version: None,
             latest_app_version: None,
@@ -245,18 +249,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn masking_shows_at_most_last_four() {
+    fn masking_and_secrets_get_set() {
         assert_eq!(mask_secret("AIzaSyD-abcdefghijklmnop1234"), "****1234");
         assert_eq!(mask_secret("short"), "****");
         assert_eq!(mask_secret("elevenchars"), "****");
         assert_eq!(mask_secret("twelve_chars"), "****hars");
         assert_eq!(mask_secret(""), "****");
-        // never longer than 8 chars, regardless of input
         assert!(mask_secret(&"x".repeat(500)).len() == 8);
-    }
 
-    #[test]
-    fn secrets_get_set_by_name() {
         let mut s = Secrets::default();
         assert!(s.set("youtube_api_key", Some("  k  ".into())));
         assert_eq!(s.get("youtube_api_key"), Some("k"));

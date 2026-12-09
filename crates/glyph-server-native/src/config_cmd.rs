@@ -43,6 +43,7 @@ const fn opt(key: &'static str, kind: Kind, env: Option<&'static str>, default: 
 const OPTS: &[Opt] = &[
     opt("bind", Kind::Text, Some("GLYPH_BIND"), "0.0.0.0:8787 (443 with tls)", "address and port to listen on"),
     opt("public_url", Kind::Text, Some("GLYPH_PUBLIC_URL"), "-", "URL clients use, e.g. https://glyph.example.com"),
+    opt("service_domain", Kind::Text, Some("GLYPH_SERVICE_DOMAIN"), "glyph.my", "service domain for links, docs and product hosts"),
     opt("cache_dir", Kind::Text, Some("GLYPH_CACHE_DIR"), "in memory", "directory for the response cache"),
     opt("cache_entries", Kind::Int, Some("GLYPH_CACHE_ENTRIES"), "10000", "cached responses kept"),
     opt("trust_proxy", Kind::Bool, Some("GLYPH_TRUST_PROXY"), "false", "read client IPs from X-Forwarded-For (behind a reverse proxy)"),
@@ -99,6 +100,18 @@ fn parse(opt: &Opt, raw: &str) -> Result<toml::Value, String> {
             match opt.key {
                 "bind" if raw.parse::<std::net::SocketAddr>().is_err() => Err("bind: use address:port, e.g. 0.0.0.0:8787".into()),
                 "public_url" if !(raw.starts_with("https://") || raw.starts_with("http://")) => Err("public_url: start with https://".into()),
+                "service_domain" => {
+                    let s = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")).unwrap_or(raw).trim_end_matches('/').to_ascii_lowercase();
+                    let ok = !s.is_empty()
+                        && s.len() <= 253
+                        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+                        && !s.starts_with(['.', '-', ':']);
+                    if !ok {
+                        Err("service_domain: use a domain like example.org".into())
+                    } else {
+                        Ok(s.into())
+                    }
+                }
                 "tls.email" if !raw.contains('@') => Err("tls.email: not an e-mail address".into()),
                 "update_repo" if raw.split('/').count() != 2 => Err("update_repo: use owner/name".into()),
                 _ => Ok(raw.trim_end_matches('/').to_string().into()),
@@ -267,18 +280,17 @@ mod tests {
         let cfg = settings::load_file(&path, true).unwrap();
         assert!(cfg.tls.domain.is_none());
         assert_eq!(cfg.rate_limit_per_min, Some(120));
-    }
 
-    #[test]
-    fn rejects_unknown_keys_and_bad_values() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("server.toml");
-        assert!(change(&path, "nope", Some("1")).is_err());
-        assert!(change(&path, "trust_proxy", Some("maybe")).is_err());
-        assert!(change(&path, "cache_entries", Some("-3")).is_err());
-        assert!(change(&path, "bind", Some("localhost")).is_err());
-        assert!(change(&path, "public_url", Some("glyph.example.com")).is_err());
-        assert!(!path.exists(), "nothing is written for invalid input");
+        let bad_path = dir.path().join("bad.toml");
+        assert!(change(&bad_path, "nope", Some("1")).is_err());
+        assert!(change(&bad_path, "trust_proxy", Some("maybe")).is_err());
+        assert!(change(&bad_path, "cache_entries", Some("-3")).is_err());
+        assert!(change(&bad_path, "bind", Some("localhost")).is_err());
+        assert!(change(&bad_path, "public_url", Some("glyph.example.com")).is_err());
+        assert!(change(&bad_path, "service_domain", Some("evil.com/path")).is_err());
+        assert!(!bad_path.exists(), "nothing is written for invalid input");
+        change(&bad_path, "service_domain", Some("https://Music.Example.org/")).unwrap();
+        assert_eq!(get(&bad_path, "service_domain").unwrap(), "music.example.org");
     }
 
     #[test]

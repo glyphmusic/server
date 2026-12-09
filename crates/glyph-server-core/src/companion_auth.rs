@@ -135,6 +135,10 @@ mod tests {
         assert_eq!(verify(TOKEN, "POST", "/internal/resolve", b"{}", |_| None, 1_000_000), Err(Refused::Missing));
         let bad = [(TIMESTAMP_HEADER, "1000000".to_string()), (SIGNATURE_HEADER, "zz".repeat(32))];
         assert_eq!(verify(TOKEN, "POST", "/internal/resolve", b"{}", |n: &str| lookup(&bad, n), 1_000_000), Err(Refused::BadSignature));
+        assert_eq!(role_of("/internal/update/apply"), Role::Admin);
+        assert_eq!(role_of("/internal/status"), Role::Admin);
+        assert_eq!(role_of("/internal/audio/abcdefghijk"), Role::Service);
+        assert_eq!(role_of("/internal/resolve"), Role::Service);
     }
 
     #[test]
@@ -145,13 +149,5 @@ mod tests {
         assert!(g.first_use("b", 1_000));
         // Entries older than twice the window are forgotten (and stale anyway).
         assert!(g.first_use("a", 3 * MAX_SKEW_MS));
-    }
-
-    #[test]
-    fn roles() {
-        assert_eq!(role_of("/internal/update/apply"), Role::Admin);
-        assert_eq!(role_of("/internal/status"), Role::Admin);
-        assert_eq!(role_of("/internal/audio/abcdefghijk"), Role::Service);
-        assert_eq!(role_of("/internal/resolve"), Role::Service);
     }
 }

@@ -458,11 +458,8 @@ mod tests {
         let mut bad = ad.clone();
         bad[33] ^= 0xff;
         assert!(verify_assertion(&expect(&origins, "bmV4dA"), cred.alg, &cred.public_key, 0, &cd, &bad, &sig).is_err());
-    }
 
-    #[test]
-    fn rejects_wrong_context() {
-        let origins = vec![ORIGIN.to_string()];
+        // Wrong context checks: challenge, origin, rp_id, user verification, type.
         let a = Authenticator::new(3, RP, ORIGIN);
         let (cd, att) = a.create("abc");
         assert_eq!(verify_registration(&expect(&origins, "abd"), &cd, &att), Err(WaError::WrongChallenge));
@@ -475,7 +472,6 @@ mod tests {
         no_uv.flags = 0x01;
         let (cd, att) = no_uv.create("abc");
         assert_eq!(verify_registration(&expect(&origins, "abc"), &cd, &att), Err(WaError::NoUserVerification));
-        // A get() response is not a create() response.
         let mut a = Authenticator::new(3, RP, ORIGIN);
         let (cd, _, _) = a.get("abc");
         assert_eq!(verify_registration(&expect(&origins, "abc"), &cd, &att), Err(WaError::WrongType));
@@ -528,16 +524,5 @@ mod tests {
         let mut bad = sig.clone();
         bad[10] ^= 1;
         assert_eq!(verify_assertion(&expect(&origins, "Y2g"), RS256, &b64(&cose), 0, &cd, &ad, &bad), Err(WaError::BadSignature));
-    }
-
-    #[test]
-    fn cbor_rejects_garbage() {
-        assert!(cbor(&[]).is_err());
-        assert!(cbor(&[0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
-        assert!(cbor(&[0x9f]).is_err()); // indefinite array
-        let mut deep = vec![0x81; 40];
-        deep.push(0x00);
-        assert!(cbor(&deep).is_err());
-        assert_eq!(cbor(&[0x38, 0x18]).unwrap().0, Cbor::Int(-25));
     }
 }

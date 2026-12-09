@@ -12,38 +12,62 @@ const ORIGIN: &str = "https://glyph.example";
 const RP: &str = "glyph.example";
 
 #[test]
-fn account_playback_requires_target_ack_and_retains_unacknowledged_delivery() {
-    let relay = Arc::new(RecPush::default());
-    let t = setup_with(Some(relay.clone()));
-    let (owner, _, _) = sign_up(&t, "ack_owner");
-    let (outsider, _, _) = sign_up(&t, "ack_other");
-    let login = start(&t, "Phone");
-    call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code":login.user_code}), Some(&owner.access_token));
-    let LoginPollResponse::Done { session: phone } = poll(&t, &login) else { panic!() };
-    let state = serde_json::json!({"track":null,"playing":false,"position_ms":0,"duration_ms":null,"volume":0.5,"available":true,"acknowledgements":true});
-    let poll_path = "/v1/devices/playback/poll";
-    call(&t, Method::Post, poll_path, state.clone(), Some(&phone.access_token));
-    let command = serde_json::json!({"target":phone.device_id,"command":{"action":"pause"}});
-    let (status, response) = call(&t, Method::Post, "/v1/devices/playback/command?confirm=1", command, Some(&owner.access_token));
-    assert_eq!(status, 200, "{response}");
-    assert_eq!(relay.take()[0].1, jam::To::Member(phone.device_id.clone()));
-    let id = response["id"].as_str().unwrap();
-    let receipt = serde_json::json!({"id":id,"done":false,"error":null});
-    for _ in 0..2 {
-        let (_, response) = call(&t, Method::Post, poll_path, state.clone(), Some(&phone.access_token));
-        assert_eq!(response["deliveries"].as_array().unwrap().len(), 1);
+fn account_playback_requires_target_ack_and_uses_push_room() {
+    {
+        let relay = Arc::new(RecPush::default());
+        let t = setup_with(Some(relay.clone()));
+        let (owner, _, _) = sign_up(&t, "ack_owner");
+        let (outsider, _, _) = sign_up(&t, "ack_other");
+        let login = start(&t, "Phone");
+        call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code":login.user_code}), Some(&owner.access_token));
+        let LoginPollResponse::Done { session: phone } = poll(&t, &login) else { panic!() };
+        let state = serde_json::json!({"track":null,"playing":false,"position_ms":0,"duration_ms":null,"volume":0.5,"available":true,"acknowledgements":true});
+        let poll_path = "/v1/devices/playback/poll";
+        call(&t, Method::Post, poll_path, state.clone(), Some(&phone.access_token));
+        let command = serde_json::json!({"target":phone.device_id,"command":{"action":"pause"}});
+        let (status, response) = call(&t, Method::Post, "/v1/devices/playback/command?confirm=1", command, Some(&owner.access_token));
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(relay.take()[0].1, jam::To::Member(phone.device_id.clone()));
+        let id = response["id"].as_str().unwrap();
+        let receipt = serde_json::json!({"id":id,"done":false,"error":null});
+        for _ in 0..2 {
+            let (_, response) = call(&t, Method::Post, poll_path, state.clone(), Some(&phone.access_token));
+            assert_eq!(response["deliveries"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(call(&t, Method::Post, "/v1/devices/playback/ack", receipt.clone(), Some(&owner.access_token)).0, 404);
+        assert_eq!(call(&t, Method::Post, "/v1/devices/playback/receipt", receipt.clone(), Some(&outsider.access_token)).0, 404);
+        let (_, pending) = call(&t, Method::Post, "/v1/devices/playback/receipt", receipt.clone(), Some(&owner.access_token));
+        assert_eq!(pending["done"], false);
+        assert_eq!(call(&t, Method::Post, "/v1/devices/playback/ack", receipt.clone(), Some(&phone.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Post, "/v1/devices/playback/receipt", receipt, Some(&owner.access_token)).1["done"], true);
+        assert!(call(&t, Method::Post, poll_path, state, Some(&phone.access_token)).1["deliveries"].as_array().unwrap().is_empty());
     }
-    assert_eq!(call(&t, Method::Post, "/v1/devices/playback/ack", receipt.clone(), Some(&owner.access_token)).0, 404);
-    assert_eq!(call(&t, Method::Post, "/v1/devices/playback/receipt", receipt.clone(), Some(&outsider.access_token)).0, 404);
-    let (_, pending) = call(&t, Method::Post, "/v1/devices/playback/receipt", receipt.clone(), Some(&owner.access_token));
-    assert_eq!(pending["done"], false);
-    assert_eq!(call(&t, Method::Post, "/v1/devices/playback/ack", receipt.clone(), Some(&phone.access_token)).0, 200);
-    assert_eq!(call(&t, Method::Post, "/v1/devices/playback/receipt", receipt, Some(&owner.access_token)).1["done"], true);
-    assert!(call(&t, Method::Post, poll_path, state, Some(&phone.access_token)).1["deliveries"].as_array().unwrap().is_empty());
+    {
+        let room = Arc::new(StatePush::default());
+        let t = setup_with(Some(room.clone()));
+        let (owner, _, _) = sign_up(&t, "room_owner");
+        let state = serde_json::json!({"track":null,"playing":true,"position_ms":1000,"duration_ms":null,"volume":0.5,"available":true});
+        let poll_path = "/v1/devices/playback/poll";
+        // Single device on the account: poll does not touch the push/jam room.
+        assert_eq!(call(&t, Method::Post, poll_path, state.clone(), Some(&owner.access_token)).0, 200);
+        assert!(room.0.lock().unwrap().is_empty());
+
+        let login = start(&t, "Phone");
+        call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code":login.user_code}), Some(&owner.access_token));
+        let LoginPollResponse::Done { session: phone } = poll(&t, &login) else { panic!() };
+        assert_eq!(call(&t, Method::Post, poll_path, state.clone(), Some(&phone.access_token)).0, 200);
+        assert!(room.0.lock().unwrap().contains_key(&phone.device_id));
+        // The room answers for presence: the phone is online without a store entry.
+        let (_, own) = call(&t, Method::Post, poll_path, state, Some(&owner.access_token));
+        let phone_row = own["devices"].as_array().unwrap().iter().find(|d| d["device"]["id"] == phone.device_id).unwrap().clone();
+        assert_eq!((phone_row["online"].as_bool(), phone_row["state"]["playing"].as_bool()), (Some(true), Some(true)));
+        let command = serde_json::json!({"target":phone.device_id,"command":{"action":"pause"}});
+        assert_eq!(call(&t, Method::Post, "/v1/devices/playback/command", command, Some(&owner.access_token)).0, 200);
+    }
 }
 
 #[test]
-fn stale_playlist_writes_cannot_overwrite_a_newer_membership_version() {
+fn playlist_cas_checks_plain_and_encrypted_versions() {
     let t = setup();
     let (owner, _, _) = sign_up(&t, "playlist_cas");
     let push = |rev, at, name: &str| call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items":[{"kind":"playlist","key":"shared","value":{"name":name,"tracks":[]},"deleted":false,"updated_at":at,"rev":rev}]}), Some(&owner.access_token));
@@ -52,80 +76,18 @@ fn stale_playlist_writes_cannot_overwrite_a_newer_membership_version() {
     assert_eq!(stale.1["accepted"], 0);
     let rev = stale.1["stale"][0]["rev"].as_u64().unwrap();
     assert_eq!(push(rev, 3, "Merged").1["accepted"], 1);
-}
 
-#[test]
-fn deleting_one_apps_data_keeps_the_other_app_and_the_account() {
-    let t = setup();
-    let (owner, _, _) = sign_up(&t, "data_owner");
-    let items = serde_json::json!({"items":[
-        {"kind":"playlist","key":"p1","value":{"name":"Mix","tracks":[]},"deleted":false,"updated_at":1,"rev":0},
-        {"kind":"liked","key":"s1","value":{"title":"Song"},"deleted":false,"updated_at":1,"rev":0},
-        {"kind":"browser_bookmark","key":"https://example.com","value":{"url":"https://example.com","title":"Ex"},"deleted":false,"updated_at":1,"rev":0},
-        {"kind":"keyring","key":"k","value":{"x":1},"deleted":false,"updated_at":1,"rev":0}
-    ]});
-    assert_eq!(call(&t, Method::Post, "/v1/sync/push", items, Some(&owner.access_token)).1["accepted"], 4);
-    t.blobs.objects.lock().unwrap().insert(format!("users/{}/covers/x", owner.account.id), (vec![1], "image/png".into()));
-    let live = |t: &T| -> Vec<String> {
-        let (_, v) = call(t, Method::Get, "/v1/sync/export", serde_json::Value::Null, Some(&owner.access_token));
-        let mut k: Vec<String> = v["items"].as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap().to_string()).collect();
-        k.sort();
-        k
-    };
-    let wrong = call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"music","confirm_handle":"someone"}), Some(&owner.access_token));
-    assert_eq!(wrong.0, 400);
-    let (s, v) = call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"music","confirm_handle":"@data_owner"}), Some(&owner.access_token));
-    assert_eq!((s, v["deleted"].as_u64()), (200, Some(2)));
-    assert_eq!(live(&t), vec!["browser_bookmark", "keyring"]);
-    assert!(!t.blobs.objects.lock().unwrap().keys().any(|k| k.starts_with(&format!("users/{}/covers/", owner.account.id))));
-    let (s, _) = call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"browser","confirm_handle":"data_owner"}), Some(&owner.access_token));
-    assert_eq!(s, 200);
-    assert_eq!(live(&t), vec!["keyring"]);
-    assert_eq!(call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&owner.access_token)).0, 200);
-}
-
-#[test]
-fn encrypted_playlists_get_the_same_revision_check() {
-    let t = setup();
-    let (owner, _, _) = sign_up(&t, "e2e_cas");
     let value = serde_json::json!({"v": 1, "kid": "k1", "n": "AAAA", "ct": "BBBB"});
-    let push = |rev, at| call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items":[{"kind":"sealed_playlist","key":"ab12","value":value,"deleted":false,"updated_at":at,"rev":rev}]}), Some(&owner.access_token));
-    assert_eq!(push(0, 1).1["accepted"], 1);
-    let stale = push(0, 2);
-    assert_eq!(stale.1["accepted"], 0);
-    let rev = stale.1["stale"][0]["rev"].as_u64().unwrap();
-    assert_eq!(push(rev, 3).1["accepted"], 1);
+    let push_e2e = |rev, at| call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items":[{"kind":"sealed_playlist","key":"ab12","value":value,"deleted":false,"updated_at":at,"rev":rev}]}), Some(&owner.access_token));
+    assert_eq!(push_e2e(0, 1).1["accepted"], 1);
+    let stale_e2e = push_e2e(0, 2);
+    assert_eq!(stale_e2e.1["accepted"], 0);
+    let rev = stale_e2e.1["stale"][0]["rev"].as_u64().unwrap();
+    assert_eq!(push_e2e(rev, 3).1["accepted"], 1);
     // Other encrypted items: last writer wins, as before.
     let item = |at| serde_json::json!({"items":[{"kind":"sealed","key":"cd34","value":value,"deleted":false,"updated_at":at,"rev":0}]});
     assert_eq!(call(&t, Method::Post, "/v1/sync/push", item(1), Some(&owner.access_token)).1["accepted"], 1);
     assert_eq!(call(&t, Method::Post, "/v1/sync/push", item(2), Some(&owner.access_token)).1["accepted"], 1);
-}
-
-#[test]
-fn pairing_relays_the_new_devices_message_to_the_approving_one() {
-    let t = setup();
-    let (owner, _, _) = sign_up(&t, "pair_keys");
-    let msg = "U".repeat(44);
-    let (s, v) = call(&t, Method::Post, "/v1/account/login/start", serde_json::json!({"device_name": "Phone", "platform": "android", "pake": msg}), None);
-    assert_eq!(s, 200, "{v}");
-    let l: LoginStartResponse = serde_json::from_value(v).unwrap();
-    // The app shows four more characters; the server only knows its own part.
-    let shown = format!("{}-H4XA", l.user_code);
-    let (s, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": shown}), Some(&owner.access_token));
-    assert_eq!(s, 200, "{v}");
-    assert_eq!(v["pake"].as_str(), Some(msg.as_str()));
-    assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
-    // Without a message (older apps) nothing is relayed; junk is not kept.
-    let l = start(&t, "Old");
-    let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&owner.access_token));
-    assert!(v.get("pake").is_none());
-    let (_, v) = call(&t, Method::Post, "/v1/account/login/start", serde_json::json!({"device_name": "X", "platform": "linux", "pake": "<script>"}), None);
-    let l: LoginStartResponse = serde_json::from_value(v).unwrap();
-    let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&owner.access_token));
-    assert!(v.get("pake").is_none());
-    let (_, h) = call(&t, Method::Get, "/v1/health", serde_json::Value::Null, None);
-    let h: HealthResponse = serde_json::from_value(h).unwrap();
-    assert!(h.supports(glyph_protocol::capability::PAIR_KEYS) && h.supports(glyph_protocol::capability::E2E_SYNC));
 }
 
 #[test]
@@ -208,10 +170,24 @@ fn optional_account_gate_covers_api_and_media_and_tracks_session_lifecycle() {
         t.s.update_config(|c| c.require_account = false);
         assert_eq!(t.s.handle(req("/v1/access",None)).await.status,200);
     });
+
+    // Without an account backend, gated endpoints fail closed while /v1/health stays open.
+    let h = harness(Default::default());
+    let plain = Server::from_arc(h.svc.clone());
+    let r = block_on(plain.handle(Request::new(Method::Post, "/v1/account/login/start", vec![], b"{}".to_vec(), None)));
+    assert_eq!(r.status, 404);
+    let hr: HealthResponse = serde_json::from_slice(block_on(plain.handle(Request::new(Method::Get, "/v1/health", vec![], vec![], None))).bytes().unwrap()).unwrap();
+    assert!(!hr.accounts);
+    plain.update_config(|c| c.require_account = true);
+    for path in ["/v1/access", "/v1/audio/youtube/abcdefghijk"] {
+        let request = Request::new(Method::Get, path, vec![], vec![], None);
+        assert_eq!(block_on(plain.admit(&request, true)).unwrap_err().status, 503);
+    }
+    assert_eq!(block_on(plain.handle(Request::new(Method::Get, "/v1/health", vec![], vec![], None))).status, 200);
 }
 
 #[test]
-fn youtube_account_switch_keeps_youtube_media_for_accounts() {
+fn youtube_account_gate_and_shared_links() {
     let t = setup();
     t.s.update_config(|c| { c.youtube_require_account = true; c.rate_limit_per_min = 1000; c.proxy_audio = true; });
     let (_, health) = call(&t,Method::Get,"/v1/health",serde_json::Value::Null,None);
@@ -232,7 +208,14 @@ fn youtube_account_switch_keeps_youtube_media_for_accounts() {
         for path in ["/v1/audio/audius/abc123","/v1/search?q=x","/v1/resolve"] {
             assert!(!t.s.admit(&req(path,None),path.contains("audio")).await.unwrap(),"{path}");
         }
+        // Through someone's short link the sharer's account counts.
+        let mut guest = Request::new(Method::Get,"/v1/audio/youtube/abcdefghijk",vec![],vec![],Some("link-listener".into()));
+        assert_eq!(t.s.admit(&guest,true).await.unwrap_err().status,401);
+        guest.share_owner = Some("u_sharer".into());
+        assert!(t.s.admit(&guest,true).await.unwrap());
     });
+    let probe = Request::new(Method::Get,"/p/AbCd1234/audio/0.m4a",vec![],vec![],Some("link-listener".into()));
+    assert_eq!(block_on(t.s.share_audio(&probe)).unwrap_err().status, 404);
     t.s.update_config(|c| c.youtube_require_account = false);
     assert!(!block_on(t.s.admit(&req("/v1/audio/youtube/abcdefghijk",None),true)).unwrap());
 }
@@ -256,36 +239,7 @@ fn companion_block_stops_youtube_streams_of_one_account() {
 }
 
 #[test]
-fn shared_links_vouch_for_guest_youtube_audio() {
-    let t = setup();
-    t.s.update_config(|c| { c.youtube_require_account = true; c.rate_limit_per_min = 1000; c.proxy_audio = true; });
-    let mut guest = Request::new(Method::Get,"/v1/audio/youtube/abcdefghijk",vec![],vec![],Some("link-listener".into()));
-    block_on(async {
-        assert_eq!(t.s.admit(&guest,true).await.unwrap_err().status,401);
-        // Through someone's short link the sharer's account counts.
-        guest.share_owner = Some("u_sharer".into());
-        assert!(t.s.admit(&guest,true).await.unwrap());
-    });
-    // Unknown links and songs stay 404; a song is never resolved for them.
-    let probe = Request::new(Method::Get,"/p/AbCd1234/audio/0.m4a",vec![],vec![],Some("link-listener".into()));
-    let resp = block_on(t.s.share_audio(&probe)).unwrap_err();
-    assert_eq!(resp.status,404);
-}
-
-#[test]
-fn account_gate_fails_closed_without_account_backend() {
-    let h = harness(Default::default());
-    let server = Server::from_arc(h.svc.clone());
-    server.update_config(|c| c.require_account = true);
-    for path in ["/v1/access","/v1/audio/youtube/abcdefghijk"] {
-        let request = Request::new(Method::Get,path,vec![],vec![],None);
-        assert_eq!(block_on(server.admit(&request,true)).unwrap_err().status,503);
-    }
-    assert_eq!(block_on(server.handle(Request::new(Method::Get,"/v1/health",vec![],vec![],None))).status,200);
-}
-
-#[test]
-fn abuse_privileges_require_live_sessions_and_account_quotas_survive_ip_changes() {
+fn abuse_privileges_require_live_sessions_and_revoke_immediately() {
     let t = setup();
     let (session, _, _) = sign_up(&t, "abuse_test");
     t.s.update_config(|c| c.rate_limit_per_min = 2);
@@ -303,22 +257,14 @@ fn abuse_privileges_require_live_sessions_and_account_quotas_survive_ip_changes(
         }
         assert_eq!(t.s.admit(&req(&session.access_token, "another-ip"), false).await.unwrap_err().status, 429);
         let accounts = t.s.accounts.as_ref().unwrap();
-        assert!(accounts.abuse_identity(&t.s.services(), &req(&session.access_token, "ip")).await.is_some());
-        t.h.rt.advance(ACCESS_TTL);
-        assert!(accounts.abuse_identity(&t.s.services(), &req(&session.access_token, "ip")).await.is_none());
-    });
-}
-
-#[test]
-fn revoked_device_immediately_loses_abuse_privileges() {
-    let t = setup();
-    let (session, _, _) = sign_up(&t, "revoked_test");
-    let req = Request::new(Method::Get, "/v1/lyrics", vec![("authorization".into(), format!("Bearer {}", session.access_token))], vec![], None);
-    block_on(async {
-        let accounts = t.s.accounts.as_ref().unwrap();
-        let (user, device) = accounts.abuse_identity(&t.s.services(), &req).await.unwrap();
+        let (user, device) = accounts.abuse_identity(&t.s.services(), &req(&session.access_token, "ip")).await.unwrap();
         accounts.store.delete_device(&user, &device.id).await.unwrap();
-        assert!(accounts.abuse_identity(&t.s.services(), &req).await.is_none());
+        assert!(accounts.abuse_identity(&t.s.services(), &req(&session.access_token, "ip")).await.is_none());
+
+        let (s2, _, _) = sign_up(&t, "abuse_exp");
+        assert!(accounts.abuse_identity(&t.s.services(), &req(&s2.access_token, "ip")).await.is_some());
+        t.h.rt.advance(ACCESS_TTL);
+        assert!(accounts.abuse_identity(&t.s.services(), &req(&s2.access_token, "ip")).await.is_none());
     });
 }
 
@@ -459,21 +405,7 @@ fn sign_up(t: &T, handle: &str) -> (Session, Authenticator, String) {
 }
 
 #[test]
-fn health_reports_accounts_only_when_enabled() {
-    let t = setup();
-    let (_, v) = call(&t, Method::Get, "/v1/health", serde_json::Value::Null, None);
-    let h: HealthResponse = serde_json::from_value(v).unwrap();
-    assert!(h.accounts && h.covers);
-    let plain = Server::from_arc(t.h.svc.clone());
-    let r = block_on(plain.handle(Request::new(Method::Get, "/v1/health", vec![], vec![], None)));
-    let h: HealthResponse = serde_json::from_slice(r.bytes().unwrap()).unwrap();
-    assert!(!h.accounts);
-    let r = block_on(plain.handle(Request::new(Method::Post, "/v1/account/login/start", vec![], b"{}".to_vec(), None)));
-    assert_eq!(r.status, 404);
-}
-
-#[test]
-fn signup_signin_and_handles() {
+fn signup_signin_handles_and_login_expiry() {
     let t = setup();
     let (s1, mut a, _) = sign_up(&t, "@Kasto");
     assert_eq!(s1.account.device_limit, 5);
@@ -512,85 +444,139 @@ fn signup_signin_and_handles() {
     let d: DevicesResponse = serde_json::from_value(v).unwrap();
     assert_eq!(d.devices.len(), 2);
     assert!(d.devices.iter().any(|d| d.current && d.name == "Laptop"));
-}
 
-#[test]
-fn poll_needs_secret_and_logins_expire() {
-    let t = setup();
-    let l = start(&t, "x");
-    let (s, _) = call(&t, Method::Post, "/v1/account/login/poll", serde_json::json!({"login_id": l.login_id, "poll_secret": "nope"}), None);
+    // Poll needs secret and logins expire.
+    let exp = start(&t, "x");
+    let (s, _) = call(&t, Method::Post, "/v1/account/login/poll", serde_json::json!({"login_id": exp.login_id, "poll_secret": "nope"}), None);
     assert_eq!(s, 401);
     t.h.rt.advance(LOGIN_TTL + 1);
-    assert_eq!(poll(&t, &l), LoginPollResponse::Expired);
-    let (s, v) = call(&t, Method::Post, "/v1/account/passkey/login/options", serde_json::json!({"login_id": l.login_id}), None);
+    assert_eq!(poll(&t, &exp), LoginPollResponse::Expired);
+    let (s, v) = call(&t, Method::Post, "/v1/account/passkey/login/options", serde_json::json!({"login_id": exp.login_id}), None);
     assert_eq!((s, v["code"].as_str()), (404, Some("login_expired")));
+
+    // Passkey domain must contain the origin.
+    let make = |origin: &str, rp: Option<&str>| Accounts {
+        store: Arc::new(MemStore::default()),
+        blobs: None,
+        cache_blobs: None,
+        entropy: Arc::new(Counter::default()),
+        origin: origin.into(),
+        extra_origins: vec![],
+        rp_id: rp.map(Into::into),
+        push: None,
+    };
+    assert_eq!(make("https://api.glyph.my", Some("glyph.my")).rp_id(), "glyph.my");
+    assert_eq!(make("https://api.glyph.my", None).rp_id(), "api.glyph.my");
+    assert_eq!(make("https://api.glyph.my", Some("evil.com")).rp_id(), "api.glyph.my");
+    assert_eq!(make("https://api.glyph.my", Some("ph.my")).rp_id(), "api.glyph.my");
 }
 
 #[test]
-fn pairing_code_and_device_limit() {
-    let t = setup();
-    let (s1, _, _) = sign_up(&t, "pair");
-    // Fill up to the limit of 5 via pairing codes.
-    for i in 0..4 {
-        let l = start(&t, &format!("Dev {i}"));
-        let (s, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code.to_lowercase().replace('-', " ")}), Some(&s1.access_token));
+fn pairing_code_pake_and_device_limit() {
+    {
+        let t = setup();
+        let (owner, _, _) = sign_up(&t, "pair_keys");
+        let msg = "U".repeat(44);
+        let (s, v) = call(&t, Method::Post, "/v1/account/login/start", serde_json::json!({"device_name": "Phone", "platform": "android", "pake": msg}), None);
         assert_eq!(s, 200, "{v}");
-        assert_eq!(v["device_limit_reached"], false);
+        let l: LoginStartResponse = serde_json::from_value(v).unwrap();
+        let shown = format!("{}-H4XA", l.user_code);
+        let (s, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": shown}), Some(&owner.access_token));
+        assert_eq!((s, v["pake"].as_str()), (200, Some(msg.as_str())));
+        assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
+        let l = start(&t, "Old");
+        assert!(call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&owner.access_token)).1.get("pake").is_none());
+        let (_, v) = call(&t, Method::Post, "/v1/account/login/start", serde_json::json!({"device_name": "X", "platform": "linux", "pake": "<script>"}), None);
+        let l: LoginStartResponse = serde_json::from_value(v).unwrap();
+        assert!(call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&owner.access_token)).1.get("pake").is_none());
+        let (_, h) = call(&t, Method::Get, "/v1/health", serde_json::Value::Null, None);
+        let h: HealthResponse = serde_json::from_value(h).unwrap();
+        assert!(h.supports(glyph_protocol::capability::PAIR_KEYS) && h.supports(glyph_protocol::capability::E2E_SYNC));
+    }
+    {
+        let t = setup();
+        let (s1, _, _) = sign_up(&t, "pair");
+        for i in 0..4 {
+            let l = start(&t, &format!("Dev {i}"));
+            let (s, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code.to_lowercase().replace('-', " ")}), Some(&s1.access_token));
+            assert_eq!(s, 200, "{v}");
+            assert_eq!(v["device_limit_reached"], false);
+            assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
+        }
+        let l = start(&t, "Sixth");
+        let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
+        assert_eq!(v["device_limit_reached"], true);
+        assert_eq!(poll(&t, &l), LoginPollResponse::DeviceLimit);
+        // The limit is per service: Glyph Browser has its own 5, the ID page none.
+        for name in ["Glyph Browser (Windows)", "Glyph ID (Firefox)"] {
+            let b = start(&t, name);
+            let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": b.user_code}), Some(&s1.access_token));
+            assert_eq!(v["device_limit_reached"], false, "{name}");
+            assert!(matches!(poll(&t, &b), LoginPollResponse::Done { .. }), "{name}");
+        }
+        // The client cannot raise its own limit.
+        let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"device_limit": 10}), Some(&s1.access_token));
+        assert_eq!((s, v["code"].as_str()), (403, Some("server_setting")));
+        // Remove one device, then the waiting login completes.
+        let (_, v) = call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&s1.access_token));
+        let d: DevicesResponse = serde_json::from_value(v).unwrap();
+        let victim = d.devices.iter().find(|d| !d.current && d.name.starts_with("Dev")).unwrap().id.clone();
+        let (s, _) = call(&t, Method::Delete, &format!("/v1/devices/{victim}"), serde_json::Value::Null, Some(&s1.access_token));
+        assert_eq!(s, 200);
+        let LoginPollResponse::Done { session: s6 } = poll(&t, &l) else { panic!() };
+        // A removed device's token stops working at once.
+        let (s, _) = call(&t, Method::Delete, &format!("/v1/devices/{}", s6.device_id), serde_json::Value::Null, Some(&s1.access_token));
+        assert_eq!(s, 200);
+        let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s6.access_token));
+        assert_eq!(s, 401);
+        let (s, _) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
+        assert_eq!(s, 404);
+    }
+    {
+        let t = setup();
+        let (s1, mut a, _) = sign_up(&t, "fullpage");
+        for i in 0..4 {
+            let l = start(&t, &format!("D{i}"));
+            call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
+            poll(&t, &l);
+        }
+        let l = start(&t, "New");
+        let (_, opts) = call(&t, Method::Post, "/v1/account/passkey/login/options", serde_json::json!({"login_id": l.login_id}), None);
+        let (cd, ad, sig) = a.get(opts["publicKey"]["challenge"].as_str().unwrap());
+        let (_, v) = call(&t, Method::Post, "/v1/account/passkey/login/verify", serde_json::json!({"login_id": l.login_id, "id": b64(&a.cred_id), "client_data_json": b64(&cd), "authenticator_data": b64(&ad), "signature": b64(&sig)}), None);
+        assert_eq!(v["devices"].as_array().unwrap().len(), 5);
+        let secret = v["page_secret"].as_str().unwrap().to_string();
+        let victim = v["devices"][1]["id"].as_str().unwrap().to_string();
+        let (s, _) = call(&t, Method::Post, "/v1/account/login/remove_device", serde_json::json!({"login_id": l.login_id, "page_secret": "wrong", "device_id": victim}), None);
+        assert_eq!(s, 401);
+        let (s, v) = call(&t, Method::Post, "/v1/account/login/remove_device", serde_json::json!({"login_id": l.login_id, "page_secret": secret, "device_id": victim}), None);
+        assert_eq!(s, 200);
+        assert_eq!(v["devices"].as_array().unwrap().len(), 4);
         assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
     }
-    let l = start(&t, "Sixth");
-    let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
-    assert_eq!(v["device_limit_reached"], true);
-    assert_eq!(poll(&t, &l), LoginPollResponse::DeviceLimit);
-    // The limit is per service: Glyph Browser has its own 5, the ID page none.
-    for name in ["Glyph Browser (Windows)", "Glyph ID (Firefox)"] {
-        let b = start(&t, name);
-        let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": b.user_code}), Some(&s1.access_token));
-        assert_eq!(v["device_limit_reached"], false, "{name}");
-        assert!(matches!(poll(&t, &b), LoginPollResponse::Done { .. }), "{name}");
+    {
+        let t = setup();
+        let acc = t.s.accounts.clone().unwrap();
+        let (s1, _, _) = sign_up(&t, "limited");
+        block_on(acc.admin_set_defaults(&crate::admin::types::AccountDefaults { device_limit: 2 })).unwrap();
+        assert!(block_on(acc.admin_set_defaults(&crate::admin::types::AccountDefaults { device_limit: 0 })).is_err());
+        let (_, v) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s1.access_token));
+        assert_eq!(v["device_limit"], 2);
+        let pair = |name: &str| {
+            let l = start(&t, name);
+            call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
+            poll(&t, &l)
+        };
+        assert!(matches!(pair("two"), LoginPollResponse::Done { .. }));
+        assert_eq!(pair("three"), LoginPollResponse::DeviceLimit);
+        let bans = crate::bans::BanList::default();
+        let a = block_on(acc.admin_set_limit("@Limited", Some(3), &bans, 0)).unwrap();
+        assert_eq!((a.device_limit, a.device_limit_set, a.devices.len()), (3, Some(3), 2));
+        assert!(matches!(pair("three"), LoginPollResponse::Done { .. }));
+        let a = block_on(acc.admin_set_limit("limited", None, &bans, 0)).unwrap();
+        assert_eq!((a.device_limit, a.device_limit_set), (2, None));
+        assert!(block_on(acc.admin_set_limit("nobody", Some(3), &bans, 0)).is_err());
     }
-    // The client cannot raise its own limit.
-    let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"device_limit": 10}), Some(&s1.access_token));
-    assert_eq!((s, v["code"].as_str()), (403, Some("server_setting")));
-    // Remove one device, then the waiting login completes.
-    let (_, v) = call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&s1.access_token));
-    let d: DevicesResponse = serde_json::from_value(v).unwrap();
-    let victim = d.devices.iter().find(|d| !d.current && d.name.starts_with("Dev")).unwrap().id.clone();
-    let (s, _) = call(&t, Method::Delete, &format!("/v1/devices/{victim}"), serde_json::Value::Null, Some(&s1.access_token));
-    assert_eq!(s, 200);
-    let LoginPollResponse::Done { session: s6 } = poll(&t, &l) else { panic!() };
-    // A removed device's token stops working at once.
-    let (s, _) = call(&t, Method::Delete, &format!("/v1/devices/{}", s6.device_id), serde_json::Value::Null, Some(&s1.access_token));
-    assert_eq!(s, 200);
-    let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s6.access_token));
-    assert_eq!(s, 401);
-    // Unknown / used codes.
-    let (s, _) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
-    assert_eq!(s, 404);
-}
-
-#[test]
-fn page_can_remove_devices_when_full() {
-    let t = setup();
-    let (s1, mut a, _) = sign_up(&t, "fullpage");
-    for i in 0..4 {
-        let l = start(&t, &format!("D{i}"));
-        call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
-        poll(&t, &l);
-    }
-    let l = start(&t, "New");
-    let (_, opts) = call(&t, Method::Post, "/v1/account/passkey/login/options", serde_json::json!({"login_id": l.login_id}), None);
-    let (cd, ad, sig) = a.get(opts["publicKey"]["challenge"].as_str().unwrap());
-    let (_, v) = call(&t, Method::Post, "/v1/account/passkey/login/verify", serde_json::json!({"login_id": l.login_id, "id": b64(&a.cred_id), "client_data_json": b64(&cd), "authenticator_data": b64(&ad), "signature": b64(&sig)}), None);
-    assert_eq!(v["devices"].as_array().unwrap().len(), 5);
-    let secret = v["page_secret"].as_str().unwrap().to_string();
-    let victim = v["devices"][1]["id"].as_str().unwrap().to_string();
-    let (s, _) = call(&t, Method::Post, "/v1/account/login/remove_device", serde_json::json!({"login_id": l.login_id, "page_secret": "wrong", "device_id": victim}), None);
-    assert_eq!(s, 401);
-    let (s, v) = call(&t, Method::Post, "/v1/account/login/remove_device", serde_json::json!({"login_id": l.login_id, "page_secret": secret, "device_id": victim}), None);
-    assert_eq!(s, 200);
-    assert_eq!(v["devices"].as_array().unwrap().len(), 4);
-    assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
 }
 
 #[test]
@@ -637,47 +623,73 @@ fn refresh_rotates_and_access_expires() {
 }
 
 #[test]
-fn recovery_code_signs_in_once() {
-    let t = setup();
-    let (_, _, rc) = sign_up(&t, "lost");
-    let l = start(&t, "Phone");
-    let (s, _) = call(&t, Method::Post, "/v1/account/recover", serde_json::json!({"login_id": l.login_id, "handle": "lost", "recovery_code": "glyph-rc-wrong"}), None);
-    assert_eq!(s, 401);
-    let (s, v) = call(&t, Method::Post, "/v1/account/recover", serde_json::json!({"login_id": l.login_id, "handle": "@LOST", "recovery_code": rc}), None);
-    assert_eq!(s, 200, "{v}");
-    let fresh = v["recovery_code"].as_str().unwrap();
-    assert_ne!(fresh, rc);
-    assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
-    let l = start(&t, "Again");
-    let (s, _) = call(&t, Method::Post, "/v1/account/recover", serde_json::json!({"login_id": l.login_id, "handle": "lost", "recovery_code": rc}), None);
-    assert_eq!(s, 401);
-}
+fn recovery_rename_app_data_and_account_delete() {
+    {
+        let t = setup();
+        let (owner, _, _) = sign_up(&t, "data_owner");
+        let items = serde_json::json!({"items":[
+            {"kind":"playlist","key":"p1","value":{"name":"Mix","tracks":[]},"deleted":false,"updated_at":1,"rev":0},
+            {"kind":"liked","key":"s1","value":{"title":"Song"},"deleted":false,"updated_at":1,"rev":0},
+            {"kind":"browser_bookmark","key":"https://example.com","value":{"url":"https://example.com","title":"Ex"},"deleted":false,"updated_at":1,"rev":0},
+            {"kind":"keyring","key":"k","value":{"x":1},"deleted":false,"updated_at":1,"rev":0}
+        ]});
+        assert_eq!(call(&t, Method::Post, "/v1/sync/push", items, Some(&owner.access_token)).1["accepted"], 4);
+        t.blobs.objects.lock().unwrap().insert(format!("users/{}/covers/x", owner.account.id), (vec![1], "image/png".into()));
+        let live = |t: &T| -> Vec<String> {
+            let (_, v) = call(t, Method::Get, "/v1/sync/export", serde_json::Value::Null, Some(&owner.access_token));
+            let mut k: Vec<String> = v["items"].as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap().to_string()).collect();
+            k.sort();
+            k
+        };
+        assert_eq!(call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"music","confirm_handle":"someone"}), Some(&owner.access_token)).0, 400);
+        let (s, v) = call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"music","confirm_handle":"@data_owner"}), Some(&owner.access_token));
+        assert_eq!((s, v["deleted"].as_u64()), (200, Some(2)));
+        assert_eq!(live(&t), vec!["browser_bookmark", "keyring"]);
+        assert!(!t.blobs.objects.lock().unwrap().keys().any(|k| k.starts_with(&format!("users/{}/covers/", owner.account.id))));
+        assert_eq!(call(&t, Method::Delete, "/v1/account/data", serde_json::json!({"app":"browser","confirm_handle":"data_owner"}), Some(&owner.access_token)).0, 200);
+        assert_eq!(live(&t), vec!["keyring"]);
+        assert_eq!(call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&owner.access_token)).0, 200);
+    }
+    {
+        let t = setup();
+        let (_, _, rc) = sign_up(&t, "lost");
+        let l = start(&t, "Phone");
+        let (s, _) = call(&t, Method::Post, "/v1/account/recover", serde_json::json!({"login_id": l.login_id, "handle": "lost", "recovery_code": "glyph-rc-wrong"}), None);
+        assert_eq!(s, 401);
+        let (s, v) = call(&t, Method::Post, "/v1/account/recover", serde_json::json!({"login_id": l.login_id, "handle": "@LOST", "recovery_code": rc}), None);
+        assert_eq!(s, 200, "{v}");
+        let fresh = v["recovery_code"].as_str().unwrap();
+        assert_ne!(fresh, rc);
+        assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
+        let l = start(&t, "Again");
+        let (s, _) = call(&t, Method::Post, "/v1/account/recover", serde_json::json!({"login_id": l.login_id, "handle": "lost", "recovery_code": rc}), None);
+        assert_eq!(s, 401);
+    }
+    {
+        let t = setup();
+        let (s1, _, _) = sign_up(&t, "oldname");
+        let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"handle": "newname"}), Some(&s1.access_token));
+        assert_eq!((s, v["handle"].as_str()), (200, Some("newname")));
+        let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"handle": "third"}), Some(&s1.access_token));
+        assert_eq!((s, v["code"].as_str()), (409, Some("handle_cooldown")));
+        // The old handle is held for 30 days.
+        let (_, v) = call(&t, Method::Get, "/v1/account/handle/oldname", serde_json::Value::Null, None);
+        assert_eq!(v["available"], false);
 
-#[test]
-fn rename_cooldown_hold_and_delete() {
-    let t = setup();
-    let (s1, _, _) = sign_up(&t, "oldname");
-    let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"handle": "newname"}), Some(&s1.access_token));
-    assert_eq!((s, v["handle"].as_str()), (200, Some("newname")));
-    let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"handle": "third"}), Some(&s1.access_token));
-    assert_eq!((s, v["code"].as_str()), (409, Some("handle_cooldown")));
-    // The old handle is held for 30 days.
-    let (_, v) = call(&t, Method::Get, "/v1/account/handle/oldname", serde_json::Value::Null, None);
-    assert_eq!(v["available"], false);
-
-    let (s, _) = call(&t, Method::Delete, "/v1/account", serde_json::json!({"confirm_handle": "oldname"}), Some(&s1.access_token));
-    assert_eq!(s, 400);
-    t.blobs.objects.lock().unwrap().insert(format!("users/{}/covers/x", s1.account.id), (vec![1], "image/png".into()));
-    let (s, _) = call(&t, Method::Delete, "/v1/account", serde_json::json!({"confirm_handle": "@newname"}), Some(&s1.access_token));
-    assert_eq!(s, 200);
-    assert!(t.blobs.objects.lock().unwrap().is_empty());
-    let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s1.access_token));
-    assert_eq!(s, 401);
-    let (_, v) = call(&t, Method::Get, "/v1/account/handle/newname", serde_json::Value::Null, None);
-    assert_eq!(v["available"], false);
-    t.h.rt.advance(HANDLE_HOLD + 1);
-    let (_, v) = call(&t, Method::Get, "/v1/account/handle/newname", serde_json::Value::Null, None);
-    assert_eq!(v["available"], true);
+        let (s, _) = call(&t, Method::Delete, "/v1/account", serde_json::json!({"confirm_handle": "oldname"}), Some(&s1.access_token));
+        assert_eq!(s, 400);
+        t.blobs.objects.lock().unwrap().insert(format!("users/{}/covers/x", s1.account.id), (vec![1], "image/png".into()));
+        let (s, _) = call(&t, Method::Delete, "/v1/account", serde_json::json!({"confirm_handle": "@newname"}), Some(&s1.access_token));
+        assert_eq!(s, 200);
+        assert!(t.blobs.objects.lock().unwrap().is_empty());
+        let (s, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s1.access_token));
+        assert_eq!(s, 401);
+        let (_, v) = call(&t, Method::Get, "/v1/account/handle/newname", serde_json::Value::Null, None);
+        assert_eq!(v["available"], false);
+        t.h.rt.advance(HANDLE_HOLD + 1);
+        let (_, v) = call(&t, Method::Get, "/v1/account/handle/newname", serde_json::Value::Null, None);
+        assert_eq!(v["available"], true);
+    }
 }
 
 fn item(kind: &str, key: &str, value: Option<serde_json::Value>, at: u64) -> serde_json::Value {
@@ -763,23 +775,14 @@ fn sync_last_writer_wins_with_tombstones() {
     let (_, v) = call(&t, Method::Get, "/v1/sync/export", serde_json::Value::Null, Some(&a.access_token));
     let kinds: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect();
     assert_eq!(kinds, vec!["audius:2", "daft punk", "x"]);
-}
 
-#[test]
-fn sync_needs_auth_and_users_are_isolated() {
-    let t = setup();
-    let (a, _, _) = sign_up(&t, "alice");
-    let (b, _, _) = sign_up(&t, "bobby");
-    let (s, _) = call(&t, Method::Get, "/v1/sync/pull", serde_json::Value::Null, None);
-    assert_eq!(s, 401);
-    let (s, _) = call(&t, Method::Get, "/v1/sync/pull", serde_json::Value::Null, Some("ga_forged"));
-    assert_eq!(s, 401);
-    call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items": [item("liked", "a", Some(serde_json::json!(1)), 1)]}), Some(&a.access_token));
-    let (_, v) = call(&t, Method::Get, "/v1/sync/pull", serde_json::Value::Null, Some(&b.access_token));
+    // Auth and user isolation.
+    let (c, _, _) = sign_up(&t, "isolated");
+    assert_eq!(call(&t, Method::Get, "/v1/sync/pull", serde_json::Value::Null, None).0, 401);
+    assert_eq!(call(&t, Method::Get, "/v1/sync/pull", serde_json::Value::Null, Some("ga_forged")).0, 401);
+    let (_, v) = call(&t, Method::Get, "/v1/sync/pull", serde_json::Value::Null, Some(&c.access_token));
     assert!(v["items"].as_array().unwrap().is_empty());
-    // Bob cannot remove Alice's device.
-    let (s, _) = call(&t, Method::Delete, &format!("/v1/devices/{}", a.device_id), serde_json::Value::Null, Some(&b.access_token));
-    assert_eq!(s, 404);
+    assert_eq!(call(&t, Method::Delete, &format!("/v1/devices/{}", a.device_id), serde_json::Value::Null, Some(&c.access_token)).0, 404);
 }
 
 #[test]
@@ -832,31 +835,6 @@ fn covers_cache_and_own_uploads() {
     assert_eq!(r.status, 401);
 }
 
-#[test]
-fn login_page_is_served_with_strict_headers() {
-    let t = setup();
-    let r = block_on(t.s.handle(Request::new(Method::Get, "/account/login/abc", vec![], vec![], None)));
-    assert_eq!(r.status, 200);
-    assert!(std::str::from_utf8(r.bytes().unwrap()).unwrap().contains("navigator.credentials"));
-    assert!(r.headers.iter().any(|(k, v)| k == "content-security-policy" && v.contains("frame-ancestors 'none'")));
-}
-
-#[test]
-fn helpers() {
-    assert_eq!(normalize_handle(" @Ab_1 "), Ok("ab_1".into()));
-    assert_eq!(normalize_handle("ab"), Err("invalid"));
-    assert_eq!(normalize_handle("___"), Err("invalid"));
-    assert_eq!(normalize_handle("ünï"), Err("invalid"));
-    assert_eq!(normalize_user_code("k7px 2qmd"), Some("K7PX-2QMD".into()));
-    assert_eq!(normalize_user_code("K7PX-2QM0"), None);
-    assert_eq!(normalize_user_code("k7px-2qmd-h4xa"), Some("K7PX-2QMD".into()));
-    assert_eq!(normalize_user_code("K7PX-2QMD-H4X"), None);
-    assert!(owns("/v1/account") && owns("/v1/sync/pull") && owns("/account/login/x") && owns("/v1/covers/ab"));
-    assert!(!owns("/v1/accounts") && !owns("/v1/search") && !owns("/v1/cover"));
-    assert_eq!(crate::server::max_body_bytes("/v1/sync/push"), MAX_PUSH_BYTES);
-    assert_eq!(crate::server::max_body_bytes("/v1/resolve"), crate::server::MAX_BODY_BYTES);
-}
-
 fn pw_register(t: &T, handle: &str, key: &[u8; 32]) -> (u16, serde_json::Value) {
     call(t, Method::Post, "/v1/account/password/register", serde_json::json!({"handle": handle, "salt": b64(&[9u8; 16]), "key": b64(key), "device_name": "PC", "platform": "windows"}), None)
 }
@@ -866,155 +844,125 @@ fn pw_login(t: &T, handle: &str, key: &[u8; 32]) -> (u16, serde_json::Value) {
 }
 
 #[test]
-fn password_signup_and_signin() {
-    let t = setup();
-    let (s, v) = pw_register(&t, "@Pw_User", &[1; 32]);
-    assert_eq!(s, 200, "{v}");
-    let su: glyph_protocol::SignupResponse = serde_json::from_value(v).unwrap();
-    assert_eq!(su.session.account.handle, "pw_user");
-    assert!(su.session.account.has_password);
-    assert!(su.recovery_code.starts_with("glyph-rc-"));
-    // Same handle again.
-    assert_eq!(pw_register(&t, "pw_user", &[2; 32]).0, 409);
-    // Salt for the client's key derivation.
-    let (s, v) = call(&t, Method::Get, "/v1/account/password/salt/PW_USER", serde_json::Value::Null, None);
-    assert_eq!((s, v["salt"].as_str()), (200, Some(b64(&[9u8; 16]).as_str())));
-    let (s, _) = call(&t, Method::Get, "/v1/account/password/salt/nobody_here", serde_json::Value::Null, None);
-    assert_eq!(s, 404);
-    // Wrong and right key.
-    let (s, v) = pw_login(&t, "pw_user", &[7; 32]);
-    assert_eq!((s, v["code"].as_str()), (401, Some("login_failed")));
-    let (s, v) = pw_login(&t, "pw_user", &[1; 32]);
-    assert_eq!(s, 200, "{v}");
-    let s2: Session = serde_json::from_value(v).unwrap();
-    assert_ne!(s2.device_id, su.session.device_id);
-    // Malformed keys are rejected before any lookup.
-    let (s, _) = call(&t, Method::Post, "/v1/account/password/login", serde_json::json!({"handle": "pw_user", "key": "short", "device_name": "x", "platform": "x"}), None);
-    assert_eq!(s, 400);
-    // The server never stores the key itself.
-    let (s, v) = call(&t, Method::Get, "/v1/sync/export", serde_json::Value::Null, Some(&s2.access_token));
-    assert_eq!(s, 200);
-    assert!(!v.to_string().contains(&b64(&[1; 32])));
-}
-
-#[test]
-fn password_device_limit_and_change() {
-    let t = setup();
-    let (_, v) = pw_register(&t, "limited", &[3; 32]);
-    let su: glyph_protocol::SignupResponse = serde_json::from_value(v).unwrap();
-    for _ in 0..4 {
-        assert_eq!(pw_login(&t, "limited", &[3; 32]).0, 200);
+fn password_signup_signin_limits_and_web_login() {
+    {
+        let t = setup();
+        let (s, v) = pw_register(&t, "@Pw_User", &[1; 32]);
+        assert_eq!(s, 200, "{v}");
+        let su: glyph_protocol::SignupResponse = serde_json::from_value(v).unwrap();
+        assert_eq!(su.session.account.handle, "pw_user");
+        assert!(su.session.account.has_password);
+        assert!(su.recovery_code.starts_with("glyph-rc-"));
+        assert_eq!(pw_register(&t, "pw_user", &[2; 32]).0, 409);
+        let (s, v) = call(&t, Method::Get, "/v1/account/password/salt/PW_USER", serde_json::Value::Null, None);
+        assert_eq!((s, v["salt"].as_str()), (200, Some(b64(&[9u8; 16]).as_str())));
+        assert_eq!(call(&t, Method::Get, "/v1/account/password/salt/nobody_here", serde_json::Value::Null, None).0, 404);
+        let (s, v) = pw_login(&t, "pw_user", &[7; 32]);
+        assert_eq!((s, v["code"].as_str()), (401, Some("login_failed")));
+        let (s, v) = pw_login(&t, "pw_user", &[1; 32]);
+        assert_eq!(s, 200, "{v}");
+        let s2: Session = serde_json::from_value(v).unwrap();
+        assert_ne!(s2.device_id, su.session.device_id);
+        let (s, _) = call(&t, Method::Post, "/v1/account/password/login", serde_json::json!({"handle": "pw_user", "key": "short", "device_name": "x", "platform": "x"}), None);
+        assert_eq!(s, 400);
+        let (s, v) = call(&t, Method::Get, "/v1/sync/export", serde_json::Value::Null, Some(&s2.access_token));
+        assert_eq!(s, 200);
+        assert!(!v.to_string().contains(&b64(&[1; 32])));
     }
-    let (s, v) = pw_login(&t, "limited", &[3; 32]);
-    assert_eq!((s, v["code"].as_str()), (409, Some("device_limit")));
-    // Change the password while signed in: the old key stops working.
-    let (s, v) = call(&t, Method::Put, "/v1/account/password", serde_json::json!({"salt": b64(&[5u8; 16]), "key": b64(&[4u8; 32])}), Some(&su.session.access_token));
-    assert_eq!((s, v["has_password"].as_bool()), (200, Some(true)));
-    let (s, _) = call(&t, Method::Delete, &format!("/v1/devices/{}", su.session.device_id), serde_json::Value::Null, Some(&su.session.access_token));
-    assert_eq!(s, 200);
-    assert_eq!(pw_login(&t, "limited", &[3; 32]).0, 401);
-    assert_eq!(pw_login(&t, "limited", &[4; 32]).0, 200);
+    {
+        let t = setup();
+        let (_, v) = pw_register(&t, "limited", &[3; 32]);
+        let su: glyph_protocol::SignupResponse = serde_json::from_value(v).unwrap();
+        for _ in 0..4 {
+            assert_eq!(pw_login(&t, "limited", &[3; 32]).0, 200);
+        }
+        let (s, v) = pw_login(&t, "limited", &[3; 32]);
+        assert_eq!((s, v["code"].as_str()), (409, Some("device_limit")));
+        let (s, v) = call(&t, Method::Put, "/v1/account/password", serde_json::json!({"salt": b64(&[5u8; 16]), "key": b64(&[4u8; 32])}), Some(&su.session.access_token));
+        assert_eq!((s, v["has_password"].as_bool()), (200, Some(true)));
+        assert_eq!(call(&t, Method::Delete, &format!("/v1/devices/{}", su.session.device_id), serde_json::Value::Null, Some(&su.session.access_token)).0, 200);
+        assert_eq!(pw_login(&t, "limited", &[3; 32]).0, 401);
+        assert_eq!(pw_login(&t, "limited", &[4; 32]).0, 200);
+    }
+    {
+        let t = setup();
+        let l = start(&t, "Desk");
+        let (s, v) = call(&t, Method::Post, "/v1/account/login/password_register", serde_json::json!({"login_id": l.login_id, "handle": "webpw", "salt": b64(&[2u8; 16]), "key": b64(&[3u8; 32])}), None);
+        assert_eq!(s, 200, "{v}");
+        assert!(v["recovery_code"].as_str().unwrap().starts_with("glyph-rc-"));
+        let LoginPollResponse::Done { session } = poll(&t, &l) else { panic!() };
+        assert!(session.account.has_password);
+        let l = start(&t, "Laptop");
+        assert_eq!(call(&t, Method::Post, "/v1/account/login/password", serde_json::json!({"login_id": l.login_id, "handle": "webpw", "key": b64(&[9u8; 32])}), None).0, 401);
+        let (s, v) = call(&t, Method::Post, "/v1/account/login/password", serde_json::json!({"login_id": l.login_id, "handle": "@WebPw", "key": b64(&[3u8; 32])}), None);
+        assert_eq!((s, v["handle"].as_str()), (200, Some("webpw")));
+        assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
+    }
 }
 
 #[test]
-fn passkey_users_add_a_password_and_password_users_add_a_passkey() {
-    let t = setup();
-    // Passkey account -> add password.
-    let (s1, _, _) = sign_up(&t, "keyfirst");
-    assert!(!s1.account.has_password);
-    let (_, v) = call(&t, Method::Get, "/v1/account/password/salt/keyfirst", serde_json::Value::Null, None);
-    assert_eq!(v["code"], "no_password");
-    call(&t, Method::Put, "/v1/account/password", serde_json::json!({"salt": b64(&[1u8; 16]), "key": b64(&[8u8; 32])}), Some(&s1.access_token));
-    assert_eq!(pw_login(&t, "keyfirst", &[8; 32]).0, 200);
+fn passkey_password_linking_and_browser_security_routes() {
+    {
+        let t = setup();
+        let (s1, _, _) = sign_up(&t, "keyfirst");
+        assert!(!s1.account.has_password);
+        let (_, v) = call(&t, Method::Get, "/v1/account/password/salt/keyfirst", serde_json::Value::Null, None);
+        assert_eq!(v["code"], "no_password");
+        call(&t, Method::Put, "/v1/account/password", serde_json::json!({"salt": b64(&[1u8; 16]), "key": b64(&[8u8; 32])}), Some(&s1.access_token));
+        assert_eq!(pw_login(&t, "keyfirst", &[8; 32]).0, 200);
 
-    // Password account -> link a passkey through the page, then sign in with it.
-    let (_, v) = pw_register(&t, "pwfirst", &[6; 32]);
-    let su: glyph_protocol::SignupResponse = serde_json::from_value(v).unwrap();
-    let (s, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&su.session.access_token));
-    assert_eq!(s, 200, "{v}");
-    let login_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
-    let (_, info) = call(&t, Method::Post, "/v1/account/login/info", serde_json::json!({"login_id": login_id}), None);
-    assert_eq!((info["link"].as_bool(), info["handle"].as_str()), (Some(true), Some("pwfirst")));
-    let (_, opts) = call(&t, Method::Post, "/v1/account/passkey/register/options", serde_json::json!({"login_id": login_id}), None);
-    assert_eq!(opts["publicKey"]["user"]["id"], b64(su.session.account.id.as_bytes()));
-    let mut a = Authenticator::new(201, RP, ORIGIN);
-    let (cd, att) = a.create(opts["publicKey"]["challenge"].as_str().unwrap());
-    let (s, v) = call(&t, Method::Post, "/v1/account/passkey/register/verify", serde_json::json!({"login_id": login_id, "client_data_json": b64(&cd), "attestation_object": b64(&att)}), None);
-    assert_eq!((s, v["linked"].as_bool()), (200, Some(true)), "{v}");
-    // Linking created no device.
-    let (_, d) = call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&su.session.access_token));
-    assert_eq!(d["devices"].as_array().unwrap().len(), 1);
-    let l = start(&t, "Phone");
-    let (_, opts) = call(&t, Method::Post, "/v1/account/passkey/login/options", serde_json::json!({"login_id": l.login_id}), None);
-    let (cd, ad, sig) = a.get(opts["publicKey"]["challenge"].as_str().unwrap());
-    let (s, v) = call(&t, Method::Post, "/v1/account/passkey/login/verify", serde_json::json!({"login_id": l.login_id, "id": b64(&a.cred_id), "client_data_json": b64(&cd), "authenticator_data": b64(&ad), "signature": b64(&sig)}), None);
-    assert_eq!((s, v["handle"].as_str()), (200, Some("pwfirst")));
-    let LoginPollResponse::Done { session } = poll(&t, &l) else { panic!() };
-    assert_eq!(session.account.id, su.session.account.id);
-}
+        let (_, v) = pw_register(&t, "pwfirst", &[6; 32]);
+        let su: glyph_protocol::SignupResponse = serde_json::from_value(v).unwrap();
+        let (s, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&su.session.access_token));
+        assert_eq!(s, 200, "{v}");
+        let login_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        let (_, info) = call(&t, Method::Post, "/v1/account/login/info", serde_json::json!({"login_id": login_id}), None);
+        assert_eq!((info["link"].as_bool(), info["handle"].as_str()), (Some(true), Some("pwfirst")));
+        let (_, opts) = call(&t, Method::Post, "/v1/account/passkey/register/options", serde_json::json!({"login_id": login_id}), None);
+        assert_eq!(opts["publicKey"]["user"]["id"], b64(su.session.account.id.as_bytes()));
+        let mut a = Authenticator::new(201, RP, ORIGIN);
+        let (cd, att) = a.create(opts["publicKey"]["challenge"].as_str().unwrap());
+        let (s, v) = call(&t, Method::Post, "/v1/account/passkey/register/verify", serde_json::json!({"login_id": login_id, "client_data_json": b64(&cd), "attestation_object": b64(&att)}), None);
+        assert_eq!((s, v["linked"].as_bool()), (200, Some(true)), "{v}");
+        let (_, d) = call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&su.session.access_token));
+        assert_eq!(d["devices"].as_array().unwrap().len(), 1);
+        let l = start(&t, "Phone");
+        let (_, opts) = call(&t, Method::Post, "/v1/account/passkey/login/options", serde_json::json!({"login_id": l.login_id}), None);
+        let (cd, ad, sig) = a.get(opts["publicKey"]["challenge"].as_str().unwrap());
+        let (s, v) = call(&t, Method::Post, "/v1/account/passkey/login/verify", serde_json::json!({"login_id": l.login_id, "id": b64(&a.cred_id), "client_data_json": b64(&cd), "authenticator_data": b64(&ad), "signature": b64(&sig)}), None);
+        assert_eq!((s, v["handle"].as_str()), (200, Some("pwfirst")));
+        let LoginPollResponse::Done { session } = poll(&t, &l) else { panic!() };
+        assert_eq!(session.account.id, su.session.account.id);
+    }
+    {
+        let t = setup();
+        let (s, _, old_rc) = sign_up(&t, "secweb");
+        let (st, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&s.access_token));
+        assert_eq!(st, 200, "{v}");
+        let link_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        let (_, info) = call(&t, Method::Post, "/v1/account/login/info", serde_json::json!({"login_id": link_id}), None);
+        assert_eq!((info["link"].as_bool(), info["has_password"].as_bool()), (Some(true), Some(false)));
+        let (st, v) = call(&t, Method::Post, "/v1/account/link/password", serde_json::json!({"login_id": link_id, "salt": b64(&[7u8; 16]), "key": b64(&[3u8; 32])}), None);
+        assert_eq!((st, v["password_saved"].as_bool()), (200, Some(true)));
+        assert_eq!(pw_login(&t, "secweb", &[3; 32]).0, 200);
+        assert_ne!(call(&t, Method::Post, "/v1/account/link/recovery_code", serde_json::json!({"login_id": link_id}), None).0, 200);
 
-#[test]
-fn login_page_password_flow_completes_the_app_login() {
-    let t = setup();
-    // Sign up on the page for a login the app started.
-    let l = start(&t, "Desk");
-    let (s, v) = call(&t, Method::Post, "/v1/account/login/password_register", serde_json::json!({"login_id": l.login_id, "handle": "webpw", "salt": b64(&[2u8; 16]), "key": b64(&[3u8; 32])}), None);
-    assert_eq!(s, 200, "{v}");
-    assert!(v["recovery_code"].as_str().unwrap().starts_with("glyph-rc-"));
-    let LoginPollResponse::Done { session } = poll(&t, &l) else { panic!() };
-    assert!(session.account.has_password);
-    // Sign in on the page for a second device; wrong key first.
-    let l = start(&t, "Laptop");
-    let (s, _) = call(&t, Method::Post, "/v1/account/login/password", serde_json::json!({"login_id": l.login_id, "handle": "webpw", "key": b64(&[9u8; 32])}), None);
-    assert_eq!(s, 401);
-    let (s, v) = call(&t, Method::Post, "/v1/account/login/password", serde_json::json!({"login_id": l.login_id, "handle": "@WebPw", "key": b64(&[3u8; 32])}), None);
-    assert_eq!((s, v["handle"].as_str()), (200, Some("webpw")));
-    assert!(matches!(poll(&t, &l), LoginPollResponse::Done { .. }));
-}
+        let (_, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&s.access_token));
+        let link_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        let (_, info) = call(&t, Method::Post, "/v1/account/login/info", serde_json::json!({"login_id": link_id}), None);
+        assert_eq!(info["has_password"].as_bool(), Some(true));
+        let (st, v) = call(&t, Method::Post, "/v1/account/link/recovery_code", serde_json::json!({"login_id": link_id}), None);
+        let new_rc = v["recovery_code"].as_str().unwrap().to_string();
+        assert_eq!(st, 200);
+        assert!(new_rc.starts_with("glyph-rc-") && new_rc != old_rc);
 
-#[test]
-fn passkey_domain_must_contain_the_origin() {
-    let make = |origin: &str, rp: Option<&str>| Accounts {
-        store: Arc::new(MemStore::default()),
-        blobs: None,
-        cache_blobs: None,
-        entropy: Arc::new(Counter::default()),
-        origin: origin.into(),
-        extra_origins: vec![],
-        rp_id: rp.map(Into::into),
-        push: None,
-    };
-    assert_eq!(make("https://api.glyph.my", Some("glyph.my")).rp_id(), "glyph.my");
-    assert_eq!(make("https://api.glyph.my", None).rp_id(), "api.glyph.my");
-    assert_eq!(make("https://api.glyph.my", Some("evil.com")).rp_id(), "api.glyph.my");
-    assert_eq!(make("https://api.glyph.my", Some("ph.my")).rp_id(), "api.glyph.my");
-}
-
-#[test]
-fn operator_sets_default_and_per_account_device_limits() {
-    let t = setup();
-    let acc = t.s.accounts.clone().unwrap();
-    let (s1, _, _) = sign_up(&t, "limited");
-    block_on(acc.admin_set_defaults(&crate::admin::types::AccountDefaults { device_limit: 2 })).unwrap();
-    assert!(block_on(acc.admin_set_defaults(&crate::admin::types::AccountDefaults { device_limit: 0 })).is_err());
-    let (_, v) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s1.access_token));
-    assert_eq!(v["device_limit"], 2);
-    // Second device fits, third does not.
-    let pair = |name: &str| {
-        let l = start(&t, name);
-        call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
-        poll(&t, &l)
-    };
-    assert!(matches!(pair("two"), LoginPollResponse::Done { .. }));
-    assert_eq!(pair("three"), LoginPollResponse::DeviceLimit);
-    // Own limit beats the default; None goes back to it.
-    let bans = crate::bans::BanList::default();
-    let a = block_on(acc.admin_set_limit("@Limited", Some(3), &bans, 0)).unwrap();
-    assert_eq!((a.device_limit, a.device_limit_set, a.devices.len()), (3, Some(3), 2));
-    assert!(matches!(pair("three"), LoginPollResponse::Done { .. }));
-    let a = block_on(acc.admin_set_limit("limited", None, &bans, 0)).unwrap();
-    assert_eq!((a.device_limit, a.device_limit_set), (2, None));
-    assert!(block_on(acc.admin_set_limit("nobody", Some(3), &bans, 0)).is_err());
+        let (_, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&s.access_token));
+        let link_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        assert_eq!(call(&t, Method::Post, "/v1/account/link/delete", serde_json::json!({"login_id": link_id, "confirm_handle": "wrong"}), None).0, 400);
+        let (st, v) = call(&t, Method::Post, "/v1/account/link/delete", serde_json::json!({"login_id": link_id, "confirm_handle": "@SecWeb"}), None);
+        assert_eq!((st, v["deleted"].as_bool()), (200, Some(true)));
+        assert_eq!(call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s.access_token)).0, 401);
+    }
 }
 
 #[test]
@@ -1199,45 +1147,105 @@ fn profiles_are_private_until_opened_and_show_only_what_was_picked() {
     assert!(!t.blobs.objects.lock().unwrap().keys().any(|k| k.starts_with(&format!("users/{}/", owner.account.id))));
     let (s, _) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!(s, 404);
+
+    // Follows, badges, now-playing, top artists, section order, links and colour.
+    {
+        let t = setup();
+        let (owner, _, _) = sign_up(&t, "owner");
+        let (viewer, _, _) = sign_up(&t, "viewer");
+        let track = serde_json::json!({"title": "Song", "artist": "Band"});
+
+        assert_eq!(call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token)).0, 404);
+        assert_eq!(call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "show_recent": true, "show_now": true}), Some(&owner.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&owner.access_token)).0, 400);
+
+        let (s, v) = call(&t, Method::Put, "/v1/profiles/@Owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
+        assert_eq!((s, v["followers"].as_u64(), v["follows"].as_bool()), (200, Some(1), Some(true)), "{v}");
+        call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
+        let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+        assert_eq!((v["followers"].as_u64(), v["following"].as_u64(), v["follows"].as_bool()), (Some(1), Some(0), Some(true)));
+        assert_eq!(v["badges"], serde_json::json!(["early"]));
+        let (_, v) = call(&t, Method::Get, "/v1/profiles/viewer", serde_json::Value::Null, Some(&owner.access_token));
+        assert_eq!((v["followers"].as_u64(), v["following"].as_u64(), v["follows"].as_bool()), (Some(0), Some(1), Some(false)));
+
+        let (s, v) = call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
+        assert_eq!((s, v["stored"].as_bool()), (200, Some(true)));
+        assert_eq!(call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token)).1["now"]["track"], track);
+        assert_eq!(call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": "x"}), Some(&owner.access_token)).0, 400);
+        call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": null}), Some(&owner.access_token));
+        assert!(call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token)).1.get("now").is_none());
+        call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
+        call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_now": false}), Some(&owner.access_token));
+        assert!(call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token)).1.get("now").is_none());
+
+        assert_eq!(call(&t, Method::Put, "/v1/profile/artists", serde_json::json!({"names": ["Band"]}), Some(&owner.access_token)).1["stored"], false);
+        let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_artists": true, "sections": ["artists", "bogus", "top", "artists"]}), Some(&owner.access_token));
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["sections"], serde_json::json!(["artists", "top", "now", "playlists", "recent"]));
+        call(&t, Method::Put, "/v1/profile/artists", serde_json::json!({"names": ["Band", " ", "Other"]}), Some(&owner.access_token));
+        let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+        assert_eq!((v["artists"].clone(), v["sections"][0].clone()), (serde_json::json!(["Band", "Other"]), serde_json::json!("artists")));
+        call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_artists": false}), Some(&owner.access_token));
+        assert_eq!(call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token)).1["artists"], serde_json::json!([]));
+
+        let links = serde_json::json!([
+            {"kind": "discord", "value": "@v0rt1s"},
+            {"kind": "website", "value": "example.com/me", "plate": true},
+            {"kind": "discord", "value": "second"},
+            {"kind": "github", "value": ""},
+        ]);
+        let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"links": links, "color": "#FF4FA3"}), Some(&owner.access_token));
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["links"], serde_json::json!([{"kind": "discord", "value": "v0rt1s"}, {"kind": "website", "value": "https://example.com/me", "plate": true}]));
+        assert_eq!(v["color"], "#ff4fa3");
+        let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+        assert_eq!((v["links"].as_array().map(|a| a.len()), v["color"].as_str()), (Some(2), Some("#ff4fa3")));
+        for bad in [serde_json::json!({"links": [{"kind": "myspace", "value": "x"}]}), serde_json::json!({"links": [{"kind": "x", "value": "a b"}]}), serde_json::json!({"links": [{"kind": "website", "value": "javascript:alert(1)"}]}), serde_json::json!({"color": "red"})] {
+            assert_eq!(call(&t, Method::Patch, "/v1/profile", bad, Some(&owner.access_token)).0, 400);
+        }
+
+        let (s, v) = call(&t, Method::Delete, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
+        assert_eq!((s, v["followers"].as_u64(), v["follows"].as_bool()), (200, Some(0), Some(false)));
+    }
 }
 
 #[test]
-fn device_location_is_host_derived_and_logout_revokes_both_tokens() {
-    let t=setup();
-    let (alice,_,_)=sign_up(&t,"alice_location");
-    let (bob,_,_)=sign_up(&t,"bob_location");
-    let headers=vec![("authorization".into(),format!("Bearer {}",alice.access_token)),("x-device-location".into(),"Forged city".into()),("cf-region".into(),"Forged region".into())];
-    let request=Request::new(Method::Get,"/v1/devices",headers.clone(),vec![],None);
-    let response=block_on(t.s.handle(request));
-    let devices:DevicesResponse=serde_json::from_slice(response.bytes().unwrap()).unwrap();
-    assert_eq!(devices.devices[0].approximate_location,None,"client headers cannot supply location");
-    let mut request=Request::new(Method::Get,"/v1/devices",headers,vec![],None);
-    request.approximate_location=Some("Berlin, DE".into());
-    let response=block_on(t.s.handle(request));
-    let devices:DevicesResponse=serde_json::from_slice(response.bytes().unwrap()).unwrap();
-    assert_eq!(devices.devices[0].approximate_location.as_deref(),Some("Berlin, DE"));
-    assert_eq!(call(&t,Method::Delete,&format!("/v1/devices/{}",bob.device_id),serde_json::Value::Null,Some(&alice.access_token)).0,404);
-    assert_eq!(call(&t,Method::Get,"/v1/devices",serde_json::Value::Null,Some(&bob.access_token)).0,200);
-    assert_eq!(call(&t,Method::Delete,&format!("/v1/devices/{}",alice.device_id),serde_json::Value::Null,Some(&alice.access_token)).0,200);
-    assert_eq!(call(&t,Method::Get,"/v1/devices",serde_json::Value::Null,Some(&alice.access_token)).0,401);
-    assert_eq!(call(&t,Method::Post,"/v1/account/token/refresh",serde_json::json!({"refresh_token":alice.refresh_token}),None).0,401);
-}
-
-#[test]
-fn signout_all_revokes_all_own_devices_only() {
-    let t = setup();
-    let (alice, _, _) = sign_up(&t, "alice_all");
-    let (bob, _, _) = sign_up(&t, "bob_all");
-    let login = start(&t, "Phone");
-    assert_eq!(call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": login.user_code}), Some(&alice.access_token)).0, 200);
-    let LoginPollResponse::Done { session: phone } = poll(&t, &login) else { panic!() };
-    assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&alice.access_token)).1["devices"].as_array().unwrap().len(), 2);
-    assert_eq!(call(&t, Method::Get, "/v1/devices/all/signout", serde_json::Value::Null, Some(&alice.access_token)).0, 405);
-    assert_eq!(call(&t, Method::Post, "/v1/devices/all/signout", serde_json::Value::Null, Some(&alice.access_token)).0, 200);
-    assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&alice.access_token)).0, 401);
-    assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&phone.access_token)).0, 401);
-    assert_eq!(call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": phone.refresh_token}), None).0, 401);
-    assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&bob.access_token)).0, 200);
+fn device_location_and_signout_revocation() {
+    {
+        let t=setup();
+        let (alice,_,_)=sign_up(&t,"alice_location");
+        let (bob,_,_)=sign_up(&t,"bob_location");
+        let headers=vec![("authorization".into(),format!("Bearer {}",alice.access_token)),("x-device-location".into(),"Forged city".into()),("cf-region".into(),"Forged region".into())];
+        let request=Request::new(Method::Get,"/v1/devices",headers.clone(),vec![],None);
+        let response=block_on(t.s.handle(request));
+        let devices:DevicesResponse=serde_json::from_slice(response.bytes().unwrap()).unwrap();
+        assert_eq!(devices.devices[0].approximate_location,None,"client headers cannot supply location");
+        let mut request=Request::new(Method::Get,"/v1/devices",headers,vec![],None);
+        request.approximate_location=Some("Berlin, DE".into());
+        let response=block_on(t.s.handle(request));
+        let devices:DevicesResponse=serde_json::from_slice(response.bytes().unwrap()).unwrap();
+        assert_eq!(devices.devices[0].approximate_location.as_deref(),Some("Berlin, DE"));
+        assert_eq!(call(&t,Method::Delete,&format!("/v1/devices/{}",bob.device_id),serde_json::Value::Null,Some(&alice.access_token)).0,404);
+        assert_eq!(call(&t,Method::Get,"/v1/devices",serde_json::Value::Null,Some(&bob.access_token)).0,200);
+        assert_eq!(call(&t,Method::Delete,&format!("/v1/devices/{}",alice.device_id),serde_json::Value::Null,Some(&alice.access_token)).0,200);
+        assert_eq!(call(&t,Method::Get,"/v1/devices",serde_json::Value::Null,Some(&alice.access_token)).0,401);
+        assert_eq!(call(&t,Method::Post,"/v1/account/token/refresh",serde_json::json!({"refresh_token":alice.refresh_token}),None).0,401);
+    }
+    {
+        let t = setup();
+        let (alice, _, _) = sign_up(&t, "alice_all");
+        let (bob, _, _) = sign_up(&t, "bob_all");
+        let login = start(&t, "Phone");
+        assert_eq!(call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": login.user_code}), Some(&alice.access_token)).0, 200);
+        let LoginPollResponse::Done { session: phone } = poll(&t, &login) else { panic!() };
+        assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&alice.access_token)).1["devices"].as_array().unwrap().len(), 2);
+        assert_eq!(call(&t, Method::Get, "/v1/devices/all/signout", serde_json::Value::Null, Some(&alice.access_token)).0, 405);
+        assert_eq!(call(&t, Method::Post, "/v1/devices/all/signout", serde_json::Value::Null, Some(&alice.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&alice.access_token)).0, 401);
+        assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&phone.access_token)).0, 401);
+        assert_eq!(call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": phone.refresh_token}), None).0, 401);
+        assert_eq!(call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&bob.access_token)).0, 200);
+    }
 }
 
 #[test]
@@ -1443,30 +1451,6 @@ impl jam::JamPush for StatePush {
     }
 }
 
-#[test]
-fn account_playback_states_live_in_the_push_room() {
-    let room = Arc::new(StatePush::default());
-    let t = setup_with(Some(room.clone()));
-    let (owner, _, _) = sign_up(&t, "room_owner");
-    let state = serde_json::json!({"track":null,"playing":true,"position_ms":1000,"duration_ms":null,"volume":0.5,"available":true});
-    let poll_path = "/v1/devices/playback/poll";
-    // Single device on the account: poll does not touch the push/jam room.
-    assert_eq!(call(&t, Method::Post, poll_path, state.clone(), Some(&owner.access_token)).0, 200);
-    assert!(room.0.lock().unwrap().is_empty());
-
-    let login = start(&t, "Phone");
-    call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code":login.user_code}), Some(&owner.access_token));
-    let LoginPollResponse::Done { session: phone } = poll(&t, &login) else { panic!() };
-    assert_eq!(call(&t, Method::Post, poll_path, state.clone(), Some(&phone.access_token)).0, 200);
-    assert!(room.0.lock().unwrap().contains_key(&phone.device_id));
-    // The room answers for presence: the phone is online without a store entry.
-    let (_, own) = call(&t, Method::Post, poll_path, state, Some(&owner.access_token));
-    let phone_row = own["devices"].as_array().unwrap().iter().find(|d| d["device"]["id"] == phone.device_id).unwrap().clone();
-    assert_eq!((phone_row["online"].as_bool(), phone_row["state"]["playing"].as_bool()), (Some(true), Some(true)));
-    let command = serde_json::json!({"target":phone.device_id,"command":{"action":"pause"}});
-    assert_eq!(call(&t, Method::Post, "/v1/devices/playback/command", command, Some(&owner.access_token)).0, 200);
-}
-
 /// `GET /live` as a WebSocket upgrade: (status, relay header, error code).
 fn live(t: &T, code: &str, token: &str, upgrade: bool) -> (u16, Option<String>, Option<String>) {
     let mut headers = vec![("authorization".to_string(), format!("Bearer {token}"))];
@@ -1555,207 +1539,140 @@ fn jam_pushes_once_someone_listens() {
     assert_eq!(call(&t, Method::Delete, &at(""), none, Some(&ben_tok)).0, 200);
     let sent = push.take();
     assert_eq!((&sent[0].1, sent[0].3), (&jam::To::All, Some(LIVE_CLOSE_ENDED)));
-}
 
-#[test]
-fn jam_push_budget_ends_in_one_fallback() {
-    use glyph_protocol::jam::Live;
-    let none = serde_json::Value::Null;
-    let push = Arc::new(RecPush::default());
-    let t = setup_with(Some(push.clone()));
-    t.s.update_config(|c| c.rate_limit_per_min = 1000);
-    let (host, _, _) = sign_up(&t, "budget_h");
-    let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
-    let code = v["code"].as_str().unwrap().to_string();
-    assert_eq!(live(&t, &code, &host.access_token, true).0, 200);
-    // Use up the rest of today's budget.
-    let key = format!("jamdo:{}", t.h.rt.now_ms() / (24 * 3600 * 1000));
+    // Push budget exhaustion sends one Fallback then stops pushing.
+    let push_b = Arc::new(RecPush::default());
+    let tb = setup_with(Some(push_b.clone()));
+    tb.s.update_config(|c| c.rate_limit_per_min = 1000);
+    let (host_b, _, _) = sign_up(&tb, "budget_h");
+    let (_, vb) = call(&tb, Method::Post, "/v1/jam", serde_json::Value::Null, Some(&host_b.access_token));
+    let code_b = vb["code"].as_str().unwrap().to_string();
+    assert_eq!(live(&tb, &code_b, &host_b.access_token, true).0, 200);
+    let key = format!("jamdo:{}", tb.h.rt.now_ms() / (24 * 3600 * 1000));
     block_on(async {
         for _ in 1..jam::PUSH_BUDGET {
-            t.h.svc.limiter.check(&key, jam::PUSH_BUDGET, 86_400).await;
+            tb.h.svc.limiter.check(&key, jam::PUSH_BUDGET, 86_400).await;
         }
     });
-    assert_eq!(live(&t, &code, &host.access_token, true).2, Some("jam_push_busy".into()));
-    let state = serde_json::json!({"code": code, "host": "budget_h"});
+    assert_eq!(live(&tb, &code_b, &host_b.access_token, true).2, Some("jam_push_busy".into()));
+    let state = serde_json::json!({"code": code_b, "host": "budget_h"});
     for _ in 0..3 {
-        assert_eq!(call(&t, Method::Post, &format!("/v1/jam/{code}/state"), state.clone(), Some(&host.access_token)).0, 200);
+        assert_eq!(call(&tb, Method::Post, &format!("/v1/jam/{code_b}/state"), state.clone(), Some(&host_b.access_token)).0, 200);
     }
-    // Publishing still works; the sockets got one goodbye, then nothing.
-    let sent = push.take();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(serde_json::from_str::<Live>(sent[0].2.as_deref().unwrap()).unwrap(), Live::Fallback);
-}
+    let sent_b = push_b.take();
+    assert_eq!(sent_b.len(), 1);
+    assert_eq!(serde_json::from_str::<Live>(sent_b[0].2.as_deref().unwrap()).unwrap(), Live::Fallback);
 
-#[test]
-fn jam_ends_after_host_is_idle_for_ten_minutes() {
-    use glyph_protocol::jam::{IDLE_TIMEOUT_MS, LIVE_CLOSE_ENDED};
-    let none = serde_json::Value::Null;
-    let push = Arc::new(RecPush::default());
-    let t = setup_with(Some(push.clone()));
-    t.s.update_config(|c| c.rate_limit_per_min = 1000);
-    let (host, _, _) = sign_up(&t, "idle_h");
-    let (ana, _, _) = sign_up(&t, "idle_a");
-    let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
-    let code = v["code"].as_str().unwrap().to_string();
-    let at = |p: &str| format!("/v1/jam/{code}{p}");
-    assert_eq!(live(&t, &code, &host.access_token, true).0, 200);
-    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ana.access_token)).0, 200);
-    push.take();
-
-    // Still alive just before 10 minutes.
-    t.h.rt.advance(IDLE_TIMEOUT_MS - 1);
-    assert_eq!(call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ana.access_token)).0, 200);
-
-    // At 10 minutes with no host activity (and no takeover), the jam ends.
-    t.h.rt.advance(1);
-    let (s, v) = call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&host.access_token));
-    assert_eq!((s, v["code"].as_str()), (404, Some("jam_ended")));
-    let sent = push.take();
-    assert!(sent.iter().any(|(_, to, _, close)| to == &jam::To::All && *close == Some(LIVE_CLOSE_ENDED)));
-    assert_eq!(block_on(t.s.handle(Request::new(Method::Get, &format!("/jam/{code}"), vec![], vec![], None))).status, 404);
-    let admin = block_on(t.s.accounts.as_ref().unwrap().admin_jams(t.h.rt.now_ms())).unwrap();
-    assert!(admin.jams.is_empty());
-}
-
-#[test]
-fn jam_removes_idle_guests_while_keeping_active_ones() {
-    use glyph_protocol::jam::{HANDOVER_MS, IDLE_TIMEOUT_MS, LIVE_CLOSE_REMOVED};
-    let none = serde_json::Value::Null;
-    let push = Arc::new(RecPush::default());
-    let t = setup_with(Some(push.clone()));
-    t.s.update_config(|c| c.rate_limit_per_min = 1000);
-    let (host, _, _) = sign_up(&t, "idle_h2");
-    let (ana, _, _) = sign_up(&t, "idle_a2");
-    let (ben, _, _) = sign_up(&t, "idle_b2");
-    let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
-    let code = v["code"].as_str().unwrap().to_string();
-    let at = |p: &str| format!("/v1/jam/{code}{p}");
-    assert_eq!(live(&t, &code, &host.access_token, true).0, 200);
-    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ana.access_token)).0, 200);
-    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ben.access_token)).0, 200);
-    // Drain initial join ops.
-    assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).0, 200);
-    push.take();
-
-    // Advance past 10 minutes in 3-minute steps: host polls /ops and ana syncs /time,
-    // while ben's app is closed (no requests at all).
-    let step = 3 * 60 * 1000;
-    for _ in 0..3 {
-        t.h.rt.advance(step);
-        assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).0, 200);
-        assert_eq!(call(&t, Method::Get, &at("/time"), none.clone(), Some(&ana.access_token)).0, 200);
-    }
-    // 9 minutes elapsed: ben is still in.
-    assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).1["ops"].as_array().unwrap().len(), 0);
-    push.take();
-
-    // Past 10 minutes: host's /ops prunes ben and immediately receives Op::Leave.
-    t.h.rt.advance(60 * 1000 + 1);
-    let (s, v) = call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token));
-    assert_eq!(s, 200);
-    let ops = v["ops"].as_array().unwrap();
-    assert_eq!(ops.len(), 1, "{v}");
-    assert_eq!((ops[0]["from"].as_str(), ops[0]["op"]["op"].as_str()), (Some("idle_b2"), Some("leave")));
-    let sent = push.take();
-    assert!(sent.iter().any(|(_, to, _, close)| to == &jam::To::Member("idle_b2".into()) && *close == Some(LIVE_CLOSE_REMOVED)));
-
-    // Ben gets not_in_jam on state fetch, ana is still in, and ben is not banned so can rejoin.
-    let (s, v) = call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ben.access_token));
-    assert_eq!((s, v["code"].as_str()), (403, Some("not_in_jam")));
-    assert_eq!(call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ana.access_token)).0, 200);
-    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ben.access_token)).0, 200);
-
-    // Host goes offline, ana claims after HANDOVER_MS, and the old host is removed
-    // 10 minutes after they actually went offline.
-    t.h.rt.advance(HANDOVER_MS + 1);
-    let fresh = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": ana.refresh_token}), None).1;
-    let ana_tok = fresh["access_token"].as_str().unwrap().to_string();
-    assert_eq!(call(&t, Method::Post, &at("/claim"), none.clone(), Some(&ana_tok)).0, 200);
-    t.h.rt.advance(IDLE_TIMEOUT_MS - HANDOVER_MS);
-    let fresh_h = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": host.refresh_token}), None).1;
-    let host_tok = fresh_h["access_token"].as_str().unwrap().to_string();
-    let (s, v) = call(&t, Method::Get, &at("?rev=0"), none, Some(&host_tok));
-    assert_eq!((s, v["code"].as_str()), (403, Some("not_in_jam")));
-}
-
-#[test]
-fn jam_position_updates_are_small() {
-    use glyph_protocol::jam::Live;
-    let none = serde_json::Value::Null;
-    let push = Arc::new(RecPush::default());
-    let t = setup_with(Some(push.clone()));
-    t.s.update_config(|c| c.rate_limit_per_min = 1000);
-    let (host, _, _) = sign_up(&t, "now_h");
-    let (ana, _, _) = sign_up(&t, "now_a");
-    let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
-    let code = v["code"].as_str().unwrap().to_string();
-    let at = |p: &str| format!("/v1/jam/{code}{p}");
-    assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ana.access_token)).0, 200);
-    assert_eq!(live(&t, &code, &ana.access_token, true).0, 200);
+    // Position updates (/now) are host-only and emit small Live::Now pushes.
+    let push_n = Arc::new(RecPush::default());
+    let tn = setup_with(Some(push_n.clone()));
+    tn.s.update_config(|c| c.rate_limit_per_min = 1000);
+    let (nh, _, _) = sign_up(&tn, "now_h");
+    let (na, _, _) = sign_up(&tn, "now_a");
+    let (_, vn) = call(&tn, Method::Post, "/v1/jam", serde_json::Value::Null, Some(&nh.access_token));
+    let nc = vn["code"].as_str().unwrap().to_string();
+    let nat = |p: &str| format!("/v1/jam/{nc}{p}");
+    assert_eq!(call(&tn, Method::Post, &nat("/join"), serde_json::Value::Null, Some(&na.access_token)).0, 200);
+    assert_eq!(live(&tn, &nc, &na.access_token, true).0, 200);
     let song = serde_json::json!({"id": "7", "source": "audius", "title": "Song", "artist": "Band", "duration_ms": 200000});
-    let state = serde_json::json!({"code": code, "host": "now_h", "members": [{"handle": "now_a"}], "queue": [{"id": "audius:7", "track": song, "by": "now_a"}],
-        "now": {"track": song, "position_ms": 1000, "playing": true, "at_ms": t.h.rt.now_ms()}});
-    assert_eq!(call(&t, Method::Post, &at("/state"), state.clone(), Some(&host.access_token)).1["rev"], 2);
-    push.take();
-
-    // Only the host moves the position; it raises the revision and keeps the rest.
-    let moved = serde_json::json!({"track": song, "position_ms": 90000, "playing": true, "at_ms": t.h.rt.now_ms()});
-    assert_eq!(call(&t, Method::Post, &at("/now"), moved.clone(), Some(&ana.access_token)).0, 403);
-    let (s, v) = call(&t, Method::Post, &at("/now"), moved, Some(&host.access_token));
+    let nstate = serde_json::json!({"code": nc, "host": "now_h", "members": [{"handle": "now_a"}], "queue": [{"id": "audius:7", "track": song, "by": "now_a"}],
+        "now": {"track": song, "position_ms": 1000, "playing": true, "at_ms": tn.h.rt.now_ms()}});
+    assert_eq!(call(&tn, Method::Post, &nat("/state"), nstate.clone(), Some(&nh.access_token)).1["rev"], 2);
+    push_n.take();
+    let moved = serde_json::json!({"track": song, "position_ms": 90000, "playing": true, "at_ms": tn.h.rt.now_ms()});
+    assert_eq!(call(&tn, Method::Post, &nat("/now"), moved.clone(), Some(&na.access_token)).0, 403);
+    let (s, v) = call(&tn, Method::Post, &nat("/now"), moved, Some(&nh.access_token));
     assert_eq!((s, v["rev"].as_u64()), (200, Some(3)), "{v}");
-    let sent = push.take();
-    assert_eq!(&sent[0].1, &jam::To::Guests);
-    match serde_json::from_str::<Live>(sent[0].2.as_deref().unwrap()).unwrap() {
+    let sent_n = push_n.take();
+    assert_eq!(&sent_n[0].1, &jam::To::Guests);
+    match serde_json::from_str::<Live>(sent_n[0].2.as_deref().unwrap()).unwrap() {
         Live::Now { rev, now, .. } => assert_eq!((rev, now.position_ms), (3, 90000)),
         other => panic!("{other:?}"),
     }
-    let (_, v) = call(&t, Method::Get, &at("?rev=2"), none.clone(), Some(&ana.access_token));
+    let (_, v) = call(&tn, Method::Get, &nat("?rev=2"), serde_json::Value::Null, Some(&na.access_token));
     assert_eq!((v["rev"].as_u64(), v["now"]["position_ms"].as_u64(), v["queue"][0]["id"].as_str()), (Some(3), Some(90000), Some("audius:7")));
-
-    // A full publish after it wins again.
-    assert_eq!(call(&t, Method::Post, &at("/state"), state, Some(&host.access_token)).1["rev"], 4);
-    let (_, v) = call(&t, Method::Get, &at("?rev=3"), none, Some(&ana.access_token));
+    assert_eq!(call(&tn, Method::Post, &nat("/state"), nstate, Some(&nh.access_token)).1["rev"], 4);
+    let (_, v) = call(&tn, Method::Get, &nat("?rev=3"), serde_json::Value::Null, Some(&na.access_token));
     assert_eq!((v["rev"].as_u64(), v["now"]["position_ms"].as_u64()), (Some(4), Some(1000)));
 }
 
 #[test]
-fn browser_link_security_routes_password_recovery_and_delete() {
-    let t = setup();
-    let (s, _, old_rc) = sign_up(&t, "secweb");
+fn jam_idle_host_and_guest_timeouts() {
+    use glyph_protocol::jam::{HANDOVER_MS, IDLE_TIMEOUT_MS, LIVE_CLOSE_ENDED, LIVE_CLOSE_REMOVED};
+    {
+        let none = serde_json::Value::Null;
+        let push = Arc::new(RecPush::default());
+        let t = setup_with(Some(push.clone()));
+        t.s.update_config(|c| c.rate_limit_per_min = 1000);
+        let (host, _, _) = sign_up(&t, "idle_h");
+        let (ana, _, _) = sign_up(&t, "idle_a");
+        let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
+        let code = v["code"].as_str().unwrap().to_string();
+        let at = |p: &str| format!("/v1/jam/{code}{p}");
+        assert_eq!(live(&t, &code, &host.access_token, true).0, 200);
+        assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ana.access_token)).0, 200);
+        push.take();
+        t.h.rt.advance(IDLE_TIMEOUT_MS - 1);
+        assert_eq!(call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ana.access_token)).0, 200);
+        t.h.rt.advance(1);
+        let (s, v) = call(&t, Method::Get, &at("?rev=0"), none, Some(&host.access_token));
+        assert_eq!((s, v["code"].as_str()), (404, Some("jam_ended")));
+        let sent = push.take();
+        assert!(sent.iter().any(|(_, to, _, close)| to == &jam::To::All && *close == Some(LIVE_CLOSE_ENDED)));
+        assert_eq!(block_on(t.s.handle(Request::new(Method::Get, &format!("/jam/{code}"), vec![], vec![], None))).status, 404);
+        let admin = block_on(t.s.accounts.as_ref().unwrap().admin_jams(t.h.rt.now_ms())).unwrap();
+        assert!(admin.jams.is_empty());
+    }
+    {
+        let none = serde_json::Value::Null;
+        let push = Arc::new(RecPush::default());
+        let t = setup_with(Some(push.clone()));
+        t.s.update_config(|c| c.rate_limit_per_min = 1000);
+        let (host, _, _) = sign_up(&t, "idle_h2");
+        let (ana, _, _) = sign_up(&t, "idle_a2");
+        let (ben, _, _) = sign_up(&t, "idle_b2");
+        let (_, v) = call(&t, Method::Post, "/v1/jam", none.clone(), Some(&host.access_token));
+        let code = v["code"].as_str().unwrap().to_string();
+        let at = |p: &str| format!("/v1/jam/{code}{p}");
+        assert_eq!(live(&t, &code, &host.access_token, true).0, 200);
+        assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ana.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ben.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).0, 200);
+        push.take();
 
-    // 1. Set password via browser link token.
-    let (st, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&s.access_token));
-    assert_eq!(st, 200, "{v}");
-    let link_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
-    let (_, info) = call(&t, Method::Post, "/v1/account/login/info", serde_json::json!({"login_id": link_id}), None);
-    assert_eq!((info["link"].as_bool(), info["has_password"].as_bool()), (Some(true), Some(false)));
-    let (st, v) = call(&t, Method::Post, "/v1/account/link/password", serde_json::json!({"login_id": link_id, "salt": b64(&[7u8; 16]), "key": b64(&[3u8; 32])}), None);
-    assert_eq!((st, v["password_saved"].as_bool()), (200, Some(true)));
-    assert_eq!(pw_login(&t, "secweb", &[3; 32]).0, 200);
-    // Consumed token cannot be reused.
-    let (st, _) = call(&t, Method::Post, "/v1/account/link/recovery_code", serde_json::json!({"login_id": link_id}), None);
-    assert_ne!(st, 200);
+        let step = 3 * 60 * 1000;
+        for _ in 0..3 {
+            t.h.rt.advance(step);
+            assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).0, 200);
+            assert_eq!(call(&t, Method::Get, &at("/time"), none.clone(), Some(&ana.access_token)).0, 200);
+        }
+        assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token)).1["ops"].as_array().unwrap().len(), 0);
+        push.take();
 
-    // 2. Rotate recovery code via new link token; info reports has_password=true.
-    let (_, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&s.access_token));
-    let link_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
-    let (_, info) = call(&t, Method::Post, "/v1/account/login/info", serde_json::json!({"login_id": link_id}), None);
-    assert_eq!(info["has_password"].as_bool(), Some(true));
-    let (st, v) = call(&t, Method::Post, "/v1/account/link/recovery_code", serde_json::json!({"login_id": link_id}), None);
-    let new_rc = v["recovery_code"].as_str().unwrap().to_string();
-    assert_eq!(st, 200);
-    assert!(new_rc.starts_with("glyph-rc-"));
-    assert_ne!(new_rc, old_rc);
+        t.h.rt.advance(60 * 1000 + 1);
+        let (s, v) = call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), Some(&host.access_token));
+        assert_eq!(s, 200);
+        let ops = v["ops"].as_array().unwrap();
+        assert_eq!(ops.len(), 1, "{v}");
+        assert_eq!((ops[0]["from"].as_str(), ops[0]["op"]["op"].as_str()), (Some("idle_b2"), Some("leave")));
+        let sent = push.take();
+        assert!(sent.iter().any(|(_, to, _, close)| to == &jam::To::Member("idle_b2".into()) && *close == Some(LIVE_CLOSE_REMOVED)));
 
-    // 3. Delete account via link token requires matching handle.
-    let (_, v) = call(&t, Method::Post, "/v1/account/passkey/link", serde_json::Value::Null, Some(&s.access_token));
-    let link_id = v["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
-    let (st, _) = call(&t, Method::Post, "/v1/account/link/delete", serde_json::json!({"login_id": link_id, "confirm_handle": "wrong"}), None);
-    assert_eq!(st, 400);
-    let (st, v) = call(&t, Method::Post, "/v1/account/link/delete", serde_json::json!({"login_id": link_id, "confirm_handle": "@SecWeb"}), None);
-    assert_eq!((st, v["deleted"].as_bool()), (200, Some(true)));
-    let (st, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&s.access_token));
-    assert_eq!(st, 401);
+        let (s, v) = call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ben.access_token));
+        assert_eq!((s, v["code"].as_str()), (403, Some("not_in_jam")));
+        assert_eq!(call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ana.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ben.access_token)).0, 200);
+
+        t.h.rt.advance(HANDOVER_MS + 1);
+        let fresh = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": ana.refresh_token}), None).1;
+        let ana_tok = fresh["access_token"].as_str().unwrap().to_string();
+        assert_eq!(call(&t, Method::Post, &at("/claim"), none.clone(), Some(&ana_tok)).0, 200);
+        t.h.rt.advance(IDLE_TIMEOUT_MS - HANDOVER_MS);
+        let fresh_h = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": host.refresh_token}), None).1;
+        let host_tok = fresh_h["access_token"].as_str().unwrap().to_string();
+        let (s, v) = call(&t, Method::Get, &at("?rev=0"), none, Some(&host_tok));
+        assert_eq!((s, v["code"].as_str()), (403, Some("not_in_jam")));
+    }
 }
 
 #[test]
@@ -1988,176 +1905,65 @@ fn mcp_access_is_saved_merged_and_checked() {
 }
 
 #[test]
-fn sync_uses_dedicated_quota_without_global_lockout() {
-    let t = setup();
-    let (session, _, _) = sign_up(&t, "sync_quota");
-    t.s.update_config(|c| c.rate_limit_per_min = 1);
-    t.h.rt.advance(61_000);
+fn sync_quota_and_account_storage_limits() {
+    {
+        let t = setup();
+        let (session, _, _) = sign_up(&t, "sync_quota");
+        t.s.update_config(|c| c.rate_limit_per_min = 1);
+        t.h.rt.advance(61_000);
 
-    // Sync gets 10x * 4 = 40 requests/min even at rate_limit_per_min = 1,
-    // without eating into the regular API quota or triggering a 15-minute lockout.
-    for _ in 0..40 {
-        let (st, _) = call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some(&session.access_token));
-        assert_eq!(st, 200);
+        for _ in 0..40 {
+            assert_eq!(call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some(&session.access_token)).0, 200);
+        }
+        for _ in 0..20 {
+            let (st, body) = call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some(&session.access_token));
+            assert_eq!((st, body["code"].as_str()), (429, Some("rate_limited")));
+        }
+        assert_eq!(call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&session.access_token)).0, 200);
+        assert_ne!(call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some("forged")).0, 429);
+        let (st, body) = call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some("forged"));
+        assert_eq!((st, body["code"].as_str()), (429, Some("rate_limited")));
+        t.h.rt.advance(61_000);
+        assert_eq!(call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some(&session.access_token)).0, 200);
     }
+    {
+        let t = setup();
+        t.s.update_config(|c| c.account_max_mb = 1);
+        let (s, _, _) = sign_up(&t, "quota_user");
+        let now = t.h.rt.now_ms();
 
-    // Request #41..#60 hits soft 429 rate_limited, never temporarily_blocked.
-    for _ in 0..20 {
-        let (st, body) = call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some(&session.access_token));
-        assert_eq!(st, 429);
-        assert_eq!(body["code"].as_str(), Some("rate_limited"));
+        let (st, v) = call(&t, Method::Get, "/v1/account/storage", serde_json::Value::Null, Some(&s.access_token));
+        assert_eq!((st, v["used_bytes"].as_u64(), v["limit_bytes"].as_u64()), (200, Some(0), Some(1_000_000)));
+
+        let big = "x".repeat(300_000);
+        for k in ["a", "b", "c"] {
+            let it = item("note", k, Some(serde_json::json!({ "d": big })), now);
+            assert_eq!(call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [it] }), Some(&s.access_token)).0, 200);
+        }
+        let (_, v) = call(&t, Method::Get, "/v1/account/storage", serde_json::Value::Null, Some(&s.access_token));
+        let used = v["used_bytes"].as_u64().unwrap();
+        assert!(used > 900_000 && used < 1_000_000, "used={used}");
+
+        let over = item("note", "d", Some(serde_json::json!({ "d": "y".repeat(200_000) })), now);
+        let (st, v) = call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [over.clone()] }), Some(&s.access_token));
+        assert_eq!((st, v["code"].as_str()), (413, Some("account_full")));
+
+        let del = SyncItem { kind: "note".into(), key: "c".into(), value: None, updated_at: now + 1, deleted: true, rev: 0 };
+        assert_eq!(call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [del] }), Some(&s.access_token)).0, 200);
+        assert_eq!(call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [over] }), Some(&s.access_token)).0, 200);
+
+        let pic = {
+            let img = ::image::DynamicImage::ImageRgba8(::image::RgbaImage::from_pixel(32, 32, ::image::Rgba([12, 34, 56, 255])));
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, ::image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let sha = hex(&Sha256::digest(&pic));
+        let bearer = vec![("authorization".to_string(), format!("Bearer {}", s.access_token))];
+        assert_eq!(block_on(t.s.handle(Request::new(Method::Put, &format!("/v1/sync/covers/{sha}"), bearer, pic, None))).status, 200);
+        let (_, after_cover) = call(&t, Method::Get, "/v1/account/storage", serde_json::Value::Null, Some(&s.access_token));
+        assert!(after_cover["used_bytes"].as_u64().unwrap() > 800_000);
     }
-
-    // Regular authenticated API routes still work normally in the same window.
-    let (st, _) = call(&t, Method::Get, "/v1/account", serde_json::Value::Null, Some(&session.access_token));
-    assert_eq!(st, 200);
-
-    // Forged bearer tokens on sync routes never get the sync multiplier.
-    for _ in 0..1 {
-        let (st, _) = call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some("forged"));
-        assert_ne!(st, 429);
-    }
-    let (st, body) = call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some("forged"));
-    assert_eq!(st, 429);
-    assert_eq!(body["code"].as_str(), Some("rate_limited"));
-
-    // After the 60s window resets, sync works again.
-    t.h.rt.advance(61_000);
-    let (st, _) = call(&t, Method::Get, "/v1/sync/pull?since=0", serde_json::Value::Null, Some(&session.access_token));
-    assert_eq!(st, 200);
-}
-
-#[test]
-fn account_storage_limit_caps_sync_and_pictures_and_allows_deletes() {
-    let t = setup();
-    // 1 MB account cap so we can fill it in a few pushes.
-    t.s.update_config(|c| c.account_max_mb = 1);
-    let (s, _, _) = sign_up(&t, "quota_user");
-    let now = t.h.rt.now_ms();
-
-    let (st, v) = call(&t, Method::Get, "/v1/account/storage", serde_json::Value::Null, Some(&s.access_token));
-    assert_eq!((st, v["used_bytes"].as_u64(), v["limit_bytes"].as_u64()), (200, Some(0), Some(1_000_000)));
-
-    // Push ~900 KB across three items -> fits.
-    let big = "x".repeat(300_000);
-    for k in ["a", "b", "c"] {
-        let it = item("note", k, Some(serde_json::json!({ "d": big })), now);
-        let (st, v) = call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [it] }), Some(&s.access_token));
-        assert_eq!(st, 200, "{v}");
-    }
-    let (st, v) = call(&t, Method::Get, "/v1/account/storage", serde_json::Value::Null, Some(&s.access_token));
-    assert_eq!(st, 200);
-    let used = v["used_bytes"].as_u64().unwrap();
-    assert!(used > 900_000 && used < 1_000_000, "used={used}");
-
-    // Another 200 KB pushes past 1 MB -> 413 account_full.
-    let over = item("note", "d", Some(serde_json::json!({ "d": "y".repeat(200_000) })), now);
-    let (st, v) = call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [over.clone()] }), Some(&s.access_token));
-    assert_eq!((st, v["code"].as_str()), (413, Some("account_full")));
-
-    // Deleting an existing item always goes through and frees room.
-    let del = SyncItem { kind: "note".into(), key: "c".into(), value: None, updated_at: now + 1, deleted: true, rev: 0 };
-    let (st, v) = call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [del] }), Some(&s.access_token));
-    assert_eq!(st, 200, "{v}");
-
-    // Now the 200 KB item fits.
-    let (st, v) = call(&t, Method::Post, "/v1/sync/push", serde_json::json!({ "items": [over] }), Some(&s.access_token));
-    assert_eq!(st, 200, "{v}");
-
-    // Cover upload counts toward storage and is stored as WebP.
-    let pic = {
-        let img = ::image::DynamicImage::ImageRgba8(::image::RgbaImage::from_pixel(32, 32, ::image::Rgba([12, 34, 56, 255])));
-        let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, ::image::ImageFormat::Png).unwrap();
-        out.into_inner()
-    };
-    let sha = hex(&Sha256::digest(&pic));
-    let bearer = vec![("authorization".to_string(), format!("Bearer {}", s.access_token))];
-    let r = block_on(t.s.handle(Request::new(Method::Put, &format!("/v1/sync/covers/{sha}"), bearer.clone(), pic, None)));
-    assert_eq!(r.status, 200);
-    let (_, after_cover) = call(&t, Method::Get, "/v1/account/storage", serde_json::Value::Null, Some(&s.access_token));
-    assert!(after_cover["used_bytes"].as_u64().unwrap() > 800_000);
-}
-
-#[test]
-fn profiles_show_follows_badges_and_the_song_playing_now() {
-    let t = setup();
-    let (owner, _, _) = sign_up(&t, "owner");
-    let (viewer, _, _) = sign_up(&t, "viewer");
-    let track = serde_json::json!({"title": "Song", "artist": "Band"});
-
-    // A private profile cannot be followed; nor can you follow yourself.
-    let (s, _) = call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!(s, 404);
-    let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "show_recent": true, "show_now": true}), Some(&owner.access_token));
-    assert_eq!(s, 200);
-    let (s, _) = call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&owner.access_token));
-    assert_eq!(s, 400);
-
-    let (s, v) = call(&t, Method::Put, "/v1/profiles/@Owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!(s, 200, "{v}");
-    assert_eq!((v["followers"].as_u64(), v["follows"].as_bool()), (Some(1), Some(true)));
-    // Twice is still one.
-    call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!((v["followers"].as_u64(), v["following"].as_u64(), v["follows"].as_bool()), (Some(1), Some(0), Some(true)));
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/viewer", serde_json::Value::Null, Some(&owner.access_token));
-    assert_eq!((v["followers"].as_u64(), v["following"].as_u64(), v["follows"].as_bool()), (Some(0), Some(1), Some(false)));
-
-    // Accounts from the first months get the early badge.
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!(v["badges"], serde_json::json!(["early"]));
-
-    // The song playing now: shown while switched on, gone on stop.
-    let (s, v) = call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
-    assert_eq!((s, v["stored"].as_bool()), (200, Some(true)));
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!(v["now"]["track"], track);
-    let (s, _) = call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": "x"}), Some(&owner.access_token));
-    assert_eq!(s, 400);
-    call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": null}), Some(&owner.access_token));
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert!(v.get("now").is_none(), "{v}");
-    // Switching it off hides it.
-    call(&t, Method::Put, "/v1/profile/now", serde_json::json!({"track": track}), Some(&owner.access_token));
-    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_now": false}), Some(&owner.access_token));
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert!(v.get("now").is_none(), "{v}");
-
-    // Top artists only while switched on; the section order is the owner's.
-    let (_, v) = call(&t, Method::Put, "/v1/profile/artists", serde_json::json!({"names": ["Band"]}), Some(&owner.access_token));
-    assert_eq!(v["stored"], false);
-    let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_artists": true, "sections": ["artists", "bogus", "top", "artists"]}), Some(&owner.access_token));
-    assert_eq!(s, 200, "{v}");
-    assert_eq!(v["sections"], serde_json::json!(["artists", "top", "now", "playlists", "recent"]));
-    call(&t, Method::Put, "/v1/profile/artists", serde_json::json!({"names": ["Band", " ", "Other"]}), Some(&owner.access_token));
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!((v["artists"].clone(), v["sections"][0].clone()), (serde_json::json!(["Band", "Other"]), serde_json::json!("artists")));
-    call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_artists": false}), Some(&owner.access_token));
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!(v["artists"], serde_json::json!([]));
-
-    // Links and colour: cleaned, one per service, shown to others.
-    let links = serde_json::json!([
-        {"kind": "discord", "value": "@v0rt1s"},
-        {"kind": "website", "value": "example.com/me", "plate": true},
-        {"kind": "discord", "value": "second"},
-        {"kind": "github", "value": ""},
-    ]);
-    let (s, v) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"links": links, "color": "#FF4FA3"}), Some(&owner.access_token));
-    assert_eq!(s, 200, "{v}");
-    assert_eq!(v["links"], serde_json::json!([{"kind": "discord", "value": "v0rt1s"}, {"kind": "website", "value": "https://example.com/me", "plate": true}]));
-    assert_eq!(v["color"], "#ff4fa3");
-    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!((v["links"].as_array().map(|a| a.len()), v["color"].as_str()), (Some(2), Some("#ff4fa3")));
-    for bad in [serde_json::json!({"links": [{"kind": "myspace", "value": "x"}]}), serde_json::json!({"links": [{"kind": "x", "value": "a b"}]}), serde_json::json!({"links": [{"kind": "website", "value": "javascript:alert(1)"}]}), serde_json::json!({"color": "red"})] {
-        let (s, _) = call(&t, Method::Patch, "/v1/profile", bad, Some(&owner.access_token));
-        assert_eq!(s, 400);
-    }
-
-    // Unfollow.
-    let (s, v) = call(&t, Method::Delete, "/v1/profiles/owner/follow", serde_json::Value::Null, Some(&viewer.access_token));
-    assert_eq!((s, v["followers"].as_u64(), v["follows"].as_bool()), (200, Some(0), Some(false)));
 }
 
 fn collab_song(id: &str, title: &str) -> serde_json::Value {
@@ -2288,71 +2094,52 @@ fn collab_invite_link_accept_edit_and_leave() {
     assert_eq!(profile["collab"], serde_json::json!([]));
     let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&stranger.access_token));
     assert_eq!(s, 404);
-}
 
-#[test]
-fn collab_direct_invite_decline_accept_and_owner_removes_member() {
-    let t = setup();
-    let (owner, _, _) = sign_up(&t, "downer");
-    let (friend, _, _) = sign_up(&t, "dfriend");
-    let (other, _, _) = sign_up(&t, "dother");
-    let now = t.h.rt.now_ms();
-    // No readable copy yet: the invite carries the name.
-    let invite = |who: &str| call(&t, Method::Post, "/v1/collab/downer/p9/invite", serde_json::json!({"handle": who, "name": "Draft"}), Some(&owner.access_token));
+    // Direct invite: decline, accept, not-ready gate, owner removal, and account deletion cleanup.
+    let td = setup();
+    let (downer, _, _) = sign_up(&td, "downer");
+    let (dfriend, _, _) = sign_up(&td, "dfriend");
+    let (dother, _, _) = sign_up(&td, "dother");
+    let dnow = td.h.rt.now_ms();
+    let invite = |who: &str| call(&td, Method::Post, "/v1/collab/downer/p9/invite", serde_json::json!({"handle": who, "name": "Draft"}), Some(&downer.access_token));
     assert_eq!(invite("nobody_here").0, 404);
     assert_eq!(invite("downer").0, 400);
     assert_eq!(invite("dfriend").0, 200);
     assert_eq!(invite("dfriend").0, 200);
-    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
+    let (_, list) = call(&td, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&dfriend.access_token));
     assert_eq!(list["invites"].as_array().map(|a| a.len()), Some(1));
     assert_eq!((list["invites"][0]["direct"].as_bool(), list["invites"][0]["name"].as_str()), (Some(true), Some("Draft")));
-    let code = list["invites"][0]["code"].as_str().unwrap().to_string();
-    // Only the invitee sees it.
-    let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&other.access_token));
-    assert_eq!(s, 404);
-    let (s, _) = call(&t, Method::Delete, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&other.access_token));
-    assert_eq!(s, 404);
-    // Decline.
-    let (s, _) = call(&t, Method::Delete, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
-    assert_eq!(s, 200);
-    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
-    assert_eq!(list["invites"].as_array().map(|a| a.len()), Some(0));
-    // Invite again and accept: the invite is used up.
+    let dcode = list["invites"][0]["code"].as_str().unwrap().to_string();
+    assert_eq!(call(&td, Method::Get, &format!("/v1/collab/invites/{dcode}"), serde_json::Value::Null, Some(&dother.access_token)).0, 404);
+    assert_eq!(call(&td, Method::Delete, &format!("/v1/collab/invites/{dcode}"), serde_json::Value::Null, Some(&dother.access_token)).0, 404);
+    assert_eq!(call(&td, Method::Delete, &format!("/v1/collab/invites/{dcode}"), serde_json::Value::Null, Some(&dfriend.access_token)).0, 200);
+    assert_eq!(call(&td, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&dfriend.access_token)).1["invites"].as_array().map(|a| a.len()), Some(0));
+
     assert_eq!(invite("dfriend").0, 200);
-    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&friend.access_token));
-    let code = list["invites"][0]["code"].as_str().unwrap().to_string();
-    let (s, v) = call(&t, Method::Post, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
+    let dcode = call(&td, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&dfriend.access_token)).1["invites"][0]["code"].as_str().unwrap().to_string();
+    let (s, v) = call(&td, Method::Post, &format!("/v1/collab/invites/{dcode}"), serde_json::Value::Null, Some(&dfriend.access_token));
     assert_eq!((s, v["name"].as_str(), v["role"].as_str()), (200, Some("Draft"), Some("member")), "{v}");
-    let (s, _) = call(&t, Method::Get, &format!("/v1/collab/invites/{code}"), serde_json::Value::Null, Some(&friend.access_token));
-    assert_eq!(s, 404);
+    assert_eq!(call(&td, Method::Get, &format!("/v1/collab/invites/{dcode}"), serde_json::Value::Null, Some(&dfriend.access_token)).0, 404);
     assert_eq!(invite("dfriend").0, 400);
 
-    // Until the owner's device pushes the playlist plain, it is not ready.
-    let (s, v) = call(&t, Method::Get, "/v1/collab/downer/p9", serde_json::Value::Null, Some(&friend.access_token));
+    let (s, v) = call(&td, Method::Get, "/v1/collab/downer/p9", serde_json::Value::Null, Some(&dfriend.access_token));
     assert_eq!((s, v["ready"].as_bool(), v["tracks"].as_array().map(|a| a.len())), (200, Some(false), Some(0)), "{v}");
-    let (s, v) = call(&t, Method::Post, "/v1/collab/downer/p9/edit", serde_json::json!({"add": [collab_song("a1", "Alpha")]}), Some(&friend.access_token));
+    let (s, v) = call(&td, Method::Post, "/v1/collab/downer/p9/edit", serde_json::json!({"add": [collab_song("a1", "Alpha")]}), Some(&dfriend.access_token));
     assert_eq!((s, v["code"].as_str()), (409, Some("not_ready")), "{v}");
-    let items = vec![item("playlist", "p9", Some(serde_json::json!({"name": "Real name", "tracks": []})), now)];
-    call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items": items}), Some(&owner.access_token));
-    let (s, v) = call(&t, Method::Post, "/v1/collab/downer/p9/edit", serde_json::json!({"add": [collab_song("a1", "Alpha")]}), Some(&friend.access_token));
+    let items = vec![item("playlist", "p9", Some(serde_json::json!({"name": "Real name", "tracks": []})), dnow)];
+    call(&td, Method::Post, "/v1/sync/push", serde_json::json!({"items": items}), Some(&downer.access_token));
+    let (s, v) = call(&td, Method::Post, "/v1/collab/downer/p9/edit", serde_json::json!({"add": [collab_song("a1", "Alpha")]}), Some(&dfriend.access_token));
     assert_eq!((s, v["ready"].as_bool(), v["name"].as_str()), (200, Some(true), Some("Real name")), "{v}");
 
-    // The member's limits: nobody removes somebody else but the owner.
-    let (s, _) = call(&t, Method::Delete, "/v1/collab/downer/p9/members/dother", serde_json::Value::Null, Some(&friend.access_token));
-    assert_eq!(s, 403);
-    let (s, _) = call(&t, Method::Delete, "/v1/collab/downer/p9/members/dfriend", serde_json::Value::Null, Some(&owner.access_token));
-    assert_eq!(s, 200);
-    let (s, _) = call(&t, Method::Delete, "/v1/collab/downer/p9/members/dfriend", serde_json::Value::Null, Some(&owner.access_token));
-    assert_eq!(s, 404);
-    let (s, _) = call(&t, Method::Get, "/v1/collab/downer/p9", serde_json::Value::Null, Some(&friend.access_token));
-    assert_eq!(s, 404);
+    assert_eq!(call(&td, Method::Delete, "/v1/collab/downer/p9/members/dother", serde_json::Value::Null, Some(&dfriend.access_token)).0, 403);
+    assert_eq!(call(&td, Method::Delete, "/v1/collab/downer/p9/members/dfriend", serde_json::Value::Null, Some(&downer.access_token)).0, 200);
+    assert_eq!(call(&td, Method::Delete, "/v1/collab/downer/p9/members/dfriend", serde_json::Value::Null, Some(&downer.access_token)).0, 404);
+    assert_eq!(call(&td, Method::Get, "/v1/collab/downer/p9", serde_json::Value::Null, Some(&dfriend.access_token)).0, 404);
 
-    // Deleting the account takes members and invites with it.
     assert_eq!(invite("dother").0, 200);
-    call(&t, Method::Post, "/v1/collab/downer/p9/invite", serde_json::json!({"handle": "dfriend"}), Some(&owner.access_token));
-    let (s, _) = call(&t, Method::Delete, "/v1/account", serde_json::json!({"confirm_handle": "downer"}), Some(&owner.access_token));
-    assert_eq!(s, 200);
-    let (_, list) = call(&t, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&other.access_token));
+    call(&td, Method::Post, "/v1/collab/downer/p9/invite", serde_json::json!({"handle": "dfriend"}), Some(&downer.access_token));
+    assert_eq!(call(&td, Method::Delete, "/v1/account", serde_json::json!({"confirm_handle": "downer"}), Some(&downer.access_token)).0, 200);
+    let (_, list) = call(&td, Method::Get, "/v1/collab", serde_json::Value::Null, Some(&dother.access_token));
     assert_eq!((list["invites"].as_array().map(|a| a.len()), list["playlists"].as_array().map(|a| a.len())), (Some(0), Some(0)));
 }
 

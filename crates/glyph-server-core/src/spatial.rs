@@ -344,17 +344,14 @@ mod tests {
     }
 
     #[test]
-    fn keys_ignore_source_and_title_suffixes() {
+    fn keys_and_recording_matching() {
         let a = song("Money", ProviderId::Deezer);
         let b = song("Money (2011 Remaster)", ProviderId::Spotify);
         assert_eq!(song_key(&a), song_key(&b));
         let mut empty = a.clone();
         empty.artist.clear();
         assert_eq!(song_key(&empty), None);
-    }
 
-    #[test]
-    fn matches_only_the_same_recording() {
         let song = song("Money (2011 Remaster)", ProviderId::Deezer);
         assert!(same_song(&song, &track("x", ProviderId::YouTube, "Pink Floyd - Money 5.1 Surround", "Some Channel", 384)));
         assert!(same_song(&song, &track("x", ProviderId::YouTube, "Money [5.1]", "Pink Floyd", 382)));
@@ -368,45 +365,34 @@ mod tests {
     }
 
     #[test]
-    fn answers_cached_facts_without_asking_youtube() {
+    fn cached_facts_validation_and_failed_checks() {
         let h = harness(Default::default());
         instant(&h);
         let t = song("Money", ProviderId::YouTube);
         let entry = Entry { channels: 6, video_id: Some("aaaaaaaaaaa".into()), alternative: true, checked: 1 };
         block_on(cache::put_json(&*h.svc.cache, &song_key(&t).unwrap(), &entry, FOUND_TTL_S));
-        let req = SpatialCheckRequest {
-            items: vec![SpatialCheckItem { track: t.clone(), video: None }],
-        };
+        let req = SpatialCheckRequest { items: vec![SpatialCheckItem { track: t.clone(), video: None }] };
         let got = block_on(check(&h.svc, "install", req)).unwrap();
-        assert_eq!(got.facts.len(), 1);
         let fact = got.facts[0].as_ref().unwrap();
         assert_eq!((fact.channels, fact.video_id.as_str(), fact.alternative), (6, "aaaaaaaaaaa", true));
-    }
 
-    #[test]
-    fn rejects_too_many_items_and_does_not_keep_a_failed_check() {
-        let h = harness(Default::default());
-        instant(&h);
-        let t = song("Money", ProviderId::YouTube);
+        let h2 = harness(Default::default());
+        instant(&h2);
         let many = SpatialCheckRequest {
             items: (0..=MAX_ITEMS).map(|_| SpatialCheckItem { track: t.clone(), video: None }).collect(),
         };
-        assert_eq!(block_on(check(&h.svc, "install", many)).unwrap_err().status, 400);
+        assert_eq!(block_on(check(&h2.svc, "install", many)).unwrap_err().status, 400);
         block_on(async {
-            // No yt-dlp at all: the check could not run, so nothing is kept
-            // and the next request tries again instead of "no surround".
-            let req = || SpatialCheckRequest {
-                items: vec![SpatialCheckItem { track: t.clone(), video: None }],
-            };
-            let got = check(&h.svc, "install", req()).await.unwrap();
+            let req = SpatialCheckRequest { items: vec![SpatialCheckItem { track: t.clone(), video: None }] };
+            let got = check(&h2.svc, "install", req).await.unwrap();
             assert!(got.facts[0].is_none());
             assert_eq!(got.pending, vec![0], "an unfinished check is reported, not taken for stereo");
-            assert!(cache::get_json::<Entry>(&*h.svc.cache, &song_key(&t).unwrap()).await.is_none());
+            assert!(cache::get_json::<Entry>(&*h2.svc.cache, &song_key(&t).unwrap()).await.is_none());
         });
     }
 
     #[test]
-    fn keeps_a_found_multichannel_version() {
+    fn keeps_multichannel_version_and_prefers_r_dlp() {
         let h = harness_with_ytdlp(Default::default());
         instant(&h);
         h.cmds.on(
@@ -415,10 +401,7 @@ mod tests {
         );
         let t = song("Money", ProviderId::YouTube);
         let req = SpatialCheckRequest {
-            items: vec![SpatialCheckItem {
-                track: t.clone(),
-                video: Some(VideoId::parse("aaaaaaaaaaa").unwrap()),
-            }],
+            items: vec![SpatialCheckItem { track: t.clone(), video: Some(VideoId::parse("aaaaaaaaaaa").unwrap()) }],
         };
         block_on(async {
             let got = check(&h.svc, "install", req).await.unwrap();
@@ -427,25 +410,20 @@ mod tests {
             let kept: Entry = cache::get_json(&*h.svc.cache, &song_key(&t).unwrap()).await.unwrap();
             assert_eq!((kept.channels, kept.video_id.as_deref()), (6, Some("aaaaaaaaaaa")));
             assert!(got.pending.is_empty());
-            // The video's own answer is kept too, so an unfinished song resumes.
             assert_eq!(cache::get_json::<u8>(&*h.svc.cache, &video_key("aaaaaaaaaaa")).await, Some(6));
         });
-    }
 
-    #[test]
-    fn asks_r_dlp_before_yt_dlp() {
-        let h = harness_with_ytdlp(Default::default());
-        instant(&h);
-        h.cmds.surround.lock().unwrap().push(("aaaaaaaaaaa".into(), 6));
-        let t = song("Money", ProviderId::YouTube);
-        let req = SpatialCheckRequest {
+        let h2 = harness_with_ytdlp(Default::default());
+        instant(&h2);
+        h2.cmds.surround.lock().unwrap().push(("aaaaaaaaaaa".into(), 6));
+        let req2 = SpatialCheckRequest {
             items: vec![SpatialCheckItem { track: t, video: Some(VideoId::parse("aaaaaaaaaaa").unwrap()) }],
         };
         block_on(async {
-            let got = check(&h.svc, "install", req).await.unwrap();
+            let got = check(&h2.svc, "install", req2).await.unwrap();
             assert_eq!(got.facts[0].as_ref().unwrap().channels, 6);
-            assert_eq!(h.cmds.call_count("r-dlp surround aaaaaaaaaaa"), 1);
-            assert_eq!(h.cmds.call_count("--dump-json --skip-download"), 0, "no yt-dlp dump when r-dlp answers");
+            assert_eq!(h2.cmds.call_count("r-dlp surround aaaaaaaaaaa"), 1);
+            assert_eq!(h2.cmds.call_count("--dump-json --skip-download"), 0, "no yt-dlp dump when r-dlp answers");
         });
     }
 }

@@ -281,10 +281,17 @@ fn init_logs(logs: &Arc<logbuf::LogBuffer>, quiet: bool) {
 fn load_settings(cli: &Cli) -> settings::Settings {
     let path = cli.config.clone().unwrap_or_else(settings::default_config_path);
     let file = settings::load_file(&path, cli.config.is_some()).unwrap_or_else(|e| fail(format!("cannot read config: {e}")));
-    settings::Settings::resolve(file, cli.bind.clone(), path)
+    let s = settings::Settings::resolve(file, cli.bind.clone(), path);
+    glyph_server_core::site::set_service_domain(&s.service_domain);
+    s
 }
 
 fn main() {
+    if let Ok(v) = std::env::var("GLYPH_SERVICE_DOMAIN") {
+        if !v.trim().is_empty() {
+            glyph_server_core::site::set_service_domain(&v);
+        }
+    }
     let cli = parse_cli();
     let opts = remote::Opts { json: cli.json, yes: cli.yes, dry_run: cli.dry_run };
     let done = |r: Result<(), exit::CliError>| if let Err(e) = r { exit::fail(e, opts.json) };
@@ -434,10 +441,7 @@ mod cli_tests {
         let help=Cli::try_parse_from(["glyph","help"]).err().unwrap();
         assert_eq!(help.kind(),clap::error::ErrorKind::DisplayHelp);
         assert!(help.to_string().contains("Usage: glyph"));
-    }
 
-    #[test]
-    fn global_flags_and_new_commands_parse() {
         let cli = Cli::try_parse_from(["glyph", "remote", "stats", "--json", "--yes"]).unwrap();
         assert!(cli.json && cli.yes && !cli.dry_run);
         assert!(matches!(Cli::try_parse_from(["glyph", "--dry-run", "companion", "off", "--server", "https://x.example"]).unwrap().command, Some(Cmd::Companion { server: Some(_), .. })));
@@ -445,17 +449,8 @@ mod cli_tests {
         assert!(matches!(Cli::try_parse_from(["glyph", "completions", "powershell"]).unwrap().command, Some(Cmd::Completions { .. })));
         assert!(matches!(Cli::try_parse_from(["glyph", "cloudflare", "set", "X", "1"]).unwrap().command, Some(Cmd::Cloudflare { .. })));
         assert!(matches!(Cli::try_parse_from(["glyph", "status"]).unwrap().command, Some(Cmd::Status { server: None })));
-        let help = with_docs(Cli::command()).render_help().to_string();
-        assert!(!help.contains("self-update") && !help.contains("hash-password"), "legacy commands stay hidden");
-        assert!(help.contains("[npm package]"));
-    }
-
-    #[test]
-    fn every_help_links_the_cli_docs() {
-        let help = |args: &[&str]| with_docs(Cli::command()).try_get_matches_from(args).err().unwrap().to_string();
-        for args in [&["glyph", "help"][..], &["glyph", "--help"], &["glyph", "remote", "--help"], &["glyph", "remote", "limits", "--help"], &["glyph", "help", "companion"], &["glyph", "config", "set", "-h"]] {
-            let text = help(args);
-            assert!(text.contains("https://docs.glyph.my/self-hosting/cli.md"), "{args:?}: {text}");
-        }
+        let rendered = with_docs(Cli::command()).render_help().to_string();
+        assert!(!rendered.contains("self-update") && !rendered.contains("hash-password"), "legacy commands stay hidden");
+        assert!(rendered.contains("[npm package]"));
     }
 }

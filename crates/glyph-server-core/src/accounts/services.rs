@@ -178,19 +178,30 @@ pub fn titles(list: &[String]) -> Vec<(&'static str, &'static str)> {
 /// resolve to their canonical product subdomains (`music.glyph.my`,
 /// `browser.glyph.my`, `id.glyph.my`). Self-hosted servers keep local paths.
 pub fn catalog_for(official: bool) -> serde_json::Value {
-    let homepage_for = |s: &Service| -> &'static str {
+    let main = crate::site::main_origin();
+    let music = crate::site::music_origin();
+    let browser = crate::site::browser_origin();
+    let id_orig = crate::site::id_domain_origin();
+    let docs = crate::site::docs_url();
+    let homepage_for = |s: &Service| -> String {
         if !official {
-            return s.homepage;
+            return match s.id {
+                "docs" => docs.clone(),
+                "ai" => format!("{docs}/integrations/mcp"),
+                _ => s.homepage.to_string(),
+            };
         }
         match s.id {
-            "music" => "https://music.glyph.my",
-            "browser" => "https://browser.glyph.my",
-            "web" => "https://music.glyph.my/web/",
-            "id" => "https://id.glyph.my",
-            "plugins" => "https://glyph.my/plugins",
-            "jam" => "https://music.glyph.my/web/",
-            "share" => "https://glyph.my",
-            _ => s.homepage,
+            "music" => music.clone(),
+            "browser" => browser.clone(),
+            "web" => format!("{music}/web/"),
+            "id" => id_orig.clone(),
+            "plugins" => format!("{main}/plugins"),
+            "jam" => format!("{music}/web/"),
+            "docs" => docs.clone(),
+            "share" => main.clone(),
+            "ai" => format!("{docs}/integrations/mcp"),
+            _ => s.homepage.to_string(),
         }
     };
     json!({
@@ -231,10 +242,6 @@ mod tests {
         assert!(service("web").is_some());
         assert!(service("id").is_some());
         assert!(scope("identity").is_some());
-    }
-
-    #[test]
-    fn every_catalog_scope_exists() {
         for s in SERVICES {
             assert!(matches!(s.kind, "product" | "service"), "bad kind for {}", s.id);
             for id in s.scopes {

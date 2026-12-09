@@ -19,6 +19,9 @@ pub struct FileConfig {
     /// Public URL clients use, e.g. `https://glyph.example.com` (doctor checks it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    /// Service domain for links, docs and product hosts (`""` = `glyph.my`, `GLYPH_SERVICE_DOMAIN`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,6 +177,7 @@ pub struct Settings {
     pub bind: String,
     pub server_bearer_hash: Option<String>,
     pub public_url: Option<String>,
+    pub service_domain: String,
     pub cache_dir: Option<PathBuf>,
     pub cache_entries: usize,
     pub trust_proxy: bool,
@@ -364,6 +368,7 @@ impl Settings {
             bind: cli_bind.or_else(|| env("GLYPH_BIND")).or(file.bind).unwrap_or_else(|| default_bind.into()),
             server_bearer_hash: env("GLYPH_SERVER_BEARER").map(|t| glyph_server_core::access::token_hash(&t)).or(file.server_bearer_hash),
             public_url: env("GLYPH_PUBLIC_URL").or(file.public_url),
+            service_domain: env("GLYPH_SERVICE_DOMAIN").or(file.service_domain).unwrap_or_default(),
             cache_dir: env("GLYPH_CACHE_DIR").map(PathBuf::from).or(file.cache_dir),
             cache_entries: env("GLYPH_CACHE_ENTRIES").and_then(|v| v.parse().ok()).or(file.cache_entries).unwrap_or(10_000),
             trust_proxy: env("GLYPH_TRUST_PROXY").map(|v| v == "1" || v == "true").or(file.trust_proxy).unwrap_or(false),
@@ -416,14 +421,11 @@ mod tests {
         assert!(!format!("{s:?}").contains("SECRETVALUE"));
         let s2 = Settings::resolve(FileConfig::default(), Some("0.0.0.0:1".into()), "server.toml".into());
         assert_eq!(s2.bind, "0.0.0.0:1");
-    }
 
-    #[test]
-    fn tls_changes_default_bind_and_cache_dir() {
-        let f: FileConfig = toml::from_str("[tls]\ndomain = \"glyph.example.com\"\nemail = \"a@b.c\"").unwrap();
-        let s = Settings::resolve(f, None, PathBuf::from("/etc/glyph/server.toml"));
-        let tls = s.tls.unwrap();
-        assert_eq!(s.bind, "0.0.0.0:443");
+        let tls_cfg: FileConfig = toml::from_str("[tls]\ndomain = \"glyph.example.com\"\nemail = \"a@b.c\"").unwrap();
+        let tls_s = Settings::resolve(tls_cfg, None, PathBuf::from("/etc/glyph/server.toml"));
+        let tls = tls_s.tls.unwrap();
+        assert_eq!(tls_s.bind, "0.0.0.0:443");
         assert_eq!(tls.domain, "glyph.example.com");
         assert_eq!(tls.cache_dir, PathBuf::from("/etc/glyph/tls-cache"));
         assert!(!tls.staging);
@@ -452,6 +454,10 @@ mod tests {
         save(&path, &back_default()).unwrap();
         assert!(!path.with_extension("toml.tmp").exists());
         assert!(!is_world_readable(&path));
+
+        let missing = Path::new("definitely-missing-glyph.toml");
+        assert!(load_file(missing, false).is_ok());
+        assert!(load_file(missing, true).is_err());
     }
 
     fn back_default() -> FileConfig {
@@ -470,12 +476,5 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_private(&path, "a = 2").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-
-    #[test]
-    fn missing_file_is_default_unless_required() {
-        let p = Path::new("definitely-missing-glyph.toml");
-        assert!(load_file(p, false).is_ok());
-        assert!(load_file(p, true).is_err());
     }
 }

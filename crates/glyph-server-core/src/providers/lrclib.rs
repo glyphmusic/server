@@ -109,10 +109,7 @@ mod tests {
         assert_eq!((l[1].time_ms, l[1].text.as_str()), (30_250, "Chorus"));
         assert_eq!(l[2].text, "");
         assert_eq!(l[3].time_ms, 62_000);
-    }
 
-    #[test]
-    fn falls_back_to_search_on_404() {
         let h = harness(Default::default());
         h.http.on("lrclib.net/api/get", 404, r#"{"code":404}"#);
         h.http.on(

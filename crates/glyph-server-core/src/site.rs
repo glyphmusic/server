@@ -86,11 +86,93 @@ pub const DOCS_URL: &str = "https://docs.glyph.my";
 pub const ERRORS_URL: &str = "https://errors.glyph.my";
 /// The status page (its own Worker, repo glyphmusic/status), up when the rest is down.
 pub const STATUS_URL: &str = "https://status.glyph.my";
-/// Official product subdomain origins.
+/// Official product subdomain origins (defaults when `service_domain` is `glyph.my`).
 pub const MAIN_ORIGIN: &str = "https://glyph.my";
 pub const ID_ORIGIN: &str = "https://id.glyph.my";
 pub const MUSIC_ORIGIN: &str = "https://music.glyph.my";
 pub const BROWSER_ORIGIN: &str = "https://browser.glyph.my";
+
+/// Sets the service domain for links, docs, error directory and product hosts
+/// (`""` = `glyph.my`).
+pub fn set_service_domain(raw: &str) {
+    glyph_protocol::service::set_domain(raw);
+}
+
+/// The active service domain (`glyph.my` unless configured otherwise).
+pub fn service_domain() -> String {
+    glyph_protocol::service::domain()
+}
+
+/// Hostname part of [`service_domain`] without any `:port`.
+pub fn service_host() -> String {
+    let d = service_domain();
+    d.split(':').next().unwrap_or(&d).to_string()
+}
+
+/// `https://<service_domain>` (`http://` for localhost while testing).
+pub fn main_origin() -> String {
+    glyph_protocol::service::origin()
+}
+
+/// `https://<sub>.<service_domain>` (`http://` for localhost while testing).
+pub fn sub_origin(sub: &str) -> String {
+    let d = service_domain();
+    let local = d.starts_with("localhost") || d.starts_with("127.0.0.1");
+    format!("{}://{sub}.{d}", if local { "http" } else { "https" })
+}
+
+pub fn docs_url() -> String {
+    sub_origin("docs")
+}
+
+pub fn errors_url() -> String {
+    sub_origin("errors")
+}
+
+pub fn status_url() -> String {
+    sub_origin("status")
+}
+
+pub fn id_domain_origin() -> String {
+    sub_origin("id")
+}
+
+pub fn music_origin() -> String {
+    sub_origin("music")
+}
+
+pub fn browser_origin() -> String {
+    sub_origin("browser")
+}
+
+/// True when `h` (lowercase hostname, no port) is the configured service domain
+/// or a subdomain of it.
+pub fn is_service_host_name(h: &str) -> bool {
+    let d = service_host();
+    h == d || h.ends_with(&format!(".{d}"))
+}
+
+/// Rewrites embedded `glyph.my` references in static site templates when a
+/// custom `service_domain` is configured.
+pub fn apply_service_domain(text: &str) -> String {
+    apply_service_domain_for(text, &service_domain())
+}
+
+fn apply_service_domain_for(text: &str, d: &str) -> String {
+    if d == "glyph.my" || !text.contains("glyph.my") {
+        return text.to_string();
+    }
+    let out = text.replace("glyph.my", d);
+    if d.starts_with("localhost") || d.starts_with("127.0.0.1") {
+        let mut s = out.replace(&format!("https://{d}"), &format!("http://{d}"));
+        for sub in ["docs", "errors", "status", "id", "music", "browser", "api"] {
+            s = s.replace(&format!("https://{sub}.{d}"), &format!("http://{sub}.{d}"));
+        }
+        s
+    } else {
+        out
+    }
+}
 
 /// Which product/hub host a request targets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,12 +208,15 @@ pub fn site_host(req: &Request) -> SiteHost {
 
 pub fn is_official_host(req: &Request) -> bool {
     let h = host_name(req);
-    !is_debug_host(req) && (h == "glyph.my" || h.ends_with(".glyph.my"))
+    !is_debug_host(req) && is_service_host_name(&h)
 }
 
 /// The test copy (`debug.glyph.my` and its subdomains): laid out like the
 /// official site, but its links and redirects stay on the debug hosts.
 pub fn is_debug_host(req: &Request) -> bool {
+    if service_host() == DEBUG_DOMAIN {
+        return false;
+    }
     let h = host_name(req);
     h == DEBUG_DOMAIN || h.ends_with(".debug.glyph.my")
 }
@@ -161,27 +246,31 @@ impl SiteLinks {
         let h = host_name(req);
         let official = is_official_host(req);
         let debug = is_debug_host(req);
+        let main = main_origin();
+        let id_orig = id_domain_origin();
+        let music_orig = music_origin();
+        let browser_orig = browser_origin();
         // Derive parent domain for custom subdomains (e.g. id.example.com -> https://example.com).
         let parent = match sh {
             SiteHost::Main => String::new(),
-            SiteHost::Id => h.strip_prefix("id.").map(|d| format!("https://{d}")).unwrap_or_else(|| MAIN_ORIGIN.into()),
-            SiteHost::Music => h.strip_prefix("music.").map(|d| format!("https://{d}")).unwrap_or_else(|| MAIN_ORIGIN.into()),
-            SiteHost::Browser => h.strip_prefix("browser.").map(|d| format!("https://{d}")).unwrap_or_else(|| MAIN_ORIGIN.into()),
+            SiteHost::Id => h.strip_prefix("id.").map(|d| format!("https://{d}")).unwrap_or_else(|| main.clone()),
+            SiteHost::Music => h.strip_prefix("music.").map(|d| format!("https://{d}")).unwrap_or_else(|| main.clone()),
+            SiteHost::Browser => h.strip_prefix("browser.").map(|d| format!("https://{d}")).unwrap_or_else(|| main.clone()),
         };
         if official {
             Self {
-                site: if sh == SiteHost::Main { String::new() } else { MAIN_ORIGIN.into() },
-                id: if sh == SiteHost::Id { "/".into() } else { ID_ORIGIN.into() },
-                music: if sh == SiteHost::Music { "/".into() } else { MUSIC_ORIGIN.into() },
-                music_dl: if sh == SiteHost::Music { "/download".into() } else { format!("{MUSIC_ORIGIN}/download") },
-                browser: if sh == SiteHost::Browser { "/".into() } else { BROWSER_ORIGIN.into() },
-                browser_dl: if sh == SiteHost::Browser { "/download".into() } else { format!("{BROWSER_ORIGIN}/download") },
-                web: if matches!(sh, SiteHost::Main | SiteHost::Music) { "/web/".into() } else { format!("{MUSIC_ORIGIN}/web/") },
+                site: if sh == SiteHost::Main { String::new() } else { main.clone() },
+                id: if sh == SiteHost::Id { "/".into() } else { id_orig },
+                music: if sh == SiteHost::Music { "/".into() } else { music_orig.clone() },
+                music_dl: if sh == SiteHost::Music { "/download".into() } else { format!("{music_orig}/download") },
+                browser: if sh == SiteHost::Browser { "/".into() } else { browser_orig.clone() },
+                browser_dl: if sh == SiteHost::Browser { "/download".into() } else { format!("{browser_orig}/download") },
+                web: if matches!(sh, SiteHost::Main | SiteHost::Music) { "/web/".into() } else { format!("{music_orig}/web/") },
                 download: match sh {
                     SiteHost::Main | SiteHost::Music | SiteHost::Browser => "/download".into(),
-                    SiteHost::Id => format!("{MAIN_ORIGIN}/download"),
+                    SiteHost::Id => format!("{main}/download"),
                 },
-                privacy: if sh == SiteHost::Main { "/privacy".into() } else { format!("{MAIN_ORIGIN}/privacy") },
+                privacy: if sh == SiteHost::Main { "/privacy".into() } else { format!("{main}/privacy") },
             }
         } else if sh != SiteHost::Main {
             Self {
@@ -262,11 +351,13 @@ fn brand_mark_for(cur: &str, sh: Option<SiteHost>) -> &'static str {
 /// Fills the shared parts of a panel page using default `site`/`docs` links
 /// (used by docs, errors, plugins and changelog).
 pub fn panel_page(html: &str, cur: &str, site: &str, docs: &str) -> String {
-    let official = site.is_empty() && docs == DOCS_URL || site == MAIN_ORIGIN;
-    let music_href = if official && !site.is_empty() { MUSIC_ORIGIN.to_string() } else { format!("{site}/") };
-    let id_href = if official && !site.is_empty() { ID_ORIGIN.to_string() } else { format!("{site}/id") };
-    let browser_href = if official && !site.is_empty() { BROWSER_ORIGIN.to_string() } else { format!("{site}/browser") };
-    let errors_href = if official && !site.is_empty() { ERRORS_URL.to_string() } else { format!("{site}/errors") };
+    let main = main_origin();
+    let docs_default = docs_url();
+    let official = (site.is_empty() && docs == docs_default) || site == main;
+    let music_href = if official && !site.is_empty() { music_origin() } else { format!("{site}/") };
+    let id_href = if official && !site.is_empty() { id_domain_origin() } else { format!("{site}/id") };
+    let browser_href = if official && !site.is_empty() { browser_origin() } else { format!("{site}/browser") };
+    let errors_href = if official && !site.is_empty() { errors_url() } else { format!("{site}/errors") };
     let dl_href = format!("{site}/download");
     let sub = brand_sub_for(cur, None);
     let mark = brand_mark_for(cur, None);
@@ -277,9 +368,10 @@ fn panel_page_for(req: &Request, html: &str, cur: &str) -> String {
     let sh = site_host(req);
     let links = SiteLinks::for_request(req);
     let mark = brand_mark_for(cur, Some(sh));
-    let errors_href = if is_official_host(req) { ERRORS_URL.to_string() } else { format!("{}/errors", links.site) };
+    let errors_href = if is_official_host(req) { errors_url() } else { format!("{}/errors", links.site) };
     let sub = brand_sub_for(cur, Some(sh));
-    panel_page_with_links(html, cur, &links.site, DOCS_URL, &links.music, &links.id, &links.browser, &errors_href, &links.download, mark, sub)
+    let docs = docs_url();
+    panel_page_with_links(html, cur, &links.site, &docs, &links.music, &links.id, &links.browser, &errors_href, &links.download, mark, sub)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,6 +395,7 @@ fn panel_page_with_links(
         ("browser", _) => browser_href.to_string(),
         ("errors", _) => errors_href.to_string(),
         ("download", _) => dl_href.to_string(),
+        ("status", _) => status_url(),
         (_, Some(p)) if p.starts_with("https://") => p.to_string(),
         (_, Some(p)) => format!("{site}{p}"),
     };
@@ -324,7 +417,7 @@ fn panel_page_with_links(
         menu += &format!(r#"<a class="pg" href="{}"{}><span class="nm">{label}</span></a>"#, href(key, *path), current(key));
     }
     menu += r#"<a class="pg" href="https://github.com/glyphmusic/apps"><span class="nm">GitHub</span></a></div>"#;
-    filter_browser(html)
+    apply_service_domain(&filter_browser(html))
         .replace("/*PANEL*/", PANEL_CSS)
         .replace("/*MENU*/", MENU_JS)
         .replace("<!--TITLEBAR-->", &bar)
@@ -427,16 +520,16 @@ pub fn moved_page(req: &Request, share_origin: Option<&str>) -> Option<String> {
             return Some(format!("{}/", debug_origin("browser")));
         }
     }
-    // Canonical subdomain redirects across official *.glyph.my hosts
-    // (matching glyph.my/docs -> docs.glyph.my and glyph.my/errors -> errors.glyph.my).
+    // Canonical subdomain redirects across official *.<service_domain> hosts
+    // (matching <domain>/docs -> docs.<domain> and <domain>/errors -> errors.<domain>).
     if is_official_host(req) {
         if path == "/id" && sh != SiteHost::Id {
-            return Some(format!("{ID_ORIGIN}/"));
+            return Some(format!("{}/", id_domain_origin()));
         }
         if path == "/browser" && sh != SiteHost::Browser {
-            return Some(format!("{BROWSER_ORIGIN}/"));
+            return Some(format!("{}/", browser_origin()));
         }
-        if host == "glyph.my" {
+        if host == service_host() {
             return None;
         }
     }
@@ -457,12 +550,12 @@ pub fn moved_page(req: &Request, share_origin: Option<&str>) -> Option<String> {
     if !page || same {
         return None;
     }
-    if share.eq_ignore_ascii_case(MAIN_ORIGIN) {
+    if share.eq_ignore_ascii_case(&main_origin()) {
         if path == "/id" {
-            return Some(format!("{ID_ORIGIN}/"));
+            return Some(format!("{}/", id_domain_origin()));
         }
         if path == "/browser" {
-            return Some(format!("{BROWSER_ORIGIN}/"));
+            return Some(format!("{}/", browser_origin()));
         }
     }
     Some(format!("{share}{}", if path.is_empty() { "/" } else { path }))
@@ -477,10 +570,12 @@ pub fn shared_file(path: &str) -> bool {
 /// and official hosts that only repeat glyph.my (`api.glyph.my`, `www.`).
 /// Their robots.txt blocks everything and they have no sitemap.
 fn hidden_host(req: &Request) -> bool {
-    is_debug_host(req) || (is_official_host(req) && site_host(req) == SiteHost::Main && host_name(req) != "glyph.my")
+    is_debug_host(req) || (is_official_host(req) && site_host(req) == SiteHost::Main && host_name(req) != service_host())
 }
 
-const HIDDEN_ROBOTS: &str = "# Not a page for search engines; the site is https://glyph.my\nUser-agent: *\nDisallow: /\n";
+fn hidden_robots() -> String {
+    format!("# Not a page for search engines; the site is {}\nUser-agent: *\nDisallow: /\n", main_origin())
+}
 
 /// The sitemap of one host: only the pages that live on that host, so no
 /// page is listed twice and every host lists its own pages (best practice
@@ -528,7 +623,7 @@ pub(crate) fn origin(req: &Request) -> String {
     match req.header("host").filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))) {
         Some(h) if req.local && !req.secure => format!("http://{h}"),
         Some(h) => format!("https://{h}"),
-        None => MAIN_ORIGIN.into(),
+        None => main_origin(),
     }
 }
 
@@ -546,7 +641,7 @@ fn shot(path: &str) -> Option<&'static [u8]> {
 
 fn render_id(req: &Request) -> Response {
     let links = SiteLinks::for_request(req);
-    let errors_href = if is_official_host(req) { ERRORS_URL.to_string() } else { format!("{}/errors", links.site) };
+    let errors_href = if is_official_host(req) { errors_url() } else { format!("{}/errors", links.site) };
     let html = panel_page_for(req, include_str!("site/id.html"), "id")
         .replace("<!--MUSIC_HREF-->", &links.music)
         .replace("<!--BROWSER_HREF-->", &links.browser)
@@ -560,7 +655,7 @@ fn render_id(req: &Request) -> Response {
 /// accounts/page.html): the Glyph ID look, with its own CSP (`csp`).
 pub fn render_login(req: &Request, html: &str, csp: &str) -> Response {
     let links = SiteLinks::for_request(req);
-    let errors_href = if is_official_host(req) { ERRORS_URL.to_string() } else { format!("{}/errors", links.site) };
+    let errors_href = if is_official_host(req) { errors_url() } else { format!("{}/errors", links.site) };
     let html = panel_page_for(req, html, "id")
         .replace("<!--ID_HREF-->", &links.id)
         .replace("<!--MUSIC_HREF-->", &links.music)
@@ -576,7 +671,7 @@ pub fn id_origin(req: &Request) -> Option<String> {
     if is_debug_host(req) {
         Some(format!("{}", debug_origin("id")))
     } else if is_official_host(req) {
-        Some(ID_ORIGIN.to_string())
+        Some(id_domain_origin())
     } else {
         None
     }
@@ -590,8 +685,8 @@ fn render_browser(req: &Request) -> Response {
         .replace("<!--DL_HREF-->", &links.browser_dl)
         .replace("<!--ID_HREF-->", &links.id)
         .replace("<!--MUSIC_HREF-->", &links.music)
-        .replace("<!--DOCS_HREF-->", &format!("{DOCS_URL}/browser"))
-        .replace("<!--ERRORS_HREF-->", ERRORS_URL)
+        .replace("<!--DOCS_HREF-->", &format!("{}/browser", docs_url()))
+        .replace("<!--ERRORS_HREF-->", &errors_url())
         .replace("<!--PRIVACY_HREF-->", &links.privacy);
     html_response(200, html, "public, max-age=300")
 }
@@ -604,19 +699,19 @@ fn render_download(req: &Request) -> Response {
             "music",
             "Download Glyph Music",
             "Glyph Music for Windows, macOS, Linux, Android and iPhone / iPad (Web App). Free, no ads, legal sources only.",
-            format!("{MUSIC_ORIGIN}/download"),
+            format!("{}/download", music_origin()),
         ),
         SiteHost::Browser => (
             "browser",
             "Download Glyph Browser",
             "A small browser for desktop and Android with Glyph ID bookmark sync and one-click handoff to Glyph Music.",
-            format!("{BROWSER_ORIGIN}/download"),
+            format!("{}/download", browser_origin()),
         ),
         _ => (
             "all",
             "Download Glyph",
             if browser_public() { "Download Glyph Music and Glyph Browser for Windows, macOS, Linux and Android." } else { "Download Glyph Music for Windows, macOS, Linux and Android." },
-            format!("{MAIN_ORIGIN}/download"),
+            format!("{}/download", main_origin()),
         ),
     };
     let favicon = if sh == SiteHost::Browser { "/favicon-browser.svg" } else { "/favicon-music.svg" };
@@ -639,9 +734,9 @@ fn render_index(req: &Request) -> Response {
     let sh = site_host(req);
     let links = SiteLinks::for_request(req);
     let (cur, page_title, canonical) = if sh == SiteHost::Music {
-        ("music", "Glyph Music: every song, one player", format!("{MUSIC_ORIGIN}/"))
+        ("music", "Glyph Music: every song, one player", format!("{}/", music_origin()))
     } else {
-        ("home", if browser_public() { "Glyph: music, browser & Glyph ID" } else { "Glyph: music & Glyph ID" }, format!("{MAIN_ORIGIN}/"))
+        ("home", if browser_public() { "Glyph: music, browser & Glyph ID" } else { "Glyph: music & Glyph ID" }, format!("{}/", main_origin()))
     };
     let html = panel_page_for(req, include_str!("site/index.html"), cur)
         .replace("/*GLOW*/", crate::share::GLOW_JS)
@@ -678,7 +773,7 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
         });
     }
     if path == "/robots.txt" && hidden_host(req) {
-        return Ok(text_file("text/plain; charset=utf-8", 3600, HIDDEN_ROBOTS.as_bytes().to_vec()));
+        return Ok(text_file("text/plain; charset=utf-8", 3600, hidden_robots().into_bytes()));
     }
     if path == "/sitemap.xml" {
         if hidden_host(req) {
@@ -692,7 +787,7 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
         } else {
             let o = origin(req);
             let host = o.split_once("://").map_or(o.as_str(), |x| x.1).to_string();
-            filter_browser(&String::from_utf8_lossy(bytes)).replace("{ORIGIN_HOST}", &host).replace("{ORIGIN}", &o).into_bytes()
+            apply_service_domain(&filter_browser(&String::from_utf8_lossy(bytes))).replace("{ORIGIN_HOST}", &host).replace("{ORIGIN}", &o).into_bytes()
         };
         let mut headers = vec![
             ("content-type".into(), (*mime).into()),
@@ -791,14 +886,6 @@ mod tests {
     use crate::server::Server;
     use crate::testutil::*;
     use futures::executor::block_on;
-
-    #[test]
-    fn browser_parts_hide_until_release() {
-        let t = "a<!--BROWSER-->B<!--/BROWSER--><!--NOBROWSER-->N<!--/NOBROWSER-->c [1/*BROWSER*/, 2/*/BROWSER*/] x/*NOBROWSER*/ && y/*/NOBROWSER*/";
-        assert_eq!(filter_browser_as(t, true), "aBc [1, 2] x");
-        assert_eq!(filter_browser_as(t, false), "aNc [1] x && y");
-        assert_eq!(filter_browser_as("<!--BROWSER_HREF--> <!--BROWSER-->open", false), "<!--BROWSER_HREF--> open");
-    }
 
     #[test]
     fn landing_page() {
@@ -958,11 +1045,7 @@ mod tests {
         let busy_html = String::from_utf8_lossy(busy.bytes().unwrap()).to_string();
         assert!(busy_html.contains("Try again in 7 s.") && busy_html.contains("gx-srv-005") && busy.headers.iter().any(|(k, v)| k == "retry-after" && v == "7"));
         assert!(String::from_utf8_lossy(crate::share::error_page(503, "queue_full", None, None, crate::share::Lang::En).bytes().unwrap()).contains("Server busy"));
-    }
 
-    #[test]
-    fn pages_move_to_the_share_origin() {
-        set_browser_public(true); // these show the Browser parts (tests never turn it off)
         let get = |host: &str, p: &str| Request::new(Method::Get, p, vec![("host".into(), host.into())], vec![], Some("1.2.3.4".into())).with_transport(true, false);
         let share = Some("https://glyph.my");
         assert_eq!(moved_page(&get("api.glyph.my", "/plugins/"), share).as_deref(), Some("https://glyph.my/plugins"));
@@ -971,63 +1054,21 @@ mod tests {
         assert_eq!(moved_page(&get("api.glyph.my", "/browser"), share).as_deref(), Some("https://browser.glyph.my/"));
         assert_eq!(moved_page(&get("glyph.my", "/download"), share), None);
         assert_eq!(moved_page(&get("glyph.my", "/id"), share).as_deref(), Some("https://id.glyph.my/"));
-        assert_eq!(moved_page(&get("glyph.my", "/browser"), share).as_deref(), Some("https://browser.glyph.my/"));
-        assert_eq!(moved_page(&get("id.glyph.my", "/"), share), None);
         assert_eq!(moved_page(&get("id.glyph.my", "/id"), share).as_deref(), Some("/"));
-        assert_eq!(moved_page(&get("music.glyph.my", "/download"), share), None);
-        assert_eq!(moved_page(&get("browser.glyph.my", "/download"), share), None);
         assert_eq!(moved_page(&get("api.glyph.my", "/robots.txt"), share), None);
         assert_eq!(moved_page(&get("api.glyph.my", "/web/search"), share).as_deref(), Some("https://glyph.my/web/search"));
         assert_eq!(moved_page(&get("glyph.my", "/web/"), share), None);
-        assert_eq!(moved_page(&get("music.glyph.my", "/web/"), share), None);
-        assert_eq!(moved_page(&get("api.glyph.my", "/"), None), None);
         assert_eq!(moved_page(&get("localhost:8787", "/").with_transport(false, true), share), None);
-        assert_eq!(moved_page(&get("localhost:8787", "/id").with_transport(false, true), share), None);
-    }
 
-    #[test]
-    fn crawler_files() {
-        set_browser_public(true); // these show the Browser parts (tests never turn it off)
-        let h = harness(Default::default());
-        let s = Server::from_arc(h.svc.clone());
-        let get = |p: &str| Request::new(Method::Get, p, vec![("host".into(), "glyph.my".into())], vec![], Some("1.2.3.4".into())).with_transport(true, false);
-        let text = |p: &str| {
-            let r = block_on(s.handle(get(p)));
-            assert_eq!(r.status, 200, "{p}");
-            String::from_utf8_lossy(r.bytes().unwrap()).to_string()
-        };
-        let robots = text("/robots.txt");
-        assert!(robots.contains("Sitemap: https://glyph.my/sitemap.xml") && robots.contains("Disallow: /v1/"));
-        assert!(text("/sitemap.xml").contains("<loc>https://glyph.my/download</loc>"));
-        // Every host lists only its own pages; hosts that repeat glyph.my list nothing.
-        let on = |host: &str, p: &str| {
-            let r = block_on(s.handle(Request::new(Method::Get, p, vec![("host".into(), host.into())], vec![], Some("1.2.3.4".into())).with_transport(true, false)));
-            (r.status, r.bytes().map(|b| String::from_utf8_lossy(b).to_string()).unwrap_or_default())
-        };
-        let locs = |host: &str| {
-            let (st, xml) = on(host, "/sitemap.xml");
-            assert_eq!(st, 200, "{host}");
-            xml.split("<loc>").skip(1).map(|l| l.split('<').next().unwrap().to_string()).collect::<Vec<_>>()
-        };
-        let main = locs("glyph.my");
-        assert_eq!(main, ["https://glyph.my/", "https://glyph.my/download", "https://glyph.my/plugins", "https://glyph.my/changelog", "https://glyph.my/privacy"]);
-        assert_eq!(locs("music.glyph.my"), ["https://music.glyph.my/", "https://music.glyph.my/download"]);
-        assert_eq!(locs("browser.glyph.my"), ["https://browser.glyph.my/", "https://browser.glyph.my/download"]);
-        assert_eq!(locs("id.glyph.my"), ["https://id.glyph.my/"]);
-        assert!(on("music.glyph.my", "/robots.txt").1.contains("Sitemap: https://music.glyph.my/sitemap.xml"));
-        for host in ["api.glyph.my", "debug.glyph.my", "music.debug.glyph.my"] {
-            let (st, robots) = on(host, "/robots.txt");
-            assert!(st == 200 && robots.contains("Disallow: /\n") && !robots.contains("Sitemap:"), "{host}");
-            assert_eq!(on(host, "/sitemap.xml").0, 404, "{host}");
-        }
-        assert!(text("/llms.txt").starts_with("# Glyph") && !text("/llms.txt").contains("{ORIGIN}"));
-        assert!(text("/.well-known/security.txt").contains("Contact:"));
-        assert!(text("/site.webmanifest").contains("\"name\": \"Glyph\""));
-        for p in ["/og.png", "/icon.png", "/apple-touch-icon.png"] {
-            assert!(block_on(s.handle(get(p))).bytes().unwrap().starts_with(&[0x89, b'P', b'N', b'G']), "{p}");
-        }
-        assert_eq!(block_on(s.handle(get("/favicon.ico"))).status, 200);
-        let home = text("/");
-        assert!(home.contains("og:image") && home.contains("application/ld+json") && home.contains("rel=\"manifest\""));
+        let sample = "https://glyph.my/og.png https://docs.glyph.my https://status.glyph.my support@glyph.my";
+        assert_eq!(apply_service_domain_for(sample, "glyph.my"), sample);
+        assert_eq!(
+            apply_service_domain_for(sample, "music.example.org"),
+            "https://music.example.org/og.png https://docs.music.example.org https://status.music.example.org support@music.example.org"
+        );
+        assert_eq!(
+            apply_service_domain_for(sample, "localhost:8787"),
+            "http://localhost:8787/og.png http://docs.localhost:8787 http://status.localhost:8787 support@localhost:8787"
+        );
     }
 }

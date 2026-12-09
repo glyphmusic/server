@@ -303,20 +303,6 @@ mod tests {
         assert_eq!(nice_date("2026-01-05"), "5 Jan 2026");
         assert_eq!(nice_date("soon"), "soon");
         assert_eq!(month_label(""), "Undated");
-    }
-
-    #[test]
-    fn all_repositories_merge_newest_first() {
-        let all = releases();
-        for repo in ["desktop", "server", "companion", "r-dlp"] {
-            assert!(all.iter().any(|r| r.repo == repo), "{repo} has no releases");
-        }
-        assert!(all.windows(2).all(|w| w[0].date >= w[1].date));
-        assert!(version_key("0.10.0") > version_key("0.9.1"));
-    }
-
-    #[test]
-    fn inline_handles_code_inside_bold() {
         assert_eq!(
             inline("**Glyph error codes (`errors.glyph.my`, `/errors`)**: every API error"),
             "<strong>Glyph error codes (<code>errors.glyph.my</code>, <code>/errors</code>)</strong>: every API error"

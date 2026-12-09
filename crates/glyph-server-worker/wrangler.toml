@@ -115,6 +115,8 @@ PUBLIC_ORIGIN = "https://api.glyph.my"
 ACCOUNT_RP_ID = "glyph.my"
 ACCOUNT_EXTRA_ORIGINS = "https://id.glyph.my,https://music.glyph.my,https://glyph.my"
 SHARE_ORIGIN = "https://glyph.my"
+# Service domain for links, docs, error directory and product hosts (default glyph.my).
+# SERVICE_DOMAIN = "glyph.my"
 # Oldest app version that still works with this server. Set it after a change
 # that breaks older apps: they show "Update Glyph" and their API calls get 426.
 # MIN_APP_VERSION = "0.13.0"

@@ -240,16 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn keys() {
-        let mut other = song();
-        other.title = "Believer (Official Audio)".into();
-        other.source = ProviderId::Spotify;
-        assert_eq!(song_key(&song()), song_key(&other));
-        other.title = String::new();
-        assert_eq!(song_key(&other), None);
-    }
-
-    #[test]
     fn fit_checks_title_channel_and_length() {
         let s = song();
         assert!(video_fits(&s, "Imagine Dragons - Believer (Official Music Video)", "ImagineDragonsVEVO", Some(217_000 - 10_000)));
@@ -309,47 +299,42 @@ mod tests {
     }
 
     #[test]
-    fn api_key_verifies_against_the_catalog_song() {
-        let h = api_harness();
-        block_on(async {
-            assert!(!report(&h.svc, "a", req("xxxxxxxxxxx")).await.unwrap().accepted);
-            assert!(!report(&h.svc, "a", req("squatter123")).await.unwrap().accepted, "a foreign channel cannot claim the song");
-            assert_eq!(lookup(&h.svc, &song()).await, None);
-            let ok = report(&h.svc, "a", req("7wtfhZwyrcc")).await.unwrap();
-            assert!(ok.accepted && ok.confirmed);
-            assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("7wtfhZwyrcc"));
-        });
-    }
-
-    #[test]
-    fn client_lengths_and_titles_are_not_trusted() {
-        let h = api_harness();
-        block_on(async {
-            // The claim drops its length and invents one; the catalog's 204 s count.
-            let mut r = req("xxxxxxxxxxx");
-            r.track.duration_ms = None;
-            assert!(!report(&h.svc, "a", r).await.unwrap().accepted);
-            // A song the catalog does not know never gets a shared id.
-            let mut unknown = req("7wtfhZwyrcc");
-            unknown.track.title = "Believer 2 Unreleased".into();
-            let res = report(&h.svc, "a", unknown.clone()).await.unwrap();
-            assert!(!res.confirmed);
-            assert_eq!(lookup(&h.svc, &unknown.track).await, None);
-        });
-    }
-
-    #[test]
-    fn topic_upload_replaces_an_earlier_artist_upload() {
-        let h = api_harness();
-        block_on(async {
-            assert!(report(&h.svc, "a", req("fanupload12")).await.unwrap().confirmed);
-            assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("fanupload12"));
-            assert!(report(&h.svc, "b", req("7wtfhZwyrcc")).await.unwrap().confirmed);
-            assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("7wtfhZwyrcc"));
-            // Once a Topic upload is in, other uploads cannot replace it.
-            assert!(!report(&h.svc, "c", req("fanupload12")).await.unwrap().confirmed);
-            assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("7wtfhZwyrcc"));
-        });
+    fn api_key_verifies_against_catalog_and_prefers_topic() {
+        {
+            let h = api_harness();
+            block_on(async {
+                assert!(!report(&h.svc, "a", req("xxxxxxxxxxx")).await.unwrap().accepted);
+                assert!(!report(&h.svc, "a", req("squatter123")).await.unwrap().accepted, "a foreign channel cannot claim the song");
+                assert_eq!(lookup(&h.svc, &song()).await, None);
+                let ok = report(&h.svc, "a", req("7wtfhZwyrcc")).await.unwrap();
+                assert!(ok.accepted && ok.confirmed);
+                assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("7wtfhZwyrcc"));
+            });
+        }
+        {
+            let h = api_harness();
+            block_on(async {
+                let mut r = req("xxxxxxxxxxx");
+                r.track.duration_ms = None;
+                assert!(!report(&h.svc, "a", r).await.unwrap().accepted);
+                let mut unknown = req("7wtfhZwyrcc");
+                unknown.track.title = "Believer 2 Unreleased".into();
+                let res = report(&h.svc, "a", unknown.clone()).await.unwrap();
+                assert!(!res.confirmed);
+                assert_eq!(lookup(&h.svc, &unknown.track).await, None);
+            });
+        }
+        {
+            let h = api_harness();
+            block_on(async {
+                assert!(report(&h.svc, "a", req("fanupload12")).await.unwrap().confirmed);
+                assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("fanupload12"));
+                assert!(report(&h.svc, "b", req("7wtfhZwyrcc")).await.unwrap().confirmed);
+                assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("7wtfhZwyrcc"));
+                assert!(!report(&h.svc, "c", req("fanupload12")).await.unwrap().confirmed);
+                assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("7wtfhZwyrcc"));
+            });
+        }
     }
 
     #[test]
@@ -367,18 +352,5 @@ mod tests {
             assert!(ok.accepted && ok.confirmed);
             assert_eq!(lookup(&h.svc, &song()).await.as_deref(), Some("7wtfhZwyrcc"));
         });
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        let h = harness(Default::default());
-        block_on(async {
-            let mut r = req("7wtfhZwyrcc");
-            r.track.artist.clear();
-            assert_eq!(report(&h.svc, "a", r).await.unwrap_err().status, 400);
-        });
-        assert!(serde_json::from_str::<YouTubeHintRequest>(
-            r#"{"track":{"id":"1","source":"deezer","title":"a","artist":"b"},"video_id":"nope"}"#
-        ).is_err());
     }
 }

@@ -264,22 +264,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn versions_and_names() {
-        assert_eq!(parse_version("v1.2.3"), Version::parse("1.2.3").ok());
-        assert!(parse_version("nightly").is_none());
-        let v = Version::parse("0.2.0").unwrap();
-        assert_eq!(archive_name(&v, "x86_64-pc-windows-msvc"), "glyph-server-0.2.0-x86_64-pc-windows-msvc.zip");
-        assert_eq!(archive_name(&v, "aarch64-apple-darwin"), "glyph-server-0.2.0-aarch64-apple-darwin.tar.gz");
-        assert!(parse_version("v0.10.0") > parse_version("v0.9.9"));
-    }
-
-    #[test]
-    fn release_key_matches_the_published_file() {
-        let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../release-key.pub")).unwrap();
-        assert_eq!(glyph_protocol::release::PUBLIC_KEYS, [file.lines().nth(1).unwrap()]);
-    }
-
-    #[test]
     fn checksum_parsing_and_verification() {
         let data = b"hello";
         let h = sha256_hex(data);

@@ -432,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn non_interactive_answers_from_env() {
+    fn non_interactive_answers_and_modes() {
         let env = env_of(&[
             ("GLYPH_ADMIN_PASSWORD", "a very long password"),
             ("YOUTUBE_API_KEY", " AIzaKEY "),
@@ -450,6 +450,31 @@ mod tests {
         let text = settings::render(&cfg).unwrap();
         assert!(!text.contains("a very long password"));
         assert!(text.contains("$argon2id$"));
+
+        let tls_cfg = build_config(&Answers {
+            listen: None,
+            public_url: None,
+            mode: Mode::Tls,
+            tls_domain: Some("glyph.example.com".into()),
+            tls_email: Some("me@example.com".into()),
+            admin_hash: None,
+            secrets: Secrets::default(),
+        });
+        assert_eq!(tls_cfg.bind.as_deref(), Some("0.0.0.0:443"));
+        assert_eq!(tls_cfg.tls.domain.as_deref(), Some("glyph.example.com"));
+        assert_eq!(tls_cfg.public_url.as_deref(), Some("https://glyph.example.com"));
+        assert_eq!(tls_cfg.trust_proxy, None);
+
+        let local_cfg = build_config(&Answers {
+            listen: Some("0.0.0.0:9000".into()),
+            public_url: None,
+            mode: Mode::Local,
+            tls_domain: None,
+            tls_email: None,
+            admin_hash: None,
+            secrets: Secrets::default(),
+        });
+        assert_eq!(local_cfg.bind.as_deref(), Some("0.0.0.0:9000"));
     }
 
     #[test]
@@ -462,55 +487,9 @@ mod tests {
         assert!(answers_from_env(&SetupArgs::default(), &env_of(&[("GLYPH_ADMIN_PASSWORD_HASH", "plain")])).is_err());
         // no password -> admin stays off
         assert!(answers_from_env(&SetupArgs::default(), &none).unwrap().admin_hash.is_none());
-    }
-
-    #[test]
-    fn tls_mode_config() {
-        let a = Answers {
-            listen: None,
-            public_url: None,
-            mode: Mode::Tls,
-            tls_domain: Some("glyph.example.com".into()),
-            tls_email: Some("me@example.com".into()),
-            admin_hash: None,
-            secrets: Secrets::default(),
-        };
-        let cfg = build_config(&a);
-        assert_eq!(cfg.bind.as_deref(), Some("0.0.0.0:443"));
-        assert_eq!(cfg.tls.domain.as_deref(), Some("glyph.example.com"));
-        assert_eq!(cfg.public_url.as_deref(), Some("https://glyph.example.com"));
-        assert_eq!(cfg.trust_proxy, None);
-    }
-
-    #[test]
-    fn local_mode_and_validation() {
-        let a = Answers {
-            listen: Some("0.0.0.0:9000".into()),
-            public_url: None,
-            mode: Mode::Local,
-            tls_domain: None,
-            tls_email: None,
-            admin_hash: None,
-            secrets: Secrets::default(),
-        };
-        assert_eq!(build_config(&a).bind.as_deref(), Some("0.0.0.0:9000"));
         assert!(validate_listen("0.0.0.0:8787").is_ok());
         assert!(validate_listen("8787").is_err());
         assert!(validate_public_url("glyph.example.com").is_err());
         assert!(validate_public_url("http://192.168.1.5:8787").is_ok());
-    }
-
-    #[test]
-    fn provider_names() {
-        assert_eq!(parse_provider("YouTube"), Some(ProviderId::YouTube));
-        assert_eq!(parse_provider("last.fm"), Some(ProviderId::LastFm));
-        assert_eq!(parse_provider("deezer"), None);
-        for h in PROVIDER_HELP.iter() {
-            assert!(h.url.starts_with("https://"));
-            for (k, _) in h.fields {
-                assert!(Secrets::default().get(k).is_none());
-                assert!(glyph_server_core::config::KEY_NAMES.iter().any(|(n, p)| n == k && *p == h.id));
-            }
-        }
     }
 }

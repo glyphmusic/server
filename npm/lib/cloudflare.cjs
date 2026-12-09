@@ -120,6 +120,7 @@ const VARS={
   MIN_APP_VERSION:{help:'oldest Glyph app version still accepted (e.g. 0.13.0)',check:v=>/^v?\d+(\.\d+){0,2}([+-][0-9A-Za-z.-]+)?$/.test(v) && v.length<=32},
   PUBLIC_ORIGIN:{help:'HTTPS origin of this Worker; accounts and passkeys are bound to it',check:v=>httpsOrigin(v)},
   SHARE_ORIGIN:{help:'origin of short /p/ links (its domain must route /p/* here)',check:v=>httpsOrigin(v)},
+  SERVICE_DOMAIN:{help:'service domain for links, docs and product hosts (default glyph.my)',check:v=>/^[a-z0-9][a-z0-9.-]{0,252}$/i.test(v)},
   YTDLP_SERVICE_URL:{help:'HTTPS URL of your companion (YouTube); pair with secret YTDLP_SERVICE_TOKEN',check:v=>httpsOrigin(v)},
 };
 const SECRETS={

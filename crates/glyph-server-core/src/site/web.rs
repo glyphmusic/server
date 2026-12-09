@@ -21,6 +21,19 @@ pub const INDEX: &str = "index.html";
 /// this origin, YouTube's IFrame API and its privacy embed host.
 pub const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com https://s.ytimg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src https: blob:; connect-src 'self' https://status.glyph.my wss://status.glyph.my; frame-src https://www.youtube-nocookie.com https://www.youtube.com; font-src 'self' data:; manifest-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
 
+/// CSP of the web player's page with the configured service domain's status host.
+pub fn web_csp() -> String {
+    let d = crate::site::service_domain();
+    let (http, ws) = if d.starts_with("localhost") || d.starts_with("127.0.0.1") {
+        ("http", "ws")
+    } else {
+        ("https", "wss")
+    };
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com https://s.ytimg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src https: blob:; connect-src 'self' {http}://status.{d} {ws}://status.{d}; frame-src https://www.youtube-nocookie.com https://www.youtube.com; font-src 'self' data:; manifest-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+    )
+}
+
 /// What a request under [`PREFIX`] gets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -103,7 +116,7 @@ pub fn headers(file: &str) -> Vec<(String, String)> {
         ("referrer-policy".into(), "strict-origin-when-cross-origin".into()),
     ];
     if content_type(file).starts_with("text/html") {
-        h.push(("content-security-policy".into(), WEB_CSP.into()));
+        h.push(("content-security-policy".into(), web_csp()));
         h.push(("x-frame-options".into(), "DENY".into()));
         h.push(("permissions-policy".into(), "camera=(), microphone=(), geolocation=(), autoplay=(self \"https://www.youtube-nocookie.com\" \"https://www.youtube.com\")".into()));
     }
@@ -115,7 +128,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_paths_to_files() {
+    fn routing_fallback_and_headers() {
         assert!(owns("/web") && owns("/web/") && owns("/web/search") && !owns("/webx") && !owns("/"));
         assert_eq!(target("/web"), Some(Target::Redirect("/web/")));
         assert_eq!(target("/web/"), Some(Target::File("index.html".into())));
@@ -125,18 +138,12 @@ mod tests {
         assert_eq!(target("/web/a//b"), Some(Target::File("index.html".into())));
         assert_eq!(target("/web/artist/AC%2FDC"), Some(Target::File("index.html".into())));
         assert_eq!(target("/other"), None);
-    }
 
-    #[test]
-    fn page_addresses_fall_back_to_the_app() {
         assert_eq!(fallback("artist/Mr. Oizo"), Some(INDEX));
         assert_eq!(fallback("search"), Some(INDEX));
         assert_eq!(fallback("assets/missing.js"), None);
         assert_eq!(fallback(INDEX), None);
-    }
 
-    #[test]
-    fn headers_cache_and_protect() {
         let get = |h: &[(String, String)], k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let page = headers(INDEX);
         assert_eq!(get(&page, "cache-control").as_deref(), Some("no-cache"));

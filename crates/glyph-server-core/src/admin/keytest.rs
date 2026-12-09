@@ -189,10 +189,7 @@ mod tests {
         let h = MockHttp::default();
         h.on("videos", 200, "{}");
         assert!(block_on(test_provider(&h, &s, ProviderId::YouTube)).ok);
-    }
 
-    #[test]
-    fn other_providers() {
         let h = MockHttp::default();
         h.on("jamendo", 200, r#"{"headers":{"status":"failed"}}"#);
         let s = secrets(|s| s.jamendo_client_id = Some("x".into()));

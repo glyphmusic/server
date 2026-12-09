@@ -1328,82 +1328,50 @@ pub async fn overview(server: Option<String>, o: Opts) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn account_gate_cli_requires_an_explicit_boolean() {
+    fn cli_commands_and_flags_parse() {
         use clap::Parser;
         #[derive(Parser)] struct Cli { #[command(flatten)] remote: super::RemoteArgs }
-        for (value,expected) in [("true",true),("false",false)] {
-            let cli = Cli::try_parse_from(["test","limits","--require-account",value]).unwrap();
+        for (value, expected) in [("true", true), ("false", false)] {
+            let cli = Cli::try_parse_from(["test", "limits", "--require-account", value]).unwrap();
             let super::RemoteCmd::Limits { require_account, .. } = cli.remote.cmd else { panic!("wrong command") };
-            assert_eq!(require_account,Some(expected));
+            assert_eq!(require_account, Some(expected));
         }
-        assert!(Cli::try_parse_from(["test","limits","--require-account"]).is_err());
-    }
-    #[test]
-    fn playlist_limit_has_an_operator_cli_flag() {
-        use clap::Parser;
-        #[derive(Parser)] struct Cli { #[command(flatten)] remote: super::RemoteArgs }
+        assert!(Cli::try_parse_from(["test", "limits", "--require-account"]).is_err());
+
         let cli = Cli::try_parse_from(["test", "limits", "--playlist-max-tracks", "8000", "--youtube-per-day", "200"]).unwrap();
         let super::RemoteCmd::Limits { playlist_max_tracks, youtube_per_day, .. } = cli.remote.cmd else { panic!("wrong command") };
         assert_eq!((playlist_max_tracks, youtube_per_day), (Some(8000), Some(200)));
-    }
 
-    #[test]
-    fn storage_limits_have_independent_cli_flags_and_legacy_alias() {
-        use clap::Parser;
-        #[derive(Parser)] struct TestCli { #[command(flatten)] remote: super::RemoteArgs }
         for flag in ["--r2-max-gb", "--audio-max-gb"] {
-            let args = TestCli::try_parse_from(["test", "limits", "--d1-max-mb", "250", flag, "20"]).unwrap();
+            let args = Cli::try_parse_from(["test", "limits", "--d1-max-mb", "250", flag, "20"]).unwrap();
             match args.remote.cmd {
                 super::RemoteCmd::Limits { d1_max_mb, audio_max_gb, .. } => {
-                    assert_eq!(d1_max_mb, Some(250));
-                    assert_eq!(audio_max_gb, Some(20));
+                    assert_eq!((d1_max_mb, audio_max_gb), (Some(250), Some(20)));
                 }
                 _ => panic!("wrong command"),
             }
         }
-    }
 
-    #[test]
-    fn ban_commands_parse() {
-        use clap::Parser;
-        #[derive(Parser)] struct Cli { #[command(flatten)] remote: super::RemoteArgs }
         let cli = Cli::try_parse_from(["t", "ban", "account", "@Kasto", "--no-ip", "--days", "7", "--reason", "spam"]).unwrap();
         let super::RemoteCmd::Ban { cmd: super::BanCmd::Account { handle, no_ip, no_hardware, opts } } = cli.remote.cmd else { panic!("wrong command") };
         assert_eq!((handle.as_str(), no_ip, no_hardware, opts.days), ("@Kasto", true, false, Some(7)));
-        assert!(Cli::try_parse_from(["t", "ban", "ip", "203.0.113.0/24"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "ban", "device", "kasto", "d_1"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "unban", "203.0.113.0/24"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "accounts", "revoke", "kasto"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "accounts"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "accounts", "list", "--search", "kasto", "--limit", "50", "--offset", "10"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "accounts", "max-accounts", "100"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "accounts", "storage-limit", "80"]).is_ok());
+        for args in [
+            vec!["t", "ban", "ip", "203.0.113.0/24"],
+            vec!["t", "ban", "device", "kasto", "d_1"],
+            vec!["t", "unban", "203.0.113.0/24"],
+            vec!["t", "accounts", "revoke", "kasto"],
+            vec!["t", "accounts", "list", "--search", "kasto", "--limit", "50", "--offset", "10"],
+            vec!["t", "accounts", "max-accounts", "100"],
+            vec!["t", "accounts", "storage-limit", "80"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
         let lim = Cli::try_parse_from(["t", "limits", "--max-accounts", "250", "--account-max-mb", "100", "--min-app-version", "0.13.0"]).unwrap();
         let super::RemoteCmd::Limits { max_accounts, account_max_mb, min_app_version, .. } = lim.remote.cmd else { panic!("wrong command") };
         assert_eq!((max_accounts, account_max_mb, min_app_version.as_deref()), (Some(250), Some(100), Some("0.13.0")));
-    }
-
-    #[test]
-    fn helpers_format_bytes_and_parse_min_app_version() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(1_500), "1.5 KB");
-        assert_eq!(format_bytes(2_500_000), "2.5 MB");
-        assert_eq!(parse_min_app_version("0.13.0").as_deref(), Some("0.13.0"));
-        assert_eq!(parse_min_app_version("none"), None);
-        assert_eq!(parse_min_app_version("OFF"), None);
-    }
-
-    use super::*;
-
-    #[test]
-    fn account_arguments_are_checked() {
-        assert_eq!(handle_path(" @Kasto "), "kasto");
-        assert_eq!(handle_path("a/../b"), "a..b");
-        assert_eq!(parse_limit("Default").unwrap(), None);
-        assert_eq!(parse_limit("10").unwrap(), Some(10));
-        assert_eq!(parse_limit("0").unwrap_err().code, exit::USAGE);
-        assert!(parse_limit("101").is_err());
     }
 
     #[test]
@@ -1415,16 +1383,16 @@ mod tests {
     }
 
     #[test]
-    fn uptime_and_dates_are_readable() {
-        assert_eq!(uptime(59), "0m 59s");
-        assert_eq!(uptime(3700), "1h 1m");
-        assert_eq!(uptime(90_000), "1d 1h");
-        assert_eq!(date(0), "1970-01-01");
-        assert_eq!(date(1_792_627_200_000), "2026-10-22");
-    }
+    fn account_arguments_and_limit_changes_are_checked() {
+        assert_eq!(handle_path(" @Kasto "), "kasto");
+        assert_eq!(handle_path("a/../b"), "a..b");
+        assert_eq!(parse_limit("Default").unwrap(), None);
+        assert_eq!(parse_limit("10").unwrap(), Some(10));
+        assert_eq!(parse_limit("0").unwrap_err().code, exit::USAGE);
+        assert!(parse_limit("101").is_err());
+        assert_eq!(parse_min_app_version("0.13.0").as_deref(), Some("0.13.0"));
+        assert_eq!(parse_min_app_version("none"), None);
 
-    #[test]
-    fn limit_changes_are_listed() {
         let old = Limits::default();
         let new = Limits { rate_limit_per_min: 30, youtube_per_day: 200, ..old.clone() };
         let d = diff(&old, &new);

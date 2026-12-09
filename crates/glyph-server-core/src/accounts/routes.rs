@@ -76,9 +76,10 @@ impl Accounts {
                 return Err(method());
             }
             // The test copy (debug.glyph.my) keeps local paths, so its links stay on the test hosts.
+            let d_host = crate::site::service_host();
             let official = !crate::site::is_debug_host(req)
                 && !self.origin.contains("debug.glyph.my")
-                && (crate::site::is_official_host(req) || self.origin.contains("glyph.my"));
+                && (crate::site::is_official_host(req) || self.origin.contains(&d_host));
             return Ok(Response::json(200, &services::catalog_for(official)));
         }
         if path == "/v1/account/services" || path.starts_with("/v1/account/services/") {

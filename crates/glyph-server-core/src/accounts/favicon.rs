@@ -150,7 +150,7 @@ fn origin_host(origin: &str) -> Option<String> {
 
 impl Accounts {
     fn is_own_host(&self, svc: &Arc<Services>, req: &Request, host: &str) -> bool {
-        if host == "glyph.my" || host.ends_with(".glyph.my") {
+        if host == "glyph.my" || host.ends_with(".glyph.my") || crate::site::is_service_host_name(host) {
             return true;
         }
         if origin_host(&self.origin).as_deref() == Some(host) {
@@ -261,16 +261,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hosts_must_be_plain_public_names() {
+    fn hosts_icon_links_and_webp_reencoding() {
         assert_eq!(clean_host("Example.COM."), Some("example.com".into()));
         assert_eq!(clean_host("glyph.my"), Some("glyph.my".into()));
         for bad in ["localhost", "router.local", "10.0.0.1", "a..b", "-x.com", "x", "foo.internal", "a b.com", "x.com/evil", "user@x.com"] {
             assert_eq!(clean_host(bad), None, "{bad}");
         }
-    }
 
-    #[test]
-    fn finds_icons_best_first_and_skips_svg() {
         let base = url::Url::parse("https://example.com/").unwrap();
         let html = r#"<head><link rel="icon" type="image/svg+xml" href="/a.svg"><LINK REL='shortcut icon' sizes="16x16" href=/fav16.png>
             <link rel="icon" sizes="192x192" href="/fav192.png">
@@ -284,10 +281,7 @@ mod tests {
                 "https://example.com/fav16.png".to_string(),
             ]
         );
-    }
 
-    #[test]
-    fn icons_are_reencoded_small() {
         let pic = ::image::DynamicImage::ImageRgba8(::image::RgbaImage::from_pixel(180, 180, ::image::Rgba([200, 30, 90, 255])));
         let mut png = std::io::Cursor::new(Vec::new());
         pic.write_to(&mut png, ::image::ImageFormat::Png).unwrap();

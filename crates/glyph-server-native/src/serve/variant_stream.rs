@@ -394,14 +394,11 @@ mod tests {
         assert_eq!(second.next().await.unwrap().unwrap(), "second");
         assert!(first.next().await.is_none());
         assert!(second.next().await.is_none());
-    }
 
-    #[tokio::test]
-    async fn failure_is_a_terminal_stream_error() {
-        let job = Arc::new(Job::new());
-        let mut reader = job.response().into_body().into_data_stream();
-        job.append(Bytes::from_static(b"prefix")).unwrap();
-        job.finish(false);
+        let failed = Arc::new(Job::new());
+        let mut reader = failed.response().into_body().into_data_stream();
+        failed.append(Bytes::from_static(b"prefix")).unwrap();
+        failed.finish(false);
         assert!(reader.next().await.unwrap().is_ok());
         assert!(reader.next().await.unwrap().is_err());
         assert!(reader.next().await.is_none());

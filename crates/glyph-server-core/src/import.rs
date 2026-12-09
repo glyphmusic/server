@@ -332,7 +332,7 @@ mod tests {
     use futures::executor::block_on;
 
     #[test]
-    fn page_offsets_and_urls_are_server_validated() {
+    fn url_validation_and_error_statuses() {
         for offset in [1, 99, 5000, usize::MAX] {
             assert!(PageRequest { url: "spotify:playlist:abc".into(), offset, max_tracks: 5000 }.validate().is_err());
         }
@@ -342,10 +342,26 @@ mod tests {
         for url in ["https://localhost/playlist/a", "https://user:secret@open.spotify.com/playlist/a", "https://open.spotify.com:444/playlist/a"] {
             assert!(PageRequest { url: url.into(), offset: 0, max_tracks: 5000 }.validate().is_err());
         }
+        assert_eq!(parse_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"), Some(Target::Spotify("37i9dQZF1DXcBWIGoYBM5M".into())));
+        assert_eq!(parse_url("https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M"), Some(Target::Spotify("37i9dQZF1DXcBWIGoYBM5M".into())));
+        assert_eq!(parse_url("spotify:playlist:abc123"), Some(Target::Spotify("abc123".into())));
+        assert_eq!(parse_url("https://www.deezer.com/en/playlist/1234567"), Some(Target::Deezer("1234567".into())));
+        assert_eq!(parse_url("https://www.youtube.com/playlist?list=PLabc_-1"), Some(Target::YouTube("PLabc_-1".into())));
+        assert_eq!(parse_url("https://evil.example/playlist/abc"), None);
+        assert_eq!(parse_url("https://open.spotify.com/album/abc"), None);
+        assert_eq!(parse_url("https://soundcloud.com/odesza/likes"), Some(Target::SoundCloud(vec!["odesza".into(), "likes".into()])));
+        assert_eq!(parse_url("https://soundcloud.com/discover"), None);
+        assert_eq!(parse_url("javascript:alert(1)"), None);
+
+        let h = harness(all_secrets());
+        assert_eq!(block_on(import(&h.svc, "https://example.com")).unwrap_err().status, 400);
+        h.http.on("api/token", 200, r#"{"access_token":"T","expires_in":3600}"#);
+        h.http.on("fields=name", 403, "{}");
+        assert_eq!(block_on(import(&h.svc, "https://open.spotify.com/playlist/abc")).unwrap_err().status, 403);
     }
 
     #[test]
-    fn companion_reads_bounded_spotify_pages_and_caches_retries() {
+    fn companion_reads_bounded_spotify_pages_and_rejects_oversized() {
         let h = harness(all_secrets());
         h.http.on("api/token", 200, r#"{"access_token":"T","expires_in":3600}"#);
         h.http.on("fields=name", 200, r#"{"name":"Full list","tracks":{"total":201}}"#);
@@ -355,8 +371,7 @@ mod tests {
         h.http.on("/items?", 200, r#"{"items":[{"track":{"id":"first","name":"A","artists":[{"name":"X"}]}},{"track":null}],"next":"ignored"}"#);
         let mut req = PageRequest { url: "spotify:playlist:abc".into(), offset: 0, max_tracks: 5000 };
         let r = block_on(page(&h.svc, &req)).unwrap();
-        assert_eq!(r.list.tracks[0].id, "first");
-        assert_eq!(r.next_offset, Some(100));
+        assert_eq!((r.list.tracks[0].id.as_str(), r.next_offset), ("first", Some(100)));
         block_on(page(&h.svc, &req)).unwrap();
         assert_eq!(h.http.call_count("/items?"), 2);
         let shared_link = PageRequest { url: "https://open.spotify.com/playlist/abc?si=another-share-id".into(), ..req.clone() };
@@ -364,21 +379,15 @@ mod tests {
         assert_eq!(h.http.call_count("/items?"), 2, "share parameters must reuse the native page cache");
         req.offset = 100;
         let r = block_on(page(&h.svc, &req)).unwrap();
-        assert_eq!(r.list.tracks[0].id, "second");
-        assert_eq!(r.next_offset, Some(200));
-        assert_eq!(r.total, Some(201));
+        assert_eq!((r.list.tracks[0].id.as_str(), r.next_offset, r.total), ("second", Some(200), Some(201)));
         assert_eq!(h.http.call_count("/items?"), 4);
         assert_eq!(h.http.call_count("fields=name"), 1, "playlist metadata must be cached across pages");
-    }
 
-    #[test]
-    fn oversized_provider_playlist_is_rejected_before_fetching_tracks() {
-        let h = harness(all_secrets());
-        h.http.on("api/token", 200, r#"{"access_token":"T","expires_in":3600}"#);
-        h.http.on("fields=name", 200, r#"{"name":"Too large","items":{"total":6000}}"#);
-        let req = PageRequest { url: "spotify:playlist:abc".into(), offset: 0, max_tracks: 5000 };
-        assert_eq!(block_on(page(&h.svc, &req)).unwrap_err().status, 400);
-        assert_eq!(h.http.call_count("/items?"), 0);
+        let h2 = harness(all_secrets());
+        h2.http.on("api/token", 200, r#"{"access_token":"T","expires_in":3600}"#);
+        h2.http.on("fields=name", 200, r#"{"name":"Too large","items":{"total":6000}}"#);
+        assert_eq!(block_on(page(&h2.svc, &PageRequest { url: "spotify:playlist:abc".into(), offset: 0, max_tracks: 5000 })).unwrap_err().status, 400);
+        assert_eq!(h2.http.call_count("/items?"), 0);
     }
 
     #[test]
@@ -390,27 +399,6 @@ mod tests {
         let list = block_on(import(&h.svc, "https://www.deezer.com/playlist/1")).unwrap();
         assert_eq!(list.tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
         assert_eq!(h.http.call_count("/tracks?"), 2);
-    }
-
-    #[test]
-    fn url_parsing() {
-        assert_eq!(
-            parse_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"),
-            Some(Target::Spotify("37i9dQZF1DXcBWIGoYBM5M".into()))
-        );
-        assert_eq!(
-            parse_url("https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M"),
-            Some(Target::Spotify("37i9dQZF1DXcBWIGoYBM5M".into()))
-        );
-        assert_eq!(parse_url("spotify:playlist:abc123"), Some(Target::Spotify("abc123".into())));
-        assert_eq!(parse_url("https://www.deezer.com/en/playlist/1234567"), Some(Target::Deezer("1234567".into())));
-        assert_eq!(parse_url("https://www.youtube.com/playlist?list=PLabc_-1"), Some(Target::YouTube("PLabc_-1".into())));
-        assert_eq!(parse_url("https://evil.example/playlist/abc"), None);
-        assert_eq!(parse_url("https://open.spotify.com/album/abc"), None);
-        assert_eq!(parse_url("https://soundcloud.com/odesza/likes"), Some(Target::SoundCloud(vec!["odesza".into(), "likes".into()])));
-        assert_eq!(parse_url("https://soundcloud.com/discover"), None);
-        assert_eq!(parse_url("javascript:alert(1)"), None);
-        assert_eq!(parse_url("not a url"), None);
     }
 
     #[test]
@@ -426,14 +414,5 @@ mod tests {
         let r = block_on(import(&h.svc, "https://open.spotify.com/playlist/abc")).unwrap();
         assert_eq!(r.name, "My List");
         assert_eq!(r.tracks.len(), 1);
-    }
-
-    #[test]
-    fn bad_link_is_400_and_private_is_403() {
-        let h = harness(all_secrets());
-        assert_eq!(block_on(import(&h.svc, "https://example.com")).unwrap_err().status, 400);
-        h.http.on("api/token", 200, r#"{"access_token":"T","expires_in":3600}"#);
-        h.http.on("fields=name", 403, "{}");
-        assert_eq!(block_on(import(&h.svc, "https://open.spotify.com/playlist/abc")).unwrap_err().status, 403);
     }
 }

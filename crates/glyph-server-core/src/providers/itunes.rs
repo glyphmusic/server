@@ -222,12 +222,9 @@ mod tests {
         // Explicit Clean / Radio Edit preserves clean rating.
         let clean = track("v2", ProviderId::YouTube, "Stronger (Radio Edit)", "Kanye West", 311);
         assert_eq!(block_on(rate_track(&h.svc, &clean)).unwrap(), Some(ExplicitRating::Clean));
-    }
 
-    #[test]
-    fn looks_up_exact_artist() {
-        let h = harness(Default::default());
-        h.http.on(
+        let h2 = harness(Default::default());
+        h2.http.on(
             "itunes.apple.com/search",
             200,
             r#"{"results":[
@@ -235,7 +232,7 @@ mod tests {
               {"artistName":"Daft Punk","artistLinkUrl":"https://music.apple.com/us/artist/5468295","primaryGenreName":"Electronic","amgArtistId":168773}
             ]}"#,
         );
-        let a = block_on(lookup_artist(&h.svc, "daft punk")).unwrap().unwrap();
+        let a = block_on(lookup_artist(&h2.svc, "daft punk")).unwrap().unwrap();
         assert_eq!(a.name, "Daft Punk");
         assert_eq!(a.genre.as_deref(), Some("Electronic"));
         assert!(a.url.as_deref().unwrap().contains("5468295"));

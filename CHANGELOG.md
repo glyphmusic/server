@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.5 - 2026-12-09
+
+### Added
+
+- **Configurable service domain (`service_domain`, `GLYPH_SERVICE_DOMAIN`, `SERVICE_DOMAIN`)**: matching `glyph-apps`, the server now lets you set the service domain used for site links, docs, error directory, status, product hosts and canonical redirects (`glyph.my` by default). Set it in `server.toml` (`glyph config set service_domain ...`), via `GLYPH_SERVICE_DOMAIN`, or in Cloudflare Worker vars (`SERVICE_DOMAIN`).
+- Shared playlists: `CollabPlaylist` now includes pending invites for the playlist owner, and owned playlists with pending direct invites are listed as shared playlists.
+
 ## 0.15.4 - 2026-12-09
 
 ### Added

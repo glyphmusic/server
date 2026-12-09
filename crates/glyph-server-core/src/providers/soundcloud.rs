@@ -324,23 +324,20 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!((t[0].id.as_str(), t[0].source), ("5", ProviderId::SoundCloud));
         assert_eq!((t[1].id.as_str(), t[1].source), ("sc:6", ProviderId::MusicBrainz));
-    }
 
-    #[test]
-    fn token_is_cached_and_not_leaked() {
-        let h = harness(all_secrets());
-        h.http.on("oauth/token", 200, r#"{"access_token":"TOK","expires_in":3600}"#);
-        h.http.on(
+        let h2 = harness(all_secrets());
+        h2.http.on("oauth/token", 200, r#"{"access_token":"TOK","expires_in":3600}"#);
+        h2.http.on(
             "api.soundcloud.com/tracks",
             200,
             r#"[{"id":5,"title":"S","user":{"username":"U"},"duration":123000,"streamable":true,"access":"playable"},
                 {"id":6,"title":"Snippet","user":{"username":"U"},"duration":30000,"streamable":true,"access":"preview"}]"#,
         );
-        let a = block_on(search(&h.svc, "s")).unwrap();
-        let _ = block_on(search(&h.svc, "s2")).unwrap();
+        let a = block_on(search(&h2.svc, "s")).unwrap();
+        let _ = block_on(search(&h2.svc, "s2")).unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].track.id, "5");
-        assert_eq!(h.http.call_count("oauth/token"), 1);
+        assert_eq!(h2.http.call_count("oauth/token"), 1);
         assert!(!format!("{:?}", a).contains("TOK"));
     }
 }

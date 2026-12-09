@@ -247,13 +247,9 @@ mod tests {
         let t = &r[0].track;
         assert_eq!((t.artist.as_str(), t.isrc.as_deref(), t.album.as_deref()), ("A, B", Some("USX"), Some("Alb")));
         assert!(r[0].playback.is_none());
-    }
 
-    #[test]
-    fn parses_monthly_listeners_from_html() {
         let exact = r#"<meta name="description" content="Artist · 28.3M monthly listeners."/><div data-testid="monthly-listeners-label">28,309,941 monthly listeners</div>"#;
         assert_eq!(parse_monthly_listeners(exact), Some(28_309_941));
-
         let meta_only = r#"<meta name="description" content="Listen to Indie Gem on Spotify. Artist · 2.5K monthly listeners."/>"#;
         assert_eq!(parse_monthly_listeners(meta_only), Some(2_500));
     }

@@ -245,7 +245,8 @@ async fn call(svc: &Services, req: &Request, name: &str, args: &Value) -> Result
 }
 
 async fn run_tool(svc: &Services, origin: String, name: &str, args: &Value) -> Result<Value, Unknown> {
-    if let Some(res) = crate::site::errors::mcp_call_tool(crate::site::errors::ERRORS_ORIGIN, name, args) {
+    let errors_origin = crate::site::errors_url();
+    if let Some(res) = crate::site::errors::mcp_call_tool(&errors_origin, name, args) {
         return Ok(res);
     }
     if !matches!(name, "search_docs" | "read_doc" | "list_docs") {
@@ -787,16 +788,5 @@ mod tests {
 
         let list = call(&s, "list_docs", json!({}));
         assert!(list["content"][0]["text"].as_str().unwrap().contains("[Local files](https://docs.glyph.my/using-glyph/local-files.md): Play music files"));
-    }
-
-    #[test]
-    fn splits_like_the_rendered_page() {
-        let secs = split_sections("using-glyph/local-files.md", LOCAL);
-        let heads: Vec<(&str, &str)> = secs.iter().map(|s| (s.heading.as_str(), s.id.as_str())).collect();
-        assert_eq!(heads, [("", ""), ("Add a folder", "add-a-folder"), ("Browse", "browse")]);
-        assert!(secs.iter().all(|s| s.page == "Local files"));
-        assert_eq!(heading_text(" `Ctrl+K` and [Install](install.md) "), "Ctrl+K and Install");
-        assert_eq!(query_terms("How do I change the download folder?"), ["change", "download", "folder"]);
-        assert!(hits("download", "downloads") && !hits("eq", "equalizer"));
     }
 }

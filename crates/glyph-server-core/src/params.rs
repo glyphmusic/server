@@ -62,23 +62,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_percent_and_plus() {
+    fn query_parsing_validation_and_duration() {
         let q = Query::parse("q=daft%20punk+one&x=");
         assert_eq!(q.get("q"), Some("daft punk one"));
         assert_eq!(q.get("x"), None);
         assert_eq!(q.get("nope"), None);
-    }
 
-    #[test]
-    fn required_and_length() {
-        let q = Query::parse(&format!("q={}", "a".repeat(201)));
-        assert_eq!(q.required("q").unwrap_err().status, 400);
+        let too_long = Query::parse(&format!("q={}", "a".repeat(201)));
+        assert_eq!(too_long.required("q").unwrap_err().status, 400);
         assert_eq!(Query::parse("").required("q").unwrap_err().body.code, "bad_request");
         assert_eq!(Query::parse("q=%20%20").required("q").unwrap_err().status, 400);
-    }
 
-    #[test]
-    fn duration_parsing() {
         assert_eq!(Query::parse("duration=215").duration_ms("duration").unwrap(), Some(215_000));
         assert_eq!(Query::parse("duration=215.5").duration_ms("duration").unwrap(), Some(215_500));
         assert_eq!(Query::parse("").duration_ms("duration").unwrap(), None);

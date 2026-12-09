@@ -183,10 +183,7 @@ mod tests {
         assert!(at("203.0.113.200"));
         assert!(!at("203.0.114.1"));
         assert!(!at("::ffff:1"));
-    }
 
-    #[test]
-    fn hashed_kinds_match_only_their_subject_and_expire() {
         let salt = "salt";
         let mut list = BanList {
             salt: salt.into(),

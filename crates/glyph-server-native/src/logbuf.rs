@@ -112,16 +112,13 @@ mod tests {
         let more = b.read(100, Some(cursor));
         assert_eq!(more.lines, vec!["new line"]);
         assert!(b.read(100, Some(more.next)).lines.is_empty());
-    }
 
-    #[test]
-    fn tracing_writer_feeds_buffer() {
-        let b = LogBuffer::new();
-        let maker = TeeMaker(b.clone());
+        let b2 = LogBuffer::new();
+        let maker = TeeMaker(b2.clone());
         {
             let mut w = maker.make_writer();
             w.write_all(b"hello\nworld\n").unwrap();
         }
-        assert_eq!(b.read(10, None).lines, vec!["hello", "world"]);
+        assert_eq!(b2.read(10, None).lines, vec!["hello", "world"]);
     }
 }

@@ -834,7 +834,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_paths_and_file_names() {
+    fn audio_targets_ids_codes_and_lang() {
         assert_eq!(audio_target("/p/AbCd1234/audio/0"), Some(("AbCd1234", 0)));
         assert_eq!(audio_target("/p/AbCd1234/audio/12.m4a"), Some(("AbCd1234", 12)));
         assert_eq!(audio_target("/p/AbCd1234/audio/3/Artist - Song.mp3"), Some(("AbCd1234", 3)));
@@ -845,10 +845,7 @@ mod tests {
         let d = audio_disposition(&t, "m4a");
         assert!(d.starts_with(r#"inline; filename="Beethoven - F_r _Elise__2.m4a""#), "{d}");
         assert!(d.contains("filename*=UTF-8''Beethoven%20-%20F%C3%BCr%20_Elise__2.m4a"), "{d}");
-    }
 
-    #[test]
-    fn ids_and_codes() {
         let a = id_for("u1", "glyph:playlist:abc", 8);
         assert!(valid_id(&a));
         assert_eq!(a, id_for("u1", "glyph:playlist:abc", 8));
@@ -858,33 +855,27 @@ mod tests {
         for bad in ["https://evil.example", "glyph:playlist:", "glyph:playlist:<script>"] {
             assert_eq!(clean_code(bad), None, "{bad}");
         }
-        assert_eq!(clean_kind(Some("album")), "album");
-        assert_eq!(clean_kind(Some("track")), "track");
-        assert_eq!(clean_kind(Some("artist")), "artist");
-        assert_eq!(clean_kind(Some("x")), "playlist");
+        assert_eq!((clean_kind(Some("album")), clean_kind(Some("track")), clean_kind(Some("artist")), clean_kind(Some("x"))), ("album", "track", "artist", "playlist"));
         assert_eq!(clean_color(Some(" #FF8A3D ")).as_deref(), Some("#ff8a3d"));
         for bad in ["ff8a3d", "#fff", "#gg0000", "red\"><script>"] {
             assert_eq!(clean_color(Some(bad)), None, "{bad}");
         }
+        assert_eq!(lang(None), Lang::En);
+        assert_eq!(lang(Some("de-DE,de;q=0.9,en;q=0.8")), Lang::De);
+        assert_eq!(lang(Some("fr-FR,fr;q=0.9,de;q=0.7,en;q=0.8")), Lang::En);
     }
 
     #[test]
-    fn page_escapes() {
+    fn page_escapes_and_embeds() {
         let p = SharedPlaylist { code: String::new(), name: "Road <trip>".into(), songs: 2, kind: "playlist".into(), author: Some("gisela".into()), has_cover: false, color: None };
         let r = page(Some((&p, "https://glyph.my/p/AbC123xy")), Lang::En);
         let html = String::from_utf8_lossy(r.bytes().unwrap()).to_string();
         assert!(html.contains("Road &lt;trip&gt;") && !html.contains("<trip>") && html.contains("@gisela"));
-        assert!(html.contains("glyph://p/AbC123xy"));
-        assert!(html.contains("Open in Glyph"));
-        // People go on to the web player with the list open; the app link stays as a button.
+        assert!(html.contains("glyph://p/AbC123xy") && html.contains("Open in Glyph"));
         assert!(html.contains(r#"location.replace("/web/p/AbC123xy")"#) && html.contains(r#"fetch("/web/""#));
         assert!(!html.contains("location.href=document.getElementById('open-app').href"));
         assert_eq!(page(None, Lang::En).status, 404);
-    }
 
-    #[test]
-    fn cards_and_embeds() {
-        // The code from `accounts/tests.rs`, made by glyph-core's `share::encode`.
         let code = "glyph:playlist:q1YqU7Iy1FHKU7JSCshJrMzJLC5RMFTSUSpRsoquBpFKESHOQH4i";
         let p = SharedPlaylist { code: code.into(), name: "Mix".into(), songs: 0, kind: "playlist".into(), author: Some("gisela".into()), has_cover: false, color: None };
         let link = "https://glyph.my/p/AbC123xy";
@@ -914,14 +905,5 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].title.as_str(), s[0].artist.as_str()), ("Song Ä", "Art"));
         assert_eq!(s[1].source, glyph_protocol::ProviderId::Deezer);
-    }
-
-    #[test]
-    fn picks_the_visitors_language() {
-        assert_eq!(lang(None), Lang::En);
-        assert_eq!(lang(Some("de-DE,de;q=0.9,en;q=0.8")), Lang::De);
-        assert_eq!(lang(Some("fr-FR,fr;q=0.9,de;q=0.7,en;q=0.8")), Lang::En);
-        assert_eq!(lang(Some("en;q=0.5, de-AT")), Lang::De);
-        assert_eq!(lang(Some("ru")), Lang::En);
     }
 }

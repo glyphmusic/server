@@ -1039,10 +1039,7 @@ mod tests {
         }))
         .expect("check files");
         assert_eq!(checked2.id, "neon-glow");
-    }
 
-    #[test]
-    fn rejects_invalid_wasm_and_traversal() {
         let bad = parse_and_check_own_plugin(&json!({
             "files": {
                 "glyph-plugin.json": r#"{"id":"bad-wasm","name":"Bad","version":"1.0.0","main":"code.wasm"}"#,

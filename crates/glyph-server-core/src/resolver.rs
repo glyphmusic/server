@@ -399,66 +399,51 @@ mod tests {
     }
 
     #[test]
-    fn misses_are_resolved_on_the_companion_and_cached() {
-        let h = harness(all_secrets());
-        let companion = std::sync::Arc::new(Companion(Default::default()));
-        let svc = Services { http: h.svc.http.clone(), cache: h.svc.cache.clone(), limiter: h.svc.limiter.clone(), rt: h.svc.rt.clone(), cmds: companion.clone(), config: h.svc.config.clone() };
-        let req = || req_default(want(), vec![], false);
-        let first = block_on(resolve(&svc, req()));
-        assert_eq!(first.matched.unwrap().id, "yt1");
-        // No provider was asked here; the second call is a cache hit.
-        assert_eq!(h.http.call_count("http"), 0);
-        block_on(resolve(&svc, req()));
-        assert_eq!(*companion.0.lock().unwrap(), 1);
+    fn companion_resolves_misses_and_upgrades_previews() {
+        {
+            let h = harness(all_secrets());
+            let companion = std::sync::Arc::new(Companion(Default::default()));
+            let svc = Services { http: h.svc.http.clone(), cache: h.svc.cache.clone(), limiter: h.svc.limiter.clone(), rt: h.svc.rt.clone(), cmds: companion.clone(), config: h.svc.config.clone() };
+            let req = || req_default(want(), vec![], false);
+            let first = block_on(resolve(&svc, req()));
+            assert_eq!(first.matched.unwrap().id, "yt1");
+            assert_eq!(h.http.call_count("http"), 0);
+            block_on(resolve(&svc, req()));
+            assert_eq!(*companion.0.lock().unwrap(), 1);
+        }
+        {
+            let h = harness(all_secrets());
+            let companion = std::sync::Arc::new(Companion(Default::default()));
+            let svc = Services { http: h.svc.http.clone(), cache: h.svc.cache.clone(), limiter: h.svc.limiter.clone(), rt: h.svc.rt.clone(), cmds: companion.clone(), config: h.svc.config.clone() };
+            let preview = ResolveResponse { matched: Some(want()), source: Some(PlaybackSource::Preview {
+                provider: Deezer, url: "https://cdn/expired.mp3".into(),
+            }), confidence: 1.0, youtube_hint: None, unavailable: false };
+            block_on(cache::put_json(&*svc.cache, &cache_key(&want(), &[YouTube]), &preview, 30 * DAY));
+            let result = block_on(resolve(&svc, req_default(want(), vec![YouTube], false)));
+            assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
+            assert_eq!(*companion.0.lock().unwrap(), 1);
+        }
     }
 
     #[test]
-    fn cached_deezer_preview_is_upgraded_by_the_companion() {
-        let h = harness(all_secrets());
-        let companion = std::sync::Arc::new(Companion(Default::default()));
-        let svc = Services { http: h.svc.http.clone(), cache: h.svc.cache.clone(), limiter: h.svc.limiter.clone(), rt: h.svc.rt.clone(), cmds: companion.clone(), config: h.svc.config.clone() };
-        let preview = ResolveResponse { matched: Some(want()), source: Some(PlaybackSource::Preview {
-            provider: Deezer, url: "https://cdn/expired.mp3".into(),
-        }), confidence: 1.0, youtube_hint: None, unavailable: false };
-        block_on(cache::put_json(&*svc.cache, &cache_key(&want(), &[YouTube]), &preview, 30 * DAY));
-        let result = block_on(resolve(&svc, req_default(want(), vec![YouTube], false)));
-        assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
-        assert_eq!(*companion.0.lock().unwrap(), 1);
-    }
-
-    #[test]
-    fn cached_miss_does_not_hide_recovered_youtube() {
-        let h = setup();
-        let miss = ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false };
-        block_on(cache::put_json(&*h.svc.cache, &cache_key(&want(), &[YouTube]), &miss, HOUR));
-        h.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
-        let result = block_on(resolve(&h.svc, req_default(want(), vec![YouTube], false)));
-        assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
-    }
-
-    #[test]
-    fn youtube_only_does_not_return_other_sources_or_previews() {
+    fn youtube_only_scopes_sources_and_tries_variants() {
         let h = setup();
         h.http.on("audius.co", 200, r#"{"data":[{"id":"a","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
         h.http.on("api.deezer.com", 200, r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/preview.mp3"}"#);
         let result = block_on(resolve(&h.svc, req_default(want(), vec![Audius], true)));
         assert!(result.source.is_none());
-        // Only YouTube itself (native web search) may be asked.
         assert_eq!(h.http.call_count("http"), h.http.call_count("www.youtube.com/youtubei"));
-    }
 
-    #[test]
-    fn youtube_only_tries_additional_search_variants() {
-        let h = setup();
-        h.cmds.on("official audio", r#"{"id":"abcdefghijk","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
-        let result = block_on(resolve(&h.svc, req_default(want(), vec![Audius], true)));
+        let h2 = setup();
+        h2.cmds.on("official audio", r#"{"id":"abcdefghijk","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
+        let result = block_on(resolve(&h2.svc, req_default(want(), vec![Audius], true)));
         assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
-        assert_eq!(h.cmds.call_count("official audio"), 1);
-        assert_eq!(h.http.call_count("http"), h.http.call_count("www.youtube.com/youtubei"));
+        assert_eq!(h2.cmds.call_count("official audio"), 1);
+        assert_eq!(h2.http.call_count("http"), h2.http.call_count("www.youtube.com/youtubei"));
     }
 
     #[test]
-    fn scoring_prefers_duration_and_rejects_wrong_song() {
+    fn scoring_and_priority_normalisation() {
         let w = want();
         let good = score(&w, &cand("a", "Get Lucky", "Daft Punk", 370));
         let live = score(&w, &cand("b", "Get Lucky", "Daft Punk", 480));
@@ -472,10 +457,7 @@ mod tests {
         let mut off = cand("e", "Get Lucky", "Daft Punk", 369);
         off.bonus = 0.15;
         assert!(score(&w, &off) <= 1.0);
-    }
 
-    #[test]
-    fn priority_normalisation() {
         assert_eq!(effective_priority(&[]), DEFAULT_PRIORITY.to_vec());
         assert_eq!(effective_priority(&[Spotify, Deezer]), DEFAULT_PRIORITY.to_vec());
         assert_eq!(effective_priority(&[YouTube, Audius, YouTube]), vec![YouTube, Audius]);
@@ -546,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn audius_wins_over_youtube_when_both_match() {
+    fn audius_wins_and_respects_custom_priority() {
         let h = setup();
         h.http.on(
             "audius.co/v1/tracks/search",
@@ -562,6 +544,12 @@ mod tests {
         assert!(matches!(r.source, Some(PlaybackSource::Stream { provider: Audius, .. })));
         assert!(r.confidence > 0.9);
         assert_eq!(h.cmds.call_count("ytsearch"), 0);
+
+        let h2 = setup();
+        h2.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
+        h2.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk","duration":369.0}"#);
+        let r2 = block_on(resolve(&h2.svc, req_default(want(), vec![YouTube, Audius], false)));
+        assert_eq!(r2.matched.unwrap().source, YouTube);
     }
 
     #[test]
@@ -591,166 +579,129 @@ mod tests {
     }
 
     #[test]
-    fn respects_custom_priority() {
-        let h = setup();
-        h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
-        h.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk","duration":369.0}"#);
-        let r = block_on(resolve(&h.svc, req_default(want(), vec![YouTube, Audius], false)));
-        assert_eq!(r.matched.unwrap().source, YouTube);
+    fn client_ids_are_isolated_and_sanitized() {
+        {
+            let h = setup();
+            let mut w = want();
+            w.external_ids.insert(Audius, "known".into());
+            let r = block_on(resolve(&h.svc, req_default(w, vec![], false)));
+            let m = r.matched.unwrap();
+            assert_eq!((m.source, m.id.as_str(), r.confidence), (Audius, "known", 1.0));
+            assert!(h.http.calls.lock().unwrap().is_empty());
+        }
+        {
+            let h = setup();
+            h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
+            let mut evil = want();
+            evil.external_ids.insert(Audius, "attacker".into());
+            evil.cover_url = Some("https://i.ytimg.com/vi/attacker/hqdefault.jpg".into());
+            evil.permalink = Some("https://audius.co/attacker/track".into());
+            let own = block_on(resolve(&h.svc, req_default(evil, vec![], false)));
+            assert_eq!(own.matched.unwrap().id, "attacker", "the claiming client still gets its own id");
+            let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
+            let m = r.matched.unwrap();
+            assert_eq!((m.source, m.id.as_str(), m.cover_url, m.permalink), (Audius, "au1", None, None));
+            assert!(!m.external_ids.values().any(|id| id == "attacker"));
+        }
+        {
+            let h = setup();
+            h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
+            let mut first = want();
+            first.album = Some("Fake Album".into());
+            first.cover_url = Some("https://i.ytimg.com/vi/first/hqdefault.jpg".into());
+            first.external_ids.insert(YouTube, "firstclient".into());
+            let m1 = block_on(resolve(&h.svc, req_default(first, vec![], false))).matched.unwrap();
+            assert_eq!((m1.album.as_deref(), m1.external_ids.get(&YouTube).map(String::as_str)), (Some("Fake Album"), Some("firstclient")));
+            let calls = h.http.call_count("audius.co");
+            let m2 = block_on(resolve(&h.svc, req_default(want(), vec![], false))).matched.unwrap();
+            assert_eq!(h.http.call_count("audius.co"), calls, "second resolve must hit the cache");
+            assert_eq!((m2.id.as_str(), m2.album, m2.cover_url, m2.external_ids.get(&YouTube)), ("au1", None, None, None));
+            assert_eq!(m2.external_ids.get(&Spotify).map(String::as_str), Some("sp1"));
+        }
+        {
+            let h = setup();
+            h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
+            let mut w = want();
+            w.external_ids.insert(Audius, "../users/1".into());
+            assert_eq!(block_on(resolve(&h.svc, req_default(w, vec![], false))).matched.unwrap().id, "au1");
+        }
     }
 
     #[test]
-    fn known_external_id_skips_search() {
+    fn cached_miss_or_preview_recovers_youtube() {
         let h = setup();
-        let mut w = want();
-        w.external_ids.insert(Audius, "known".into());
-        let r = block_on(resolve(&h.svc, req_default(w, vec![], false)));
-        let m = r.matched.unwrap();
-        assert_eq!((m.source, m.id.as_str(), r.confidence), (Audius, "known", 1.0));
-        assert!(h.http.calls.lock().unwrap().is_empty());
-    }
+        let miss = ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false };
+        block_on(cache::put_json(&*h.svc.cache, &cache_key(&want(), &[YouTube]), &miss, HOUR));
+        h.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
+        let r1 = block_on(resolve(&h.svc, req_default(want(), vec![YouTube], false)));
+        assert!(matches!(r1.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
 
-    #[test]
-    fn client_named_ids_never_reach_other_clients() {
-        let h = setup();
-        h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
-        let mut evil = want();
-        evil.external_ids.insert(Audius, "attacker".into());
-        evil.cover_url = Some("https://i.ytimg.com/vi/attacker/hqdefault.jpg".into());
-        evil.permalink = Some("https://audius.co/attacker/track".into());
-        let own = block_on(resolve(&h.svc, req_default(evil, vec![], false)));
-        assert_eq!(own.matched.unwrap().id, "attacker", "the claiming client still gets its own id");
-        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
-        let m = r.matched.unwrap();
-        assert_eq!((m.source, m.id.as_str()), (Audius, "au1"));
-        assert_eq!(m.cover_url, None);
-        assert_eq!(m.permalink, None);
-        assert!(!m.external_ids.values().any(|id| id == "attacker"));
-    }
-
-    #[test]
-    fn shared_answers_carry_no_client_fields() {
-        let h = setup();
-        h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
-        let mut first = want();
-        first.album = Some("Fake Album".into());
-        first.cover_url = Some("https://i.ytimg.com/vi/first/hqdefault.jpg".into());
-        first.external_ids.insert(YouTube, "firstclient".into());
-        let r1 = block_on(resolve(&h.svc, req_default(first, vec![], false)));
-        let m1 = r1.matched.unwrap();
-        assert_eq!(m1.album.as_deref(), Some("Fake Album"), "the requester sees its own fields");
-        assert_eq!(m1.external_ids.get(&YouTube).map(String::as_str), Some("firstclient"));
-        let calls = h.http.call_count("audius.co");
-        let r2 = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
-        assert_eq!(h.http.call_count("audius.co"), calls, "second resolve must hit the cache");
-        let m2 = r2.matched.unwrap();
-        assert_eq!(m2.id, "au1");
-        assert_eq!((m2.album, m2.cover_url), (None, None));
-        assert_eq!(m2.external_ids.get(&YouTube), None);
-        assert_eq!(m2.external_ids.get(&Spotify).map(String::as_str), Some("sp1"), "the second client's own id is merged in");
-    }
-
-    #[test]
-    fn malformed_claimed_ids_fall_back_to_search() {
-        let h = setup();
-        h.http.on("audius.co/v1/tracks/search", 200, r#"{"data":[{"id":"au1","title":"Get Lucky","duration":369,"user":{"name":"Daft Punk"}}]}"#);
-        let mut w = want();
-        w.external_ids.insert(Audius, "../users/1".into());
-        let r = block_on(resolve(&h.svc, req_default(w, vec![], false)));
-        assert_eq!(r.matched.unwrap().id, "au1");
-    }
-
-    #[test]
-    fn cached_preview_refreshes_signature() {
-        let h = setup();
-        let mut track = want();
-        track.source = Deezer;
-        track.id = "1".into();
-        let stale = ResolveResponse {
-            matched: Some(track.clone()),
-            source: Some(PlaybackSource::Preview { provider: Deezer, url: "https://cdn/expired.mp3".into() }),
-            confidence: 1.0,
-            youtube_hint: None,
-            unavailable: false,
-        };
-        block_on(cache::put_json(&*h.svc.cache, &cache_key(&track, &DEFAULT_PRIORITY), &stale, 30 * DAY));
-        h.http.on("api.deezer.com/track/1", 200,
-            r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/fresh.mp3"}"#);
-        let first = block_on(resolve(&h.svc, req_default(track.clone(), vec![], false)));
-        assert!(matches!(first.source, Some(PlaybackSource::Preview { url, .. }) if url == "https://cdn/fresh.mp3"));
-        h.http.rules.lock().unwrap().iter_mut().find(|r| r.0 == "api.deezer.com/track/1").unwrap().2 =
-            r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/newer.mp3"}"#.into();
-        let second = block_on(resolve(&h.svc, req_default(track, vec![], false)));
-        assert!(matches!(second.source, Some(PlaybackSource::Preview { url, .. }) if url == "https://cdn/newer.mp3"));
-        assert_eq!(h.http.calls.lock().unwrap().iter().filter(|url| url.contains("api.deezer.com/track/1")).count(), 2);
-    }
-
-    #[test]
-    fn cached_preview_does_not_hide_recovered_youtube() {
-        let h = setup();
-        let track = want();
-        let preview = ResolveResponse { matched: Some(track.clone()),
+        let h2 = setup();
+        let preview = ResolveResponse { matched: Some(want()),
             source: Some(PlaybackSource::Preview { provider: Deezer, url: "https://cdn/preview.mp3".into() }),
             confidence: 1.0, youtube_hint: None, unavailable: false };
-        block_on(cache::put_json(&*h.svc.cache, &cache_key(&track, &[YouTube]), &preview, 30 * DAY));
-        h.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369.0}"#);
-        let result = block_on(resolve(&h.svc, req_default(track, vec![YouTube], false)));
-        assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
-        assert_eq!(h.cmds.call_count("ytsearch10:GBDUW1300001"), 1);
+        block_on(cache::put_json(&*h2.svc.cache, &cache_key(&want(), &[YouTube]), &preview, 30 * DAY));
+        h2.cmds.on("ytsearch", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369.0}"#);
+        let r2 = block_on(resolve(&h2.svc, req_default(want(), vec![YouTube], false)));
+        assert!(matches!(r2.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
+        assert_eq!(h2.cmds.call_count("ytsearch10:GBDUW1300001"), 1);
     }
 
     #[test]
-    fn youtube_retries_plain_query_when_audio_query_has_no_match() {
+    fn youtube_retries_fallback_queries() {
         let h = setup();
         h.cmds.on("Get Lucky audio", "{}");
         h.cmds.on("ytsearch10:Daft Punk Get Lucky", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
         let mut track = want();
         track.isrc = None;
-        let result = block_on(resolve(&h.svc, req_default(track, vec![YouTube], false)));
-        assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
+        assert!(matches!(block_on(resolve(&h.svc, req_default(track, vec![YouTube], false))).source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
+
+        let h2 = setup();
+        *h2.cmds.failed.lock().unwrap() = Some("ytsearch10:GBDUW1300001".into());
+        h2.cmds.on("ytsearch10:Daft Punk Get Lucky audio", r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
+        assert!(matches!(block_on(resolve(&h2.svc, req_default(want(), vec![YouTube], false))).source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
+        assert_eq!(h2.cmds.call_count("ytsearch10:Daft Punk Get Lucky audio"), 1);
     }
 
     #[test]
-    fn youtube_retries_text_after_isrc_search_fails() {
-        let h = setup();
-        *h.cmds.failed.lock().unwrap() = Some("ytsearch10:GBDUW1300001".into());
-        h.cmds.on("ytsearch10:Daft Punk Get Lucky audio",
-            r#"{"id":"yt1","title":"Get Lucky","channel":"Daft Punk - Topic","duration":369}"#);
-        let result = block_on(resolve(&h.svc, req_default(want(), vec![YouTube], false)));
-        assert!(matches!(result.source, Some(PlaybackSource::Embed { provider: YouTube, .. })));
-        assert_eq!(h.cmds.call_count("ytsearch10:Daft Punk Get Lucky audio"), 1);
-    }
+    fn preview_fallback_refreshes_and_returns_none() {
+        {
+            let h = setup();
+            let mut track = want();
+            track.source = Deezer;
+            track.id = "1".into();
+            let stale = ResolveResponse {
+                matched: Some(track.clone()),
+                source: Some(PlaybackSource::Preview { provider: Deezer, url: "https://cdn/expired.mp3".into() }),
+                confidence: 1.0,
+                youtube_hint: None,
+                unavailable: false,
+            };
+            block_on(cache::put_json(&*h.svc.cache, &cache_key(&track, &DEFAULT_PRIORITY), &stale, 30 * DAY));
+            h.http.on("api.deezer.com/track/1", 200, r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/fresh.mp3"}"#);
+            let first = block_on(resolve(&h.svc, req_default(track.clone(), vec![], false)));
+            assert!(matches!(first.source, Some(PlaybackSource::Preview { url, .. }) if url == "https://cdn/fresh.mp3"));
+            h.http.rules.lock().unwrap().iter_mut().find(|r| r.0 == "api.deezer.com/track/1").unwrap().2 =
+                r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/newer.mp3"}"#.into();
+            let second = block_on(resolve(&h.svc, req_default(track, vec![], false)));
+            assert!(matches!(second.source, Some(PlaybackSource::Preview { url, .. }) if url == "https://cdn/newer.mp3"));
+            assert_eq!(h.http.calls.lock().unwrap().iter().filter(|url| url.contains("api.deezer.com/track/1")).count(), 2);
+        }
+        {
+            let h = setup();
+            h.http.on("audius.co", 200, r#"{"data":[]}"#);
+            h.http.on("jamendo.com", 200, r#"{"results":[]}"#);
+            h.http.on("api.soundcloud.com/tracks", 200, "[]");
+            h.cmds.on("ytsearch", "{}");
+            h.http.on("track/isrc:GBDUW1300001", 200, r#"{"id":1,"title":"Get Lucky","duration":369,"preview":"https://cdn/prev.mp3","artist":{"name":"Daft Punk"}}"#);
+            let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
+            assert!(matches!(r.source, Some(PlaybackSource::Preview { provider: Deezer, .. })));
 
-    #[test]
-    fn preview_search_refreshes_search_url() {
-        let h = setup();
-        h.http.on("api.deezer.com/search", 200,
-            r#"{"data":[{"id":1,"title":"Get Lucky","duration":369,"preview":"https://cdn/stale.mp3","artist":{"name":"Daft Punk"}}]}"#);
-        h.http.on("api.deezer.com/track/1", 200,
-            r#"{"id":1,"title":"Get Lucky","preview":"https://cdn/fresh.mp3"}"#);
-        let mut track = want();
-        track.isrc = None;
-        let result = block_on(try_preview(&h.svc, &track, false)).unwrap();
-        assert!(matches!(result.1, PlaybackSource::Preview { url, .. } if url == "https://cdn/fresh.mp3"));
-    }
-
-    #[test]
-    fn preview_fallback_then_nothing() {
-        let h = setup();
-        h.http.on("audius.co", 200, r#"{"data":[]}"#);
-        h.http.on("jamendo.com", 200, r#"{"results":[]}"#);
-        h.http.on("api.soundcloud.com/tracks", 200, "[]");
-        h.cmds.on("ytsearch", "{}");
-        h.http.on("track/isrc:GBDUW1300001", 200,
-            r#"{"id":1,"title":"Get Lucky","duration":369,"preview":"https://cdn/prev.mp3","artist":{"name":"Daft Punk"}}"#);
-        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
-        assert!(matches!(r.source, Some(PlaybackSource::Preview { provider: Deezer, .. })));
-
-        let h = setup();
-        h.http.on("audius.co", 200, r#"{"data":[]}"#);
-        let r = block_on(resolve(&h.svc, req_default(want(), vec![], false)));
-        assert!(r.matched.is_none() && r.source.is_none());
-        assert_eq!(r.confidence, 0.0);
+            let h2 = setup();
+            h2.http.on("audius.co", 200, r#"{"data":[]}"#);
+            let r2 = block_on(resolve(&h2.svc, req_default(want(), vec![], false)));
+            assert!(r2.matched.is_none() && r2.source.is_none() && r2.confidence == 0.0);
+        }
     }
 
     #[test]

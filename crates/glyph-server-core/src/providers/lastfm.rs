@@ -119,16 +119,13 @@ mod tests {
         assert_eq!(r[0].id, "Daft Punk|Around the World");
         assert_eq!(r[0].duration_ms, Some(429_000));
         assert_eq!(r[0].source, ProviderId::LastFm);
-    }
 
-    #[test]
-    fn parses_artist_listeners() {
-        let h = harness(all_secrets());
-        h.http.on(
+        let h2 = harness(all_secrets());
+        h2.http.on(
             "method=artist.getinfo",
             200,
             r#"{"artist":{"name":"Indie Gem","stats":{"listeners":"14200","playcount":"98000"}}}"#,
         );
-        assert_eq!(block_on(artist_listeners(&h.svc, "Indie Gem")).unwrap(), Some(14_200));
+        assert_eq!(block_on(artist_listeners(&h2.svc, "Indie Gem")).unwrap(), Some(14_200));
     }
 }

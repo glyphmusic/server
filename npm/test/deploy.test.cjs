@@ -38,6 +38,8 @@ test('cloudflare options edit wrangler.json vars, domains and secrets without le
     configure(file,'set','ACCOUNT_MAX_MB','100',{run,log});
     configure(file,'set','MAX_ACCOUNTS','250',{run,log});
     configure(file,'set','MIN_APP_VERSION','0.13.0',{run,log});
+    configure(file,'set','SERVICE_DOMAIN','music.example.org',{run,log});
+    assert.throws(()=>configure(file,'set','SERVICE_DOMAIN','https://bad.example/path',{run,log}),/invalid value/);
     assert.throws(()=>configure(file,'set','RATE_LIMIT_PER_MIN','fast',{run,log}),/invalid value/);
     assert.throws(()=>configure(file,'set','ACCOUNT_MAX_MB','0',{run,log}),/invalid value/);
     assert.throws(()=>configure(file,'set','MIN_APP_VERSION','not a version',{run,log}),/invalid value/);
@@ -48,6 +50,7 @@ test('cloudflare options edit wrangler.json vars, domains and secrets without le
     assert.equal(config.vars.RATE_LIMIT_PER_MIN,'120');assert.equal(config.vars.REQUIRE_ACCOUNT,'true');
     assert.equal(config.vars.ACCOUNT_MAX_MB,'100');assert.equal(config.vars.MAX_ACCOUNTS,'250');
     assert.equal(config.vars.MIN_APP_VERSION,'0.13.0');
+    assert.equal(config.vars.SERVICE_DOMAIN,'music.example.org');
     assert.equal(config.vars.PUBLIC_ORIGIN,'https://glyph.example.com');
     assert.deepEqual(config.routes,[{pattern:'glyph.example.com',custom_domain:true}]);
     assert.throws(()=>configure(file,'domain','https://x.example/path',{run,log}));

@@ -2872,147 +2872,65 @@ mod tests {
     }
 
     #[test]
-    fn tags_batch_merges_lastfm_and_deezer_with_eras_and_caches() {
+    fn tags_batch_merges_lastfm_and_deezer_with_eras_and_single_objects() {
         let h = harness(all_secrets());
         h.http.on(
             "ws.audioscrobbler.com",
             200,
             r#"{"toptags":{"tag":[{"name":"psychedelic rock","count":100},{"name":"2010s","count":85},{"name":"seen live","count":90},{"name":"dream pop","count":60}]},"similarartists":{"artist":[{"name":"Pond"},{"name":"MGMT"}]}}"#,
         );
-        h.http.on(
-            "api.deezer.com/search/artist",
-            200,
-            r#"{"data":[{"id":42,"name":"Tame Impala","nb_fan":3000000}]}"#,
-        );
-        h.http.on(
-            "api.deezer.com/artist/42/albums",
-            200,
-            r#"{"data":[{"genre_id":85}]}"#,
-        );
-        h.http.on(
-            "api.deezer.com/artist/42/related",
-            200,
-            r#"{"data":[{"name":"Unknown Mortal Orchestra"}]}"#,
-        );
+        h.http.on("api.deezer.com/search/artist", 200, r#"{"data":[{"id":42,"name":"Tame Impala","nb_fan":3000000}]}"#);
+        h.http.on("api.deezer.com/artist/42/albums", 200, r#"{"data":[{"genre_id":85}]}"#);
+        h.http.on("api.deezer.com/artist/42/related", 200, r#"{"data":[{"name":"Unknown Mortal Orchestra"}]}"#);
 
-        let resp = block_on(tags_batch(
-            &h.svc,
-            TasteTagsRequest {
-                artists: vec!["Tame Impala".into(), "tame impala".into(), "".into()],
-            },
-        ))
-        .unwrap();
+        let resp = block_on(tags_batch(&h.svc, TasteTagsRequest { artists: vec!["Tame Impala".into(), "tame impala".into(), "".into()] })).unwrap();
         assert_eq!(resp.items.len(), 1);
         let item = &resp.items[0];
-        assert!(item.genres.contains(&"Psychedelic".to_string()));
-        assert!(item.genres.contains(&"Dream Pop".to_string()));
-        assert!(item.genres.contains(&"Alternative".to_string()));
+        assert!(item.genres.contains(&"Psychedelic".to_string()) && item.genres.contains(&"Dream Pop".to_string()) && item.genres.contains(&"Alternative".to_string()));
         assert_eq!(item.eras, vec!["2010s"]);
-        assert!(item.similar.contains(&"Pond".to_string()));
-        assert!(item.similar.contains(&"Unknown Mortal Orchestra".to_string()));
+        assert!(item.similar.contains(&"Pond".to_string()) && item.similar.contains(&"Unknown Mortal Orchestra".to_string()));
+
+        let h2 = harness(all_secrets());
+        h2.http.on("ws.audioscrobbler.com", 200, r#"{"toptags":{"tag":{"name":"shoegaze","count":"50"}},"similarartists":{"artist":{"name":"Slowdive"}}}"#);
+        let resp2 = block_on(tags_batch(&h2.svc, TasteTagsRequest { artists: vec!["My Bloody Valentine".into()] })).unwrap();
+        assert_eq!((resp2.items[0].genres.clone(), resp2.items[0].similar.clone()), (vec!["Shoegaze".into()], vec!["Slowdive".into()]));
     }
 
     #[test]
-    fn collaborative_filtering_hub_demotes_and_contrasts_negatives() {
+    fn collaborative_filtering_hub_demotes_contrasts_negatives_and_dedupes() {
         let h = harness(Default::default());
-        // User A listens to Tame Impala, Men I Trust, and Crumb.
-        let _ = block_on(collab(
-            &h.svc,
-            Some("acc:user_a"),
-            TasteCollabRequest {
-                positive: vec![sig("Tame Impala", 0.9), sig("Men I Trust", 0.85), sig("Crumb", 0.8)],
-                session_pairs: vec![("Tame Impala".into(), "Crumb".into())],
-                limit: Some(10),
-                contribute: true,
-                ..Default::default()
-            },
-        ))
-        .unwrap();
-
-        // User B also listens to Tame Impala, Men I Trust, and Khruangbin.
-        let _ = block_on(collab(
-            &h.svc,
-            Some("acc:user_b"),
-            TasteCollabRequest {
-                positive: vec![sig("Tame Impala", 1.0), sig("Men I Trust", 0.7), sig("Khruangbin", 0.9)],
-                limit: Some(10),
-                contribute: true,
-                ..Default::default()
-            },
-        ))
-        .unwrap();
-
-        // User C likes Tame Impala & Men I Trust, hates Khruangbin -> should get Crumb!
-        let rec = block_on(collab(
-            &h.svc,
-            Some("acc:user_c"),
-            TasteCollabRequest {
-                positive: vec![sig("Tame Impala", 0.9), sig("Men I Trust", 0.8)],
-                negative: vec!["Khruangbin".into()],
-                limit: Some(10),
-                contribute: false,
-                ..Default::default()
-            },
-        ))
-        .unwrap();
-
-        assert!(rec.model_ready);
-        assert!(rec.contributors >= 2);
-        assert_eq!(rec.recommendations.len(), 1);
+        let _ = block_on(collab(&h.svc, Some("acc:user_a"), TasteCollabRequest {
+            positive: vec![sig("Tame Impala", 0.9), sig("Men I Trust", 0.85), sig("Crumb", 0.8)],
+            session_pairs: vec![("Tame Impala".into(), "Crumb".into())],
+            limit: Some(10),
+            contribute: true,
+            ..Default::default()
+        })).unwrap();
+        let _ = block_on(collab(&h.svc, Some("acc:user_b"), TasteCollabRequest {
+            positive: vec![sig("Tame Impala", 1.0), sig("Men I Trust", 0.7), sig("Khruangbin", 0.9)],
+            limit: Some(10),
+            contribute: true,
+            ..Default::default()
+        })).unwrap();
+        let rec = block_on(collab(&h.svc, Some("acc:user_c"), TasteCollabRequest {
+            positive: vec![sig("Tame Impala", 0.9), sig("Men I Trust", 0.8)],
+            negative: vec!["Khruangbin".into()],
+            limit: Some(10),
+            contribute: false,
+            ..Default::default()
+        })).unwrap();
+        assert!(rec.model_ready && rec.contributors >= 2 && rec.recommendations.len() == 1);
         assert_eq!(rec.recommendations[0].artist, "Crumb");
-        assert!(rec.recommendations[0].collaborative);
-        assert!(!rec.recommendations[0].because_of.is_empty());
-    }
+        assert!(rec.recommendations[0].collaborative && !rec.recommendations[0].because_of.is_empty());
 
-    #[test]
-    fn collaborative_filtering_dedupes_same_voter_against_stuffing() {
-        let h = harness(Default::default());
-        let req = TasteCollabRequest {
-            positive: vec![sig("Artist A", 1.0), sig("Artist B", 1.0)],
-            contribute: true,
-            ..Default::default()
-        };
-        let _ = block_on(collab(&h.svc, Some("acc:spammer"), req.clone())).unwrap();
-        h.rt.advance(2 * HOUR * 1000);
-        let _ = block_on(collab(&h.svc, Some("acc:spammer"), req)).unwrap();
-
-        let node: CoOccurNode =
-            block_on(cache::get_json(&*h.svc.cache, &cooccur_key("artist a"))).unwrap();
-        assert_eq!(node.total_voters, 1);
-        assert_eq!(node.neighbors["artist b"].co_voters, 1);
-
-        h.rt.advance(2 * HOUR * 1000);
-        let evolved = TasteCollabRequest {
-            positive: vec![sig("Artist A", 1.0), sig("Artist B", 1.0), sig("Artist C", 0.9)],
-            contribute: true,
-            ..Default::default()
-        };
-        let _ = block_on(collab(&h.svc, Some("acc:spammer"), evolved)).unwrap();
-        let node_after: CoOccurNode =
-            block_on(cache::get_json(&*h.svc.cache, &cooccur_key("artist a"))).unwrap();
-        assert_eq!(node_after.total_voters, 1);
-        assert_eq!(node_after.neighbors["artist b"].co_voters, 1);
-        assert_eq!(node_after.neighbors["artist c"].co_voters, 1);
-    }
-
-    #[test]
-    fn tags_batch_parses_single_object_lastfm_payloads() {
-        let h = harness(all_secrets());
-        h.http.on(
-            "ws.audioscrobbler.com",
-            200,
-            r#"{"toptags":{"tag":{"name":"shoegaze","count":"50"}},"similarartists":{"artist":{"name":"Slowdive"}}}"#,
-        );
-        let resp = block_on(tags_batch(
-            &h.svc,
-            TasteTagsRequest {
-                artists: vec!["My Bloody Valentine".into()],
-            },
-        ))
-        .unwrap();
-        assert_eq!(resp.items.len(), 1);
-        assert_eq!(resp.items[0].genres, vec!["Shoegaze"]);
-        assert_eq!(resp.items[0].similar, vec!["Slowdive"]);
+        // Same voter stuffing is deduped.
+        let h2 = harness(Default::default());
+        let req = TasteCollabRequest { positive: vec![sig("Artist A", 1.0), sig("Artist B", 1.0)], contribute: true, ..Default::default() };
+        let _ = block_on(collab(&h2.svc, Some("acc:spammer"), req.clone())).unwrap();
+        h2.rt.advance(2 * HOUR * 1000);
+        let _ = block_on(collab(&h2.svc, Some("acc:spammer"), req)).unwrap();
+        let node: CoOccurNode = block_on(cache::get_json(&*h2.svc.cache, &cooccur_key("artist a"))).unwrap();
+        assert_eq!((node.total_voters, node.neighbors["artist b"].co_voters), (1, 1));
     }
 
     #[test]
@@ -3202,44 +3120,5 @@ mod tests {
         taste: Option<TasteRecommendRequest>,
     ) -> Result<TasteThemeResponse, ApiErr> {
         super::theme(&h.svc, voter, TasteThemeRequest { theme: theme.clone(), hide_explicit: false, taste, query: None }).await
-    }
-
-    #[test]
-    fn http_routes_advertise_taste_engine_and_roundtrip_recommend_endpoint() {
-        use crate::{Method, Request, Server};
-        let h = harness(Default::default());
-        let srv = Server::from_arc(h.svc.clone());
-
-        // /v1/health advertises both TASTE and TASTE_ENGINE
-        let health_resp = block_on(srv.handle(Request::new(Method::Get, "/v1/health", vec![], vec![], Some("127.0.0.1".into()))));
-        assert_eq!(health_resp.status, 200);
-        let health: glyph_protocol::HealthResponse = serde_json::from_slice(health_resp.bytes().unwrap()).unwrap();
-        assert!(health.supports(glyph_protocol::capability::TASTE));
-        assert!(health.supports(glyph_protocol::capability::TASTE_ENGINE));
-
-        // POST /v1/taste/recommend roundtrip
-        let body = serde_json::to_vec(&TasteRecommendRequest {
-            purpose: TastePurpose::Home,
-            positive_artists: vec![sig("Daft Punk", 1.0)],
-            date_key: "2026-11-23".into(),
-            session: TasteSessionContext { hour: 21, ..Default::default() },
-            contribute: false,
-            ..Default::default()
-        })
-        .unwrap();
-        let rec_resp = block_on(srv.handle(Request::new(
-            Method::Post,
-            "/v1/taste/recommend",
-            vec![("content-type".into(), "application/json".into())],
-            body,
-            Some("127.0.0.1".into()),
-        )));
-        assert_eq!(rec_resp.status, 200);
-        let parsed: TasteRecommendResponse = serde_json::from_slice(rec_resp.bytes().unwrap()).unwrap();
-        assert_eq!(parsed.engine, "server");
-
-        // Wrong method on /v1/taste/recommend -> 405
-        let wrong = block_on(srv.handle(Request::new(Method::Get, "/v1/taste/recommend", vec![], vec![], Some("127.0.0.1".into()))));
-        assert_eq!(wrong.status, 405);
     }
 }

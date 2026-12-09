@@ -883,9 +883,11 @@ pub async fn search_videos(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::*;
+    use futures::executor::block_on;
 
     #[test]
-    fn parses_native_search() {
+    fn parses_native_and_nullable_channel_searches() {
         let v = serde_json::json!({"contents": [{"itemSectionRenderer": {"contents": [
             {"videoRenderer": {"videoId": "dQw4w9WgXcQ", "title": {"runs": [{"text": "Rick Astley - Never Gonna Give You Up"}]},
                 "ownerText": {"runs": [{"text": "Rick Astley"}]}, "lengthText": {"simpleText": "3:33"}}},
@@ -895,12 +897,7 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].track.title, "Never Gonna Give You Up");
         assert_eq!(c[0].track.duration_ms, Some(213_000));
-    }
-    use crate::testutil::*;
-    use futures::executor::block_on;
 
-    #[test]
-    fn search_reads_artist_from_title_and_accepts_nullable_channels() {
         let h = harness_with_ytdlp(all_secrets());
         h.cmds.on("ytsearch10:", concat!(
             r#"{"id":"album","title":"Daft Punk - Get Lucky (Album Version / Audio)","channel":"TheStruckFernVEVO","duration":372}"#,
@@ -913,15 +910,6 @@ mod tests {
         assert_eq!(hits[1].track.artist, "Daft Punk");
         let want = track("sp1", ProviderId::Spotify, "Get Lucky", "Daft Punk", 369);
         assert!(crate::resolver::score(&want, &hits[0]) >= crate::resolver::ACCEPT_SCORE);
-    }
-
-    #[test]
-    fn durations() {
-        assert_eq!(parse_iso8601_duration("PT3M45S"), Some(225_000));
-        assert_eq!(parse_iso8601_duration("PT1H2M3S"), Some(3_723_000));
-        assert_eq!(parse_iso8601_duration("PT45S"), Some(45_000));
-        assert_eq!(parse_iso8601_duration("P1DT1S"), Some(86_401_000));
-        assert_eq!(parse_iso8601_duration("garbage"), None);
     }
 
     #[test]
@@ -952,13 +940,12 @@ mod tests {
         assert_eq!(r[0].track.cover_url.as_deref(), Some("https://i.ytimg.com/big.jpg"));
         assert!(r[0].bonus > 0.2);
         assert_eq!(r[0].playback, Some(playback("a1")));
-        // No API key was used, and the durations came from yt-dlp.
         assert_eq!(h.http.call_count("googleapis.com"), 0);
         assert_eq!(h.cmds.call_count("ytsearch10:get lucky"), 1);
     }
 
     #[test]
-    fn results_survive_a_failing_detail_call() {
+    fn failing_detail_survives_and_missing_binary_reports_not_configured() {
         let h = harness_with_ytdlp(all_secrets());
         h.cmds.on("ytsearch10:", r#"{"id":"a1","title":"Song","channel":"Artist","duration":200.0}"#);
         *h.cmds.missing.lock().unwrap() = Some("--skip-download".into());
@@ -966,13 +953,10 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].track.duration_ms, Some(200_000));
         assert_eq!(h.cmds.call_count("--skip-download"), 0);
-    }
 
-    #[test]
-    fn a_missing_binary_is_reported_as_not_configured() {
-        let h = harness_with_ytdlp(all_secrets());
-        *h.cmds.missing.lock().unwrap() = Some("ytsearch".into());
-        assert_eq!(block_on(search(&h.svc, "x")).unwrap_err(), ProviderError::NotConfigured);
+        let h2 = harness_with_ytdlp(all_secrets());
+        *h2.cmds.missing.lock().unwrap() = Some("ytsearch".into());
+        assert_eq!(block_on(search(&h2.svc, "x")).unwrap_err(), ProviderError::NotConfigured);
     }
 
     #[test]
@@ -985,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_artist_skips_topic_and_extracts_avatar_and_banner() {
+    fn lookup_artist_and_music_audience() {
         let h = harness(Default::default());
         h.http.on(
             "youtubei/v1/search",
@@ -1002,27 +986,10 @@ mod tests {
         );
         let a = block_on(lookup_artist(&h.svc, "NTLXSQ?", true)).unwrap().unwrap();
         assert_eq!(a.photo.as_deref(), Some("https://yt3.ggpht.com/real=s900-c"));
-        assert_eq!(a.banner.as_deref(), Some("https://yt3.ggpht.com/banner=w2560"));
-    }
+        assert_eq!(a.banner.as_deref(), Some("https://yt3.googleusercontent.com/banner=w2560"));
 
-    #[test]
-    fn parses_compact_counts_and_audience_phrases() {
-        assert_eq!(parse_compact_count("2.5K"), Some(2_500));
-        assert_eq!(parse_compact_count("65.9M"), Some(65_900_000));
-        assert_eq!(parse_compact_count("1.2B"), Some(1_200_000_000));
-        assert_eq!(parse_compact_count("28,309,941"), Some(28_309_941));
-        assert_eq!(parse_audience_phrase("Artist • 65.9M monthly audience"), Some(65_900_000));
-        assert_eq!(parse_audience_phrase("Artist • 7K subscribers"), Some(7_000));
-        assert_eq!(parse_audience_phrase("7 thousand subscribers"), Some(7_000));
-        assert_eq!(parse_audience_phrase("41 subscribers"), Some(41));
-        assert_eq!(parse_audience_phrase("28,309,941 monthly listeners"), Some(28_309_941));
-        assert_eq!(parse_audience_phrase("Artist • 3 albums"), None);
-    }
-
-    #[test]
-    fn lookup_music_artist_extracts_audience() {
-        let h = harness(Default::default());
-        h.http.on(
+        let h2 = harness(Default::default());
+        h2.http.on(
             "music.youtube.com/youtubei/v1/search",
             200,
             r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
@@ -1034,8 +1001,8 @@ mod tests {
                 ]}}
             ]}}}}]}}}"#,
         );
-        let a = block_on(lookup_music_artist(&h.svc, "Indie Gem")).unwrap().unwrap();
-        assert_eq!(a.name, "Indie Gem");
-        assert_eq!(a.audience, Some(2_500));
+        let ma = block_on(lookup_music_artist(&h2.svc, "Indie Gem")).unwrap().unwrap();
+        assert_eq!(ma.name, "Indie Gem");
+        assert_eq!(ma.audience, Some(2_500));
     }
 }

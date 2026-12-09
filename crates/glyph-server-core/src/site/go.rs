@@ -20,14 +20,16 @@ const LINKS: &[(&str, &str)] = &[
     ("/releases", "https://github.com/glyphmusic/apps/releases"),
     ("/releases/browser", "https://github.com/glyphmusic/browser/releases"),
     ("/plugin-guide", "https://github.com/glyphmusic/plugins#readme"),
-    ("/status", "https://status.glyph.my"),
     ("/updates/music", "https://api.github.com/repos/glyphmusic/apps/releases?per_page=15"),
     ("/updates/browser", "https://api.github.com/repos/glyphmusic/browser/releases?per_page=15"),
 ];
 
 /// Where `path` (without its trailing `/`) goes, if it is a short link.
-pub fn target(path: &str) -> Option<&'static str> {
-    LINKS.iter().find(|(p, _)| *p == path).map(|(_, to)| *to)
+pub fn target(path: &str) -> Option<String> {
+    if path == "/status" {
+        return Some(crate::site::status_url());
+    }
+    LINKS.iter().find(|(p, _)| *p == path).map(|(_, to)| (*to).to_string())
 }
 
 pub fn owns(path: &str) -> bool {
@@ -54,9 +56,10 @@ mod tests {
         let r = handle("/x").unwrap();
         assert_eq!(r.status, 302);
         assert!(r.headers.iter().any(|(k, v)| k == "location" && v == "https://x.com/glyph_my"));
-        assert_eq!(target("/updates/music"), Some("https://api.github.com/repos/glyphmusic/apps/releases?per_page=15"));
+        assert_eq!(target("/updates/music").as_deref(), Some("https://api.github.com/repos/glyphmusic/apps/releases?per_page=15"));
         assert!(target("/issues/browser").unwrap().starts_with(GH));
         assert!(target("/updates/browser").unwrap().starts_with(GH_API));
+        assert_eq!(target("/status").as_deref(), Some("https://status.glyph.my"));
         assert!(handle("/nope").is_none() && !owns("/x/y"));
     }
 }

@@ -156,21 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_cleanup_preserves_long_windows_and_bounds_cardinality() {
-        let rt = Arc::new(MockRuntime::default());
-        let rl = MemoryRateLimiter::new(rt.clone());
-        block_on(async {
-            rl.check("long", 1, 900).await;
-            for i in 0..20_000 { rl.check(&format!("short:{i}"), 1, 60).await; }
-            assert!(rl.state.lock().unwrap().len() <= 20_000);
-            rt.advance(61_000);
-            assert_eq!(rl.check("new", 1, 60).await, RateDecision::Allowed);
-            assert!(matches!(rl.check("long", 1, 900).await, RateDecision::Limited { .. }));
-        });
-    }
-
-    #[test]
-    fn memory_limiter_blocks_then_resets() {
+    fn memory_and_cache_limiters_count_reset_and_bound_cardinality() {
         let rt = Arc::new(MockRuntime::default());
         let rl = MemoryRateLimiter::new(rt.clone());
         block_on(async {
@@ -179,24 +165,27 @@ mod tests {
             }
             rt.advance(10_000);
             assert_eq!(rl.check("a", 3, 60).await, RateDecision::Limited { retry_after_s: 50 });
-            // other keys are independent
             assert_eq!(rl.check("b", 3, 60).await, RateDecision::Allowed);
             rt.advance(50_000);
             assert_eq!(rl.check("a", 3, 60).await, RateDecision::Allowed);
-        });
-    }
 
-    #[test]
-    fn cache_limiter_counts_per_window() {
-        let rt = Arc::new(MockRuntime::default());
-        let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(rt.clone(), 100));
-        let rl = CacheRateLimiter::new(cache, rt.clone());
-        block_on(async {
-            assert_eq!(rl.check("ip1", 2, 60).await, RateDecision::Allowed);
-            assert_eq!(rl.check("ip1", 2, 60).await, RateDecision::Allowed);
-            assert!(matches!(rl.check("ip1", 2, 60).await, RateDecision::Limited { .. }));
+            rl.check("long", 1, 900).await;
+            for i in 0..20_000 { rl.check(&format!("short:{i}"), 1, 60).await; }
+            assert!(rl.state.lock().unwrap().len() <= 20_000);
             rt.advance(61_000);
-            assert_eq!(rl.check("ip1", 2, 60).await, RateDecision::Allowed);
+            assert_eq!(rl.check("new", 1, 60).await, RateDecision::Allowed);
+            assert!(matches!(rl.check("long", 1, 900).await, RateDecision::Limited { .. }));
+        });
+
+        let rt2 = Arc::new(MockRuntime::default());
+        let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(rt2.clone(), 100));
+        let crl = CacheRateLimiter::new(cache, rt2.clone());
+        block_on(async {
+            assert_eq!(crl.check("ip1", 2, 60).await, RateDecision::Allowed);
+            assert_eq!(crl.check("ip1", 2, 60).await, RateDecision::Allowed);
+            assert!(matches!(crl.check("ip1", 2, 60).await, RateDecision::Limited { .. }));
+            rt2.advance(61_000);
+            assert_eq!(crl.check("ip1", 2, 60).await, RateDecision::Allowed);
         });
     }
 }

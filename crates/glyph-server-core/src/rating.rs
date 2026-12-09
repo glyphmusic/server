@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn deezer_rates_youtube_uploads_and_is_cached() {
+    fn deezer_rates_youtube_uploads_is_cached_and_leaves_unknowns_unrated() {
         let h = harness(all_secrets());
         h.http.on(
             "api.deezer.com/search",
@@ -569,26 +569,20 @@ mod tests {
         let rated = block_on(rate_unknown(&h.svc, &[upload("Song")]));
         assert_eq!(rated.len(), 1);
         assert!(rated[0].explicit && rated[0].id == "v1" && rated[0].external_ids.get(&ProviderId::Deezer).map(String::as_str) == Some("9"));
-        let again = block_on(rate_unknown(&h.svc, &[upload("Song")]));
-        assert_eq!(again, rated);
+        assert_eq!(block_on(rate_unknown(&h.svc, &[upload("Song")])), rated);
         assert_eq!(h.http.call_count("api.deezer.com/search"), 1);
-    }
 
-    #[test]
-    fn unknown_songs_stay_unrated() {
-        let h = harness(all_secrets());
-        h.http.on("api.deezer.com/search", 200, r#"{"data":[{"id":9,"title":"Something Else","artist":{"name":"Other"}}]}"#);
-        h.http.on("itunes.apple.com/search", 200, r#"{"results":[]}"#);
-        h.http.on("lrclib.net/api/get", 404, "{}");
-        h.http.on("lrclib.net/api/search", 200, "[]");
-        let res = block_on(rate_unknown(&h.svc, &[upload("Cat compilation 2024")]));
-        // Unknown stays unknown (explicit_rating may be populated as Some(Unknown), never clean/explicit).
+        let h2 = harness(all_secrets());
+        h2.http.on("api.deezer.com/search", 200, r#"{"data":[{"id":9,"title":"Something Else","artist":{"name":"Other"}}]}"#);
+        h2.http.on("itunes.apple.com/search", 200, r#"{"results":[]}"#);
+        h2.http.on("lrclib.net/api/get", 404, "{}");
+        h2.http.on("lrclib.net/api/search", 200, "[]");
+        let res = block_on(rate_unknown(&h2.svc, &[upload("Cat compilation 2024")]));
         assert!(res.iter().all(|t| t.explicit_unknown()));
-        // Already explicit tracks are not looked up again.
         let mut known = upload("Song");
         known.set_rating(ExplicitRating::Explicit);
-        assert!(block_on(rate_unknown(&h.svc, &[known])).is_empty());
-        assert_eq!(h.http.call_count("api.deezer.com/search"), 1);
+        assert!(block_on(rate_unknown(&h2.svc, &[known])).is_empty());
+        assert_eq!(h2.http.call_count("api.deezer.com/search"), 1);
     }
 
     #[test]
@@ -609,21 +603,16 @@ mod tests {
     }
 
     #[test]
-    fn profanity_detector_handles_languages_and_avoids_scunthorpe() {
+    fn profanity_and_title_explicit_detection() {
         assert!(lyrics_have_explicit("Don't give a fuck about it"));
         assert!(lyrics_have_explicit("Motherfuckin' legend"));
         assert!(lyrics_have_explicit("Was für ein Arschloch und Hurensohn"));
         assert!(lyrics_have_explicit("Да блять, сука, это пиздец"));
         assert!(lyrics_have_explicit("Hijo de puta mierda"));
         assert!(lyrics_have_explicit("Putain de merde"));
-        // Clean words that contain substrings must never trigger.
         assert!(!lyrics_have_explicit("Classic assassin pass the glass grass bass in the cockpit"));
         assert!(!lyrics_have_explicit("Ich schieße ein Tor auf dem Fußballplatz"));
         assert!(!lyrics_have_explicit("Hello sunshine what a lovely day"));
-    }
-
-    #[test]
-    fn title_explicit_marker_detection() {
         assert!(title_marks_explicit("Stronger (Explicit)"));
         assert!(title_marks_explicit("Stronger [Explicit Version]"));
         assert!(!title_marks_explicit("Stronger (Clean)"));

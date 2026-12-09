@@ -17,7 +17,7 @@
 
 use crate::server::{Body, Request, Response};
 use crate::traits::Method;
-use glyph_errors::{display_code, lookup, normalize_code, Area, ErrorSpec, CATALOG, DOCS_BASE_URL};
+use glyph_errors::{display_code, lookup, normalize_code, Area, ErrorSpec, CATALOG};
 use serde_json::{json, Value};
 
 pub const ERRORS_ORIGIN: &str = "https://errors.glyph.my";
@@ -145,7 +145,9 @@ fn area_related_doc(area: Area) -> (&'static str, &'static str) {
 fn spec_json(spec: &ErrorSpec, origin: &str) -> Value {
     let lower = display_code(spec.code);
     let (doc_path, doc_title) = area_related_doc(spec.area);
-    let related_doc_url = format!("{}/{doc_path}", crate::site::DOCS_URL);
+    let docs_origin = crate::site::docs_url();
+    let related_doc_url = format!("{docs_origin}/{doc_path}");
+    let docs_base = format!("{docs_origin}/help/error-codes");
     json!({
         "code": spec.code,
         "display_code": lower,
@@ -160,7 +162,7 @@ fn spec_json(spec: &ErrorSpec, origin: &str) -> Value {
         "url": format!("{origin}/{lower}"),
         "markdown_url": format!("{origin}/{lower}.md"),
         "json_url": format!("{origin}/{lower}.json"),
-        "docs_url": format!("{DOCS_BASE_URL}#{lower}"),
+        "docs_url": format!("{docs_base}#{lower}"),
         "related_doc_title": doc_title,
         "related_doc_url": related_doc_url,
     })
@@ -170,6 +172,8 @@ fn spec_markdown(spec: &ErrorSpec, origin: &str) -> String {
     let lower = display_code(spec.code);
     let (doc_path, doc_title) = area_related_doc(spec.area);
     let status = if spec.deprecated { " *(no longer used)*" } else { "" };
+    let docs_origin = crate::site::docs_url();
+    let docs_base = format!("{docs_origin}/help/error-codes");
     format!(
         "# {code}{status}\n\n\
          **{title}**\n\n\
@@ -179,7 +183,7 @@ fn spec_markdown(spec: &ErrorSpec, origin: &str) -> String {
          - **When to open an issue:** {report}\n\
          - **Related guide:** [{doc_title}]({docs_origin}/{doc_path})\n\
          - **URL:** {origin}/{lower}\n\
-         - **Docs:** {DOCS_BASE_URL}#{lower}\n",
+         - **Docs:** {docs_base}#{lower}\n",
         code = spec.code,
         title = spec.title,
         area = spec.area.as_str(),
@@ -187,7 +191,6 @@ fn spec_markdown(spec: &ErrorSpec, origin: &str) -> String {
         what = spec.what_happened,
         todo = spec.what_to_do,
         report = spec.when_to_report,
-        docs_origin = crate::site::DOCS_URL,
     )
 }
 
@@ -252,10 +255,11 @@ fn llms_txt(origin: &str) -> String {
          - [Structured JSON catalog]({origin}/errors.json): machine-readable JSON for every area and code\n\
          - Single code lookup: `{origin}/<code-lowercase>.md` or `{origin}/<code-lowercase>.json` (for example `{origin}/gx-play-012.md`)\n\
          - Content negotiation: send `Accept: text/markdown` or `Accept: application/json` to `{origin}/<code-lowercase>`\n\
-         - [Full documentation](https://docs.glyph.my/help/error-codes): human docs page and [Docs MCP](https://docs.glyph.my/mcp)\n\n\
+         - [Full documentation]({docs_origin}/help/error-codes): human docs page and [Docs MCP]({docs_origin}/mcp)\n\n\
          ## Areas\n\n",
         n = CATALOG.len(),
         a = Area::ALL.len(),
+        docs_origin = crate::site::docs_url(),
     );
     for area in Area::ALL {
         let count = CATALOG.iter().filter(|s| s.area == *area).count();
@@ -591,11 +595,11 @@ pub fn handle(req: &Request) -> Response {
     }
     let rest = if errors_host { path } else { path.strip_prefix("/errors").unwrap_or("") };
     if !errors_host && crate::site::is_official_host(req) {
-        return redirect(&format!("{ERRORS_ORIGIN}{rest}"), 301);
+        return redirect(&format!("{}{rest}", crate::site::errors_url()), 301);
     }
     let base = if errors_host { "" } else { "/errors" };
     let site = if errors_host { format!("https://{}", &host(req)["errors.".len()..]) } else { String::new() };
-    let docs = if errors_host { format!("https://docs.{}", &host(req)["errors.".len()..]) } else { crate::site::DOCS_URL.to_string() };
+    let docs = if errors_host { format!("https://docs.{}", &host(req)["errors.".len()..]) } else { crate::site::docs_url() };
     let origin = format!("{}{base}", crate::site::origin(req));
 
     if errors_host && path == "/robots.txt" {
@@ -1020,6 +1024,21 @@ mod tests {
         let r_neg = handle(&get("errors.glyph.my", "/gx-play-012", Some("text/markdown")));
         assert_eq!(r_neg.status, 200);
         assert!(r_neg.headers.iter().any(|(k, v)| k == "content-type" && v.starts_with("text/markdown")));
+
+        let r_redir = handle(&get("glyph.my", "/errors", None));
+        assert_eq!(r_redir.status, 301);
+        assert!(r_redir.headers.iter().any(|(k, v)| k == "location" && v == "https://errors.glyph.my"));
+
+        let r_redir_code = handle(&get("glyph.my", "/errors/gx-brw-001", None));
+        assert_eq!(r_redir_code.status, 301);
+        assert!(r_redir_code.headers.iter().any(|(k, v)| k == "location" && v == "https://errors.glyph.my/gx-brw-001"));
+
+        let r_local = handle(&get("localhost:8080", "/errors/gx-brw-003.json", None));
+        assert_eq!(r_local.status, 200);
+        let v: Value = serde_json::from_slice(r_local.bytes().unwrap()).unwrap();
+        assert_eq!(v["code"], "GX-BRW-003");
+        assert_eq!(v["area"], "BRW");
+        assert_eq!(v["related_doc_url"], "https://docs.glyph.my/browser/troubleshooting");
     }
 
     #[test]
@@ -1053,23 +1072,5 @@ mod tests {
         assert_eq!(bv["result"]["isError"], false);
         assert_eq!(bv["result"]["structuredContent"]["area"], "BRW");
         assert!(bv["result"]["structuredContent"]["codes"].as_array().unwrap().len() >= 6);
-    }
-
-    #[test]
-    fn apex_errors_redirects_while_localhost_serves_and_brw_links_docs() {
-        let r_redir = handle(&get("glyph.my", "/errors", None));
-        assert_eq!(r_redir.status, 301);
-        assert!(r_redir.headers.iter().any(|(k, v)| k == "location" && v == "https://errors.glyph.my"));
-
-        let r_redir_code = handle(&get("glyph.my", "/errors/gx-brw-001", None));
-        assert_eq!(r_redir_code.status, 301);
-        assert!(r_redir_code.headers.iter().any(|(k, v)| k == "location" && v == "https://errors.glyph.my/gx-brw-001"));
-
-        let r_local = handle(&get("localhost:8080", "/errors/gx-brw-003.json", None));
-        assert_eq!(r_local.status, 200);
-        let v: Value = serde_json::from_slice(r_local.bytes().unwrap()).unwrap();
-        assert_eq!(v["code"], "GX-BRW-003");
-        assert_eq!(v["area"], "BRW");
-        assert_eq!(v["related_doc_url"], "https://docs.glyph.my/browser/troubleshooting");
     }
 }

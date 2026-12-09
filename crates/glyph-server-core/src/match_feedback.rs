@@ -620,6 +620,49 @@ mod tests {
             let promoted = lookup_promoted(&h.svc, &wanted_song()).await.unwrap();
             assert_eq!(promoted.source, ProviderId::YouTube);
             assert_eq!(promoted.id, "7wtfhZwyrcc");
+
+            // Unrelated spam candidate never promotes even with >= 3 votes.
+            let spam = WrongMatchReportRequest {
+                track: wanted_song(),
+                wrong_provider: None,
+                wrong_id: None,
+                chosen: yt_track("rickroll123", "Believer", "Imagine Dragons", 204),
+            };
+            for u in ["troll1", "troll2", "troll3", "troll4"] {
+                let r = report(&h.svc, u, spam.clone()).await.unwrap();
+                assert!(r.recorded && !r.promoted);
+            }
+        });
+
+        // Promoted match overrides resolver for everyone.
+        let h2 = harness_with_ytdlp(all_secrets());
+        h2.http.on(
+            "id=7wtfhZwyrcc",
+            200,
+            r#"{"items":[{"snippet":{"title":"Believer","channelTitle":"Imagine Dragons - Topic"},"contentDetails":{"duration":"PT3M24S"}}]}"#,
+        );
+        let req2 = WrongMatchReportRequest {
+            track: wanted_song(),
+            wrong_provider: None,
+            wrong_id: None,
+            chosen: yt_track("7wtfhZwyrcc", "Believer", "Imagine Dragons", 204),
+        };
+        block_on(async {
+            for u in ["a", "b", "c"] {
+                report(&h2.svc, u, req2.clone()).await.unwrap();
+            }
+            let res = resolver::resolve(
+                &h2.svc,
+                glyph_protocol::ResolveRequest {
+                    track: wanted_song(),
+                    priority: vec![ProviderId::YouTube],
+                    youtube_only: false,
+                    queue_check: false,
+                },
+            )
+            .await;
+            assert_eq!(res.matched.unwrap().id, "7wtfhZwyrcc");
+            assert_eq!(res.confidence, 1.0);
         });
     }
 
@@ -663,58 +706,6 @@ mod tests {
                 assert!(!r.promoted);
             }
             assert_eq!(lookup_promoted(&h2.svc, &wanted_song()).await.unwrap().id, "7wtfhZwyrcc");
-        });
-    }
-
-    #[test]
-    fn spam_candidate_never_promotes_even_with_three_votes() {
-        let h = api_harness();
-        let spam = WrongMatchReportRequest {
-            track: wanted_song(),
-            wrong_provider: None,
-            wrong_id: None,
-            chosen: yt_track("rickroll123", "Believer", "Imagine Dragons", 204),
-        };
-        block_on(async {
-            for u in ["troll1", "troll2", "troll3", "troll4"] {
-                let r = report(&h.svc, u, spam.clone()).await.unwrap();
-                assert!(r.recorded);
-                assert!(!r.promoted, "unrelated video must never be promoted globally");
-            }
-            assert_eq!(lookup_promoted(&h.svc, &wanted_song()).await, None);
-        });
-    }
-
-    #[test]
-    fn promoted_match_overrides_resolver_for_everyone() {
-        let h = harness_with_ytdlp(all_secrets());
-        h.http.on(
-            "id=7wtfhZwyrcc",
-            200,
-            r#"{"items":[{"snippet":{"title":"Believer","channelTitle":"Imagine Dragons - Topic"},"contentDetails":{"duration":"PT3M24S"}}]}"#,
-        );
-        let req = WrongMatchReportRequest {
-            track: wanted_song(),
-            wrong_provider: None,
-            wrong_id: None,
-            chosen: yt_track("7wtfhZwyrcc", "Believer", "Imagine Dragons", 204),
-        };
-        block_on(async {
-            for u in ["a", "b", "c"] {
-                report(&h.svc, u, req.clone()).await.unwrap();
-            }
-            let res = resolver::resolve(
-                &h.svc,
-                glyph_protocol::ResolveRequest {
-                    track: wanted_song(),
-                    priority: vec![ProviderId::YouTube],
-                    youtube_only: false,
-                    queue_check: false,
-                },
-            )
-            .await;
-            assert_eq!(res.matched.unwrap().id, "7wtfhZwyrcc");
-            assert_eq!(res.confidence, 1.0);
         });
     }
 

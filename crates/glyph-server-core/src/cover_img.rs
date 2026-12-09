@@ -196,24 +196,18 @@ mod tests {
     }
 
     #[test]
-    fn makes_three_sizes_from_one_picture() {
+    fn resizes_images_without_upscaling() {
         let made = make_sizes(&jpeg(1400, 1400)).unwrap();
         let dims: Vec<(Size, u32)> = made
             .iter()
             .map(|(s, b)| (*s, ::image::load_from_memory(b).unwrap().width()))
             .collect();
         assert_eq!(dims, vec![(Size::High, 1000), (Size::Medium, 512), (Size::Low, 200)]);
-    }
 
-    #[test]
-    fn small_source_is_not_made_bigger() {
-        let made = make_sizes(&jpeg(300, 300)).unwrap();
-        let high = made.iter().find(|(s, _)| *s == Size::High).unwrap();
+        let small_made = make_sizes(&jpeg(300, 300)).unwrap();
+        let high = small_made.iter().find(|(s, _)| *s == Size::High).unwrap();
         assert_eq!(::image::load_from_memory(&high.1).unwrap().width(), 300);
-    }
 
-    #[test]
-    fn makes_one_size() {
         let low = make_size(&jpeg(1400, 900), Size::Low).unwrap();
         let img = ::image::load_from_memory(&low).unwrap();
         assert_eq!((img.width(), img.height()), (200, 129));
@@ -222,12 +216,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_pictures() {
+    fn rejects_non_pictures_and_parses_size_names() {
         assert!(make_sizes(b"<html>nope</html>").is_none());
-    }
-
-    #[test]
-    fn size_names() {
         assert_eq!(Size::parse(Some("low")), Size::Low);
         assert_eq!(Size::parse(Some("medium")), Size::Medium);
         assert_eq!(Size::parse(None), Size::High);

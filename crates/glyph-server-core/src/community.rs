@@ -333,36 +333,18 @@ mod tests {
         // Use a different limit key to bypass the 300s test cache entry.
         let resp2 = block_on(charts(&h.svc, Some(&acc), 12));
         assert_eq!(resp2.most_liked[0].title, "Midnight City");
-    }
 
-    #[test]
-    fn sync_likes_replaces_list_and_skips_local_tracks() {
-        let h = harness(Secrets::default());
-        let acc = test_accounts();
-        let t1 = sample_track("1", "Song A", "Artist A");
-        let t2 = sample_track("2", "Song B", "Artist B");
+        // Sync replaces the voter's likes list and skips local tracks.
+        let h2 = harness(Secrets::default());
+        let acc2 = test_accounts();
+        let sa = sample_track("1", "Song A", "Artist A");
+        let sb = sample_track("2", "Song B", "Artist B");
         let local = sample_track("local:123", "Local File", "Me");
-
-        let r = block_on(sync_likes(
-            &h.svc,
-            Some(&acc),
-            "id:guest1",
-            CommunityLikesSyncRequest { tracks: vec![t1.clone(), local] },
-        ))
-        .unwrap();
+        let r = block_on(sync_likes(&h2.svc, Some(&acc2), "id:guest1", CommunityLikesSyncRequest { tracks: vec![sa, local] })).unwrap();
         assert_eq!(r.count, 1);
-
-        // Replace with t2 only.
-        let r2 = block_on(sync_likes(
-            &h.svc,
-            Some(&acc),
-            "id:guest1",
-            CommunityLikesSyncRequest { tracks: vec![t2.clone()] },
-        ))
-        .unwrap();
+        let r2 = block_on(sync_likes(&h2.svc, Some(&acc2), "id:guest1", CommunityLikesSyncRequest { tracks: vec![sb] })).unwrap();
         assert_eq!(r2.count, 1);
-
-        let c = block_on(charts(&h.svc, Some(&acc), 10));
+        let c = block_on(charts(&h2.svc, Some(&acc2), 10));
         assert_eq!(c.most_liked.len(), 1);
         assert_eq!(c.most_liked[0].title, "Song B");
     }
@@ -403,31 +385,18 @@ mod tests {
     }
 
     #[test]
-    fn delete_community_for_voter_clears_likes_and_plays() {
+    fn clear_voter_and_store_delete_remove_likes_and_plays() {
         let h = harness(Secrets::default());
         let acc = test_accounts();
         let t1 = sample_track("1", "Fade Out", "Radiohead");
 
         block_on(set_like(&h.svc, Some(&acc), "acc:u42", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
         block_on(record_play(&h.svc, Some(&acc), "acc:u42", CommunityPlayRequest { track: t1.clone() })).unwrap();
-
         let vh = crate::artist::account_voter_hash("u42");
         block_on(acc.store.delete_community_for_voter(&vh)).unwrap();
 
-        let c = block_on(charts(&h.svc, Some(&acc), 10));
-        assert!(c.most_liked.is_empty());
-        assert!(c.most_played.is_empty());
-    }
-
-    #[test]
-    fn clear_voter_endpoint_removes_counted_likes_and_plays() {
-        let h = harness(Secrets::default());
-        let acc = test_accounts();
-        let t1 = sample_track("1", "Opt Out Song", "Artist");
-
         block_on(set_like(&h.svc, Some(&acc), "acc:u99", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
         block_on(record_play(&h.svc, Some(&acc), "acc:u99", CommunityPlayRequest { track: t1.clone() })).unwrap();
-
         block_on(clear_voter(&h.svc, Some(&acc), "acc:u99")).unwrap();
 
         let c = block_on(charts(&h.svc, Some(&acc), 10));

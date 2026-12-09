@@ -481,8 +481,8 @@ impl Accounts {
             .as_deref()
             .map(|s| s.trim_end_matches('/').to_string())
             .unwrap_or_else(|| origin.clone());
-        let id_origin = if crate::site::is_official_host(req) || web_origin.eq_ignore_ascii_case(crate::site::MAIN_ORIGIN) {
-            crate::site::ID_ORIGIN.to_string()
+        let id_origin = if crate::site::is_official_host(req) || web_origin.eq_ignore_ascii_case(&crate::site::main_origin()) {
+            crate::site::id_domain_origin()
         } else {
             format!("{web_origin}/id")
         };
@@ -1270,8 +1270,8 @@ impl Accounts {
 
         // 1) Docs & error-code tools: answer directly in-process (10x faster, zero relay hop, works offline).
         if matches!(name.as_str(), "error_lookup" | "error_search") {
-            let errors_origin = crate::site::errors::ERRORS_ORIGIN;
-            if let Some(res) = crate::site::errors::mcp_call_tool(errors_origin, &name, &arguments) {
+            let errors_origin = crate::site::errors_url();
+            if let Some(res) = crate::site::errors::mcp_call_tool(&errors_origin, &name, &arguments) {
                 return Ok(Some(ok(res)));
             }
         }
@@ -1282,7 +1282,7 @@ impl Accounts {
                 .share_origin
                 .as_deref()
                 .map(|s| format!("{}/docs", s.trim_end_matches('/')))
-                .unwrap_or_else(|| "https://docs.glyph.my".to_string());
+                .unwrap_or_else(crate::site::docs_url);
             let res = crate::site::docs::mcp::call_tool(svc, &docs_origin, docs_tool, &arguments).await;
             return Ok(Some(ok(res)));
         }
@@ -1423,6 +1423,7 @@ impl Accounts {
 fn authorize_page(auth: Option<(&str, &str, &str, &[String])>, error: &str, id_origin: &str, web_origin: &str) -> Response {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     let id_base = id_origin.trim_end_matches('/');
+    let id_host = esc(id_base.split_once("://").map_or(id_base, |(_, h)| h));
     let web_base = web_origin.trim_end_matches('/');
     let id_href = if id_base.ends_with("/id") {
         format!("{id_base}#oauth=")
@@ -1446,7 +1447,7 @@ fn authorize_page(auth: Option<(&str, &str, &str, &[String])>, error: &str, id_o
 <div id="wait" hidden>
   <p class="sub">Approve the request in Glyph ID or any signed-in Glyph app. Match this code:</p>
   <div class="code-row"><div class="code" id="code">{code}</div><button type="button" class="copy" id="copy">Copy</button></div>
-  <p class="muted" id="hint">Waiting for confirmation... You can review and revoke access later at id.glyph.my.</p>
+  <p class="muted" id="hint">Waiting for confirmation... You can review and revoke access later at {id_host}.</p>
 </div>
 <p id="msg" class="muted"></p>
 <script>
@@ -1512,7 +1513,7 @@ mod tests {
     use super::{clean_session_label, redirect_ok, site_from_uri};
 
     #[test]
-    fn redirects() {
+    fn redirects_and_session_metadata() {
         assert!(redirect_ok("https://claude.ai/api/mcp/auth_callback"));
         assert!(redirect_ok("http://127.0.0.1:33418/callback"));
         assert!(redirect_ok("http://localhost:6274/oauth/callback"));
@@ -1523,10 +1524,7 @@ mod tests {
         assert!(!redirect_ok("http://127.0.0.1:1@evil.com/cb"));
         assert!(!redirect_ok("javascript://alert(1)"));
         assert!(!redirect_ok("https://x.example/#frag"));
-    }
 
-    #[test]
-    fn session_metadata_helpers() {
         assert_eq!(site_from_uri("https://claude.ai/api/mcp/auth_callback").as_deref(), Some("claude.ai"));
         assert_eq!(site_from_uri("http://127.0.0.1:33418/callback").as_deref(), Some("127.0.0.1:33418"));
         assert_eq!(site_from_uri("cursor://anysphere.cursor-retrieval/oauth/callback").as_deref(), Some("cursor"));

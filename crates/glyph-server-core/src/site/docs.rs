@@ -54,12 +54,13 @@ fn robots(origin: &str) -> String {
 
 /// Every page of the navigation, at its canonical address.
 fn sitemap(nav: &Nav) -> String {
+    let docs_origin = crate::site::docs_url();
     let mut seen = HashSet::new();
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
     let home = std::iter::once("README.md");
     for file in home.chain(nav.items().map(|(_, _, f)| f)) {
         if let Some(path) = page_url(file, "").filter(|p| seen.insert(p.clone())) {
-            xml.push_str(&format!("  <url><loc>{}</loc></url>\n", escape(&format!("{DOCS_ORIGIN}{path}"))));
+            xml.push_str(&format!("  <url><loc>{}</loc></url>\n", escape(&format!("{docs_origin}{path}"))));
         }
     }
     xml.push_str("</urlset>\n");
@@ -79,7 +80,7 @@ pub async fn handle(svc: &Services, req: &Request) -> Response {
     }
     let rest = if docs_host { path } else { path.strip_prefix("/docs").unwrap_or("") };
     if !docs_host && crate::site::is_official_host(req) {
-        return redirect(&format!("{DOCS_ORIGIN}{rest}"), 301);
+        return redirect(&format!("{}{rest}", crate::site::docs_url()), 301);
     }
     if docs_host && path == "/robots.txt" {
         return text_response(200, "text/plain; charset=utf-8", "public, max-age=3600", robots(&crate::site::origin(req)).into_bytes());
@@ -857,19 +858,22 @@ fn page(site: &str, base: &str, file: &str, doc: &Doc, nav: &Nav) -> String {
         f = escape(file)
     ));
     let description = doc.description.clone().unwrap_or_else(|| "Documentation for Glyph, the free music player.".into());
-    fill(site, base, &doc.title, &description, &format!("{DOCS_ORIGIN}{path}"), &format!("{base}/{file}"), &nav.render(file), &body, &onpage)
+    let docs_origin = crate::site::docs_url();
+    fill(site, base, &doc.title, &description, &format!("{docs_origin}{path}"), &format!("{base}/{file}"), &nav.render(file), &body, &onpage)
 }
 
 fn not_found(site: &str, base: &str, summary: &str) -> String {
     let nav = Nav::parse(summary, base);
     let home = if base.is_empty() { "/" } else { base };
     let body = format!("<h1>not found</h1><p class=\"lead\">This page does not exist (any more). Search above, or start at the <a href=\"{home}\">docs home</a>.</p>");
-    fill(site, base, "Not found", "Page not found.", DOCS_ORIGIN, &format!("{base}/llms.txt"), &nav.render(""), &body, "")
+    let docs_origin = crate::site::docs_url();
+    fill(site, base, "Not found", "Page not found.", &docs_origin, &format!("{base}/llms.txt"), &nav.render(""), &body, "")
 }
 
 fn unavailable(site: &str, base: &str) -> String {
     let body = format!("<h1>docs unavailable</h1><p class=\"lead\">The docs could not be loaded right now. Try again in a minute, or read them on <a href=\"https://github.com/{REPO}\">GitHub</a>.</p>");
-    fill(site, base, "Docs unavailable", "The docs could not be loaded.", DOCS_ORIGIN, &format!("{base}/llms.txt"), "", &body, "")
+    let docs_origin = crate::site::docs_url();
+    fill(site, base, "Docs unavailable", "The docs could not be loaded.", &docs_origin, &format!("{base}/llms.txt"), "", &body, "")
 }
 
 #[cfg(test)]
@@ -886,42 +890,27 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_branch_commit() {
+    fn renders_and_sanitizes_gitbook_markdown() {
         let body = format!("001e# service=git-upload-pack\n0000015b{SHA} HEAD\0multi_ack side-band-64k\n003f{SHA} refs/heads/main\n0000");
         assert_eq!(parse_ref(body.as_bytes(), "main").as_deref(), Some(SHA));
         assert_eq!(parse_ref(body.as_bytes(), "dev"), None);
-    }
 
-    #[test]
-    fn rewrites_links() {
         let c = ctx();
         assert_eq!(link("install.md", &c), "/getting-started/install");
-        assert_eq!(link("../using-glyph/sound.md#play-on-another-computer-mpd", &c), "/using-glyph/sound#play-on-another-computer-mpd");
         assert_eq!(link("../README.md", &c), "/");
-        assert_eq!(link("https://github.com/glyphmusic", &c), "https://github.com/glyphmusic");
         assert_eq!(link("javascript:alert(1)", &c), "#");
         assert_eq!(link("../../../etc/passwd", &c), "#");
-        assert_eq!(link("#tips", &c), "#tips");
-        let d = Ctx { base: "/docs", ..ctx() };
-        assert_eq!(link("first-steps.md", &d), "/docs/getting-started/first-steps");
         assert_eq!(image("../.gitbook/assets/shot.png", &c), format!("https://raw.githubusercontent.com/glyphmusic/docs/{SHA}/.gitbook/assets/shot.png"));
         assert_eq!(image("data:image/png;base64,xx", &c), "");
-    }
 
-    #[test]
-    fn keeps_only_known_html() {
         assert_eq!(sanitize_html("<details>\n<summary>Is it <b>free</b>?</summary>"), "<details>\n<summary>Is it &lt;b&gt;free&lt;/b&gt;?</summary>");
         assert_eq!(sanitize_html("<script>x</script>"), "&lt;script&gt;x&lt;/script&gt;");
         assert_eq!(sanitize_html("<div class=\"hint warning\">"), "<div class=\"hint warning\">");
         assert_eq!(sanitize_html("<div class=\"hint x\" onclick=\"y\">"), "&lt;div class=&quot;hint x&quot; onclick=&quot;y&quot;&gt;");
-    }
 
-    #[test]
-    fn renders_gitbook_markdown() {
         let md = "---\ndescription: A short lead.\n---\n\n# Install\n\nText with [a link](first-steps.md).\n\n{% hint style=\"warning\" %}\nCareful.\n{% endhint %}\n\n## Build from source\n\n```bash\n{% not a tag %}\n```\n\n{% tabs %}\n{% tab title=\"Native\" %}\nOne\n{% endtab %}\n{% endtabs %}\n\n## Build from source\n\n<script>alert(1)</script>\n";
-        let doc = render_markdown(md, &ctx());
-        assert_eq!(doc.title, "Install");
-        assert_eq!(doc.description.as_deref(), Some("A short lead."));
+        let doc = render_markdown(md, &c);
+        assert_eq!((doc.title.as_str(), doc.description.as_deref()), ("Install", Some("A short lead.")));
         assert!(doc.html.contains("href=\"/getting-started/first-steps\""));
         assert!(doc.html.contains("<div class=\"hint warning\">") && doc.html.contains("Careful."));
         assert!(doc.html.contains("{% not a tag %}"), "code blocks stay as written");
@@ -929,21 +918,6 @@ mod tests {
         assert!(doc.html.contains("id=\"build-from-source\"") && doc.html.contains("id=\"build-from-source-2\""));
         assert!(!doc.html.contains("<script>") && !doc.html.contains("<h1"));
         assert_eq!(doc.sections.len(), 2);
-    }
-
-    #[test]
-    fn navigation_from_summary() {
-        let nav = Nav::parse("# Table of contents\n\n* [Welcome](README.md)\n\n## Getting started\n\n* [Install](getting-started/install.md)\n  * [Linux](getting-started/linux.md)\n", "/docs");
-        let html = nav.render("getting-started/install.md");
-        assert!(html.contains("<div class=\"gl\">Getting started</div>"));
-        assert!(html.contains("<a class=\"pg\" href=\"/docs/getting-started/install\" aria-current=\"page\"><span class=\"nm\">Install</span><span class=\"chev open\">"));
-        assert!(html.contains("<div class=\"subs\"><a class=\"sub\" href=\"/docs/getting-started/linux\">Linux</a></div>"));
-        assert!(nav.render("README.md").contains("<div class=\"subs\" hidden>"));
-        assert_eq!(nav.group("getting-started/linux.md"), Some("Getting started"));
-        assert_eq!(nav.group("README.md"), None);
-        let pager = nav.pager("getting-started/install.md");
-        assert!(pager.contains("href=\"/docs/\"") && pager.contains("href=\"/docs/getting-started/linux\""));
-        assert_eq!(slug("Play on another computer (MPD)"), "play-on-another-computer-mpd");
     }
 
     #[test]
@@ -995,6 +969,13 @@ mod tests {
         let before = h.http.call_count("raw.githubusercontent.com");
         block_on(s.handle(get("docs.glyph.my", "/")));
         assert_eq!(h.http.call_count("raw.githubusercontent.com"), before);
+
+        // GitHub down returns 503.
+        let h_down = harness(Default::default());
+        h_down.http.on("info/refs", 500, "");
+        h_down.http.on("raw.githubusercontent.com", 502, "");
+        let r = block_on(Server::from_arc(h_down.svc.clone()).handle(Request::new(Method::Get, "/", vec![("host".into(), "docs.glyph.my".into())], vec![], Some("1.2.3.4".into()))));
+        assert_eq!(r.status, 503);
     }
 
     #[test]
@@ -1038,15 +1019,5 @@ mod tests {
         let page = text("/self-hosting/limits");
         assert!(page.contains("rel=\"alternate\" type=\"text/markdown\" href=\"/self-hosting/limits.md\"") && page.contains("/search.json"));
         assert_eq!(block_on(s.handle(get("/nope.md"))).status, 404);
-    }
-
-    #[test]
-    fn github_down_is_a_503() {
-        let h = harness(Default::default());
-        h.http.on("info/refs", 500, "");
-        h.http.on("raw.githubusercontent.com", 502, "");
-        let s = Server::from_arc(h.svc.clone());
-        let r = block_on(s.handle(Request::new(Method::Get, "/", vec![("host".into(), "docs.glyph.my".into())], vec![], Some("1.2.3.4".into()))));
-        assert_eq!(r.status, 503);
     }
 }

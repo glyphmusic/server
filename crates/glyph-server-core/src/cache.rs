@@ -139,14 +139,11 @@ mod tests {
     use futures::executor::block_on;
 
     #[test]
-    fn long_key_with_multibyte_char_at_cut_does_not_panic() {
+    fn norm_key_hashes_long_keys_and_handles_multibyte_boundaries() {
         let key = format!("{}é{}", "a".repeat(39), "b".repeat(300));
         let k = norm_key(&key);
         assert!(k.starts_with(&format!("{}_~", "a".repeat(39))));
-    }
 
-    #[test]
-    fn long_keys_are_hashed_and_stable() {
         let long = "x".repeat(500);
         let a = norm_key(&long);
         assert!(a.len() < 100);
@@ -156,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_cache_expires() {
+    fn memory_min_ttl_and_tiered_cache_behavior() {
         let rt = Arc::new(MockRuntime::default());
         let c = MemoryCache::new(rt.clone(), 10);
         block_on(async {
@@ -165,24 +162,16 @@ mod tests {
             rt.advance(6000);
             assert_eq!(c.get("a").await, None);
         });
-    }
 
-    #[test]
-    fn min_ttl_filters_short_entries() {
-        let rt = Arc::new(MockRuntime::default());
         let inner: Arc<dyn Cache> = Arc::new(MemoryCache::new(rt.clone(), 10));
-        let c = MinTtlCache { inner: inner.clone(), min_ttl_s: 3600 };
+        let min_c = MinTtlCache { inner: inner.clone(), min_ttl_s: 3600 };
         block_on(async {
-            c.put("short", b"1".to_vec(), 600).await;
-            c.put("long", b"1".to_vec(), 7200).await;
+            min_c.put("short", b"1".to_vec(), 600).await;
+            min_c.put("long", b"1".to_vec(), 7200).await;
             assert_eq!(inner.get("short").await, None);
             assert!(inner.get("long").await.is_some());
         });
-    }
 
-    #[test]
-    fn tiered_promotes() {
-        let rt = Arc::new(MockRuntime::default());
         let l1: Arc<dyn Cache> = Arc::new(MemoryCache::new(rt.clone(), 10));
         let l2: Arc<dyn Cache> = Arc::new(MemoryCache::new(rt.clone(), 10));
         let t = TieredCache { l1: l1.clone(), l2: l2.clone() };

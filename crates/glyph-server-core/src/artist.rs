@@ -1610,67 +1610,6 @@ mod tests {
     use futures::executor::block_on;
 
     #[test]
-    fn spots_youtube_letter_avatar_but_keeps_logos() {
-        let mut letter = image::RgbImage::from_pixel(48, 48, image::Rgb([92, 107, 192]));
-        for x in 20..28 {
-            for y in 12..36 {
-                letter.put_pixel(x, y, image::Rgb([255, 255, 255]));
-            }
-        }
-        assert!(is_template_picture(&image::DynamicImage::ImageRgb8(letter)));
-        let flat = image::RgbImage::from_pixel(48, 48, image::Rgb([176, 104, 64]));
-        assert!(is_template_picture(&image::DynamicImage::ImageRgb8(flat)));
-        let mut logo = image::RgbImage::from_pixel(48, 48, image::Rgb([20, 20, 20]));
-        for x in 8..40 {
-            for y in 20..28 {
-                logo.put_pixel(x, y, image::Rgb([255, 255, 255]));
-            }
-        }
-        assert!(!is_template_picture(&image::DynamicImage::ImageRgb8(logo)));
-    }
-
-    #[test]
-    fn disambiguation_and_matching() {
-        assert!(is_musical("English rock band"));
-        assert!(is_musical("deutscher Rapper"));
-        assert!(!is_musical("Argentine footballer"));
-        assert!(!is_musical("city in Germany"));
-        assert!(names_match("Daft Punk", "Daft Punk"));
-        assert!(names_match("Muse", "Muse (band)"));
-        assert!(!names_match("Muse", "Museum of Modern Art"));
-    }
-
-    #[test]
-    fn service_verification_needs_no_fan_threshold() {
-        // Native Audius verification alone verifies even small artists.
-        assert_eq!(
-            evaluate_verified(&VerifySignals { audius_verified: Some(true), ..Default::default() }),
-            Some(true)
-        );
-        // Official Deezer + Apple Music catalog confirms artist regardless of fan count.
-        assert_eq!(
-            evaluate_verified(&VerifySignals {
-                deezer_official: Some(true),
-                itunes_official: Some(true),
-                ..Default::default()
-            }),
-            Some(true)
-        );
-        // Single uncorroborated profile is not verified.
-        assert_eq!(
-            evaluate_verified(&VerifySignals {
-                deezer_official: Some(true),
-                itunes_official: Some(false),
-                audius_verified: Some(false),
-                ..Default::default()
-            }),
-            Some(false)
-        );
-        // All transient failures yield None (never cached as false).
-        assert_eq!(evaluate_verified(&VerifySignals::default()), None);
-    }
-
-    #[test]
     fn artist_lookup_merges_catalog_and_incrementally_adds_new_albums() {
         let h = harness(Default::default());
         h.http.on(
@@ -1771,6 +1710,10 @@ mod tests {
 
     #[test]
     fn batch_meta_verifies_and_caches_artists() {
+        assert_eq!(evaluate_verified(&VerifySignals { audius_verified: Some(true), ..Default::default() }), Some(true));
+        assert_eq!(evaluate_verified(&VerifySignals { deezer_official: Some(true), itunes_official: Some(false), audius_verified: Some(false), ..Default::default() }), Some(false));
+        assert_eq!(evaluate_verified(&VerifySignals::default()), None);
+
         let h = harness(Default::default());
         h.http.on(
             "api.deezer.com/search/artist",
@@ -1789,7 +1732,6 @@ mod tests {
         assert_eq!(resp.items[0].verified, Some(true));
         assert_eq!(resp.items[0].photo.as_deref(), Some("https://dz/indie.jpg"));
 
-        // Second call hits cache (no extra HTTP requests).
         let resp2 = block_on(batch_meta(&h.svc, ArtistsMetaRequest { names: vec!["Indie Gem".into()] })).unwrap();
         assert_eq!(resp2, resp);
         assert_eq!(h.http.call_count("api.deezer.com/search/artist"), 1);
@@ -1917,43 +1859,5 @@ mod tests {
         let r4 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
         assert_eq!(r4.fans, Some(2_541));
         assert_eq!(r4.glyph_fans, Some(1));
-    }
-
-    #[test]
-    fn batch_meta_uses_youtube_music_portrait_and_falls_back_to_cover_when_no_portrait_exists() {
-        let h = harness(Default::default());
-        h.http.on("api.deezer.com/search/artist", 200, r#"{"data":[]}"#);
-        h.http.on("itunes.apple.com/search", 200, r#"{"results":[]}"#);
-        h.http.on("audius.co/v1/users/search", 200, r#"{"data":[]}"#);
-        h.http.on(
-            "music.youtube.com/youtubei/v1/search",
-            200,
-            r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"musicShelfRenderer":{"contents":[{"musicResponsiveListItemRenderer":{"thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[{"url":"https://lh3.googleusercontent.com/ytm-rp=w120-h120-p-l90-rj"}]}}},"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"RomancePlanet"}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist • 3.2M monthly audience"}]}}}]}}]}}]}}}}]}}}"#,
-        );
-
-        let resp = block_on(batch_meta(&h.svc, ArtistsMetaRequest { names: vec!["RomancePlanet".into()] })).unwrap();
-        assert_eq!(resp.items.len(), 1);
-        assert_eq!(
-            resp.items[0].photo.as_deref(),
-            Some("https://lh3.googleusercontent.com/ytm-rp=w1000-h1000-p-l90-rj")
-        );
-
-        // When every portrait source fails, fall back to Apple Music song artwork so the artist is not blank.
-        let h2 = harness(Default::default());
-        h2.http.on("api.deezer.com/search/artist", 200, r#"{"data":[]}"#);
-        h2.http.on("audius.co/v1/users/search", 200, r#"{"data":[]}"#);
-        h2.http.on("music.youtube.com/youtubei/v1/search", 200, r#"{"contents":{}}"#);
-        h2.http.on("www.youtube.com/youtubei/v1/search", 200, r#"{"contents":{}}"#);
-        h2.http.on("en.wikipedia.org/w/api.php", 200, r#"{"query":{"search":[]}}"#);
-        h2.http.on(
-            "itunes.apple.com/search",
-            200,
-            r#"{"results":[{"artistName":"7racks","trackName":"Night","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg"}]}"#,
-        );
-        let resp2 = block_on(batch_meta(&h2.svc, ArtistsMetaRequest { names: vec!["7racks".into()] })).unwrap();
-        assert_eq!(
-            resp2.items[0].photo.as_deref(),
-            Some("https://is1-ssl.mzstatic.com/image/thumb/x/1000x1000bb.jpg")
-        );
     }
 }

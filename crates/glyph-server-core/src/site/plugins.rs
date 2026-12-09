@@ -197,12 +197,12 @@ pub fn handle(req: &Request) -> Response {
     let pick = |en: &'static str, de: &'static str| if l == Lang::De { de } else { en };
     let strings: serde_json::Map<String, serde_json::Value> = STRINGS.iter().map(|(k, en, de)| (k.to_string(), pick(en, de).into())).collect();
     let icons: serde_json::Map<String, serde_json::Value> = ICONS.iter().map(|(k, body)| (k.to_string(), svg(body).into())).collect();
-    let mut html = crate::site::panel_page(HTML, "plugins", "", crate::site::DOCS_URL)
+    let mut html = crate::site::panel_page(HTML, "plugins", "", &crate::site::docs_url())
         .replace("/*GLOW*/", crate::share::GLOW_JS)
         .replace("/*STRINGS*/", &script_json(&serde_json::Value::Object(strings)))
         .replace("/*ICONS*/", &script_json(&serde_json::Value::Object(icons)))
         .replace("{{lang}}", l.code())
-        .replace("{{canonical}}", &esc(&format!("https://glyph.my{}", req.path.trim_end_matches('/'))))
+        .replace("{{canonical}}", &esc(&format!("{}{}", crate::site::main_origin(), req.path.trim_end_matches('/'))))
         .replace("{{all}}", &esc(pick("All plugins", "Alle Plugins")));
     for key in ["page_title", "page_desc", "title", "sub", "checked", "community", "more", "publish", "check"] {
         let (_, en, de) = STRINGS.iter().find(|s| s.0 == key).expect("string");

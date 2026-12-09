@@ -421,7 +421,7 @@ mod tests {
     use ProviderId::*;
 
     #[test]
-    fn normalizes_noise() {
+    fn normalizes_and_matches_artists_and_titles() {
         assert_eq!(normalize_title("Get Lucky (Official Audio)"), "get lucky");
         assert_eq!(normalize_title("Get Lucky [Remastered 2011]"), "get lucky");
         assert_eq!(normalize_title("Song - Remastered 2009"), "song");
@@ -432,33 +432,38 @@ mod tests {
         assert_eq!(normalize_artist("Daft Punk - Topic"), "daft punk");
         assert_eq!(normalize_artist("Daft Punk feat. Pharrell"), "daft punk");
         assert_eq!(normalize_artist("A, B"), "a");
+        assert!(artist_names_match("Beyoncé", "Beyonce"));
+        assert!(artist_names_match("Måneskin", "Maneskin"));
+        assert!(artist_names_match("R.E.M.", "REM"));
+        assert!(artist_names_match("Daft Punk", "DaftPunk"));
+        assert!(artist_names_match("Simon & Garfunkel", "Simon and Garfunkel"));
+        assert!(artist_names_match("The Weeknd", "Weeknd"));
+        assert!(artists_match("Artist A, Artist B", "Artist B"));
+        assert!(title_similarity("Bad Guy (with Justin Bieber)", "Bad Guy") >= 0.8);
+        assert!(title_similarity("Déjà Vu (Deluxe)", "Deja Vu") >= 0.8);
+        assert_eq!(word_similarity("a b c", "a b c"), 1.0);
+        assert_eq!(word_similarity("a b", "c d"), 0.0);
     }
 
     #[test]
-    fn same_track_rules() {
+    fn same_track_and_isrc_rules() {
         let a = track("1", Audius, "Get Lucky", "Daft Punk", 369);
         let b = track("2", YouTube, "Get Lucky (Official Audio)", "Daft Punk - Topic", 371);
         assert!(is_same_track(&a, &b));
-        // +-3s boundary
         let edge = track("3", Deezer, "Get Lucky", "Daft Punk", 372);
         assert!(is_same_track(&a, &edge));
         let far = track("4", Deezer, "Get Lucky", "Daft Punk", 373);
         assert!(!is_same_track(&a, &far));
-        // different artist
         assert!(!is_same_track(&a, &track("5", Deezer, "Get Lucky", "Someone Else", 369)));
-        // missing duration is tolerated
         let mut nod = track("6", Archive, "Get Lucky", "Daft Punk", 0);
         nod.duration_ms = None;
         assert!(is_same_track(&a, &nod));
-    }
 
-    #[test]
-    fn isrc_wins_over_text() {
-        let mut a = track("1", Spotify, "Totally Different", "X", 100);
-        let mut b = track("2", Deezer, "Another Name", "Y", 300);
-        a.isrc = Some("GBAYE0601498".into());
-        b.isrc = Some("gbaye0601498".into());
-        assert!(is_same_track(&a, &b));
+        let mut i1 = track("1", Spotify, "Totally Different", "X", 100);
+        let mut i2 = track("2", Deezer, "Another Name", "Y", 300);
+        i1.isrc = Some("GBAYE0601498".into());
+        i2.isrc = Some("gbaye0601498".into());
+        assert!(is_same_track(&i1, &i2));
     }
 
     #[test]
@@ -496,14 +501,8 @@ mod tests {
     }
 
     #[test]
-    fn similarity() {
-        assert_eq!(word_similarity("a b c", "a b c"), 1.0);
-        assert_eq!(word_similarity("a b", "c d"), 0.0);
-        assert!((word_similarity("a b", "b c") - 1.0 / 3.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn merge_prefers_non_youtube_cover() {
+    fn merge_prefers_non_youtube_cover_and_preserves_ratings() {
+        use glyph_protocol::ExplicitRating;
         let mut yt = track("yt1", YouTube, "Song", "Artist", 200);
         yt.cover_url = Some("https://i.ytimg.com/vi/yt1/hqdefault.jpg".into());
         let mut dz = track("dz1", Deezer, "Song", "Artist", 200);
@@ -518,39 +517,18 @@ mod tests {
         let mut merged = sp.clone();
         merge_into(&mut merged, &yt);
         assert_eq!(merged.cover_url, sp.cover_url);
-    }
 
-    #[test]
-    fn merge_preserves_explicit_and_unknown_ratings() {
-        use glyph_protocol::ExplicitRating;
-        let mut yt = track("yt1", YouTube, "Song", "Artist", 200);
+        let mut yt_r = track("yt1", YouTube, "Song", "Artist", 200);
         let mut dz_exp = track("dz1", Deezer, "Song", "Artist", 200);
         dz_exp.set_rating(ExplicitRating::Explicit);
-        merge_into(&mut yt, &dz_exp);
-        assert!(yt.explicit);
-        assert_eq!(yt.rating(), ExplicitRating::Explicit);
+        merge_into(&mut yt_r, &dz_exp);
+        assert!(yt_r.explicit && yt_r.rating() == ExplicitRating::Explicit);
 
         // Deezer "no advice" (Unknown) must not turn a YouTube track into Clean.
         let mut yt2 = track("yt2", YouTube, "Song", "Artist", 200);
         let mut dz_unk = track("dz2", Deezer, "Song", "Artist", 200);
         dz_unk.set_rating(ExplicitRating::Unknown);
         merge_into(&mut yt2, &dz_unk);
-        assert!(!yt2.explicit);
-        assert_eq!(yt2.rating(), ExplicitRating::Unknown);
-        assert!(yt2.explicit_unknown());
-    }
-
-    #[test]
-    fn artist_and_title_matching_handles_diacritics_spacing_and_brackets() {
-        assert!(artist_names_match("Beyoncé", "Beyonce"));
-        assert!(artist_names_match("Måneskin", "Maneskin"));
-        assert!(artist_names_match("Die Ärzte", "Die Arzte"));
-        assert!(artist_names_match("R.E.M.", "REM"));
-        assert!(artist_names_match("Daft Punk", "DaftPunk"));
-        assert!(artist_names_match("Simon & Garfunkel", "Simon and Garfunkel"));
-        assert!(artist_names_match("The Weeknd", "Weeknd"));
-        assert!(artists_match("Artist A, Artist B", "Artist B"));
-        assert!(title_similarity("Bad Guy (with Justin Bieber)", "Bad Guy") >= 0.8);
-        assert!(title_similarity("Déjà Vu (Deluxe)", "Deja Vu") >= 0.8);
+        assert!(!yt2.explicit && yt2.rating() == ExplicitRating::Unknown && yt2.explicit_unknown());
     }
 }

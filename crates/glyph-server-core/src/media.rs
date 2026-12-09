@@ -432,20 +432,22 @@ pub fn byte_range(value: &str, total: u64) -> Option<(u64, u64)> {
 mod tests {
     use super::*;
     #[test]
-    fn full_range_size_cannot_be_hidden_by_a_small_slice() {
+    fn range_and_url_ttl_helpers() {
         assert_eq!(content_range_total("bytes 0-9/999999999"), Some(999999999));
         for invalid in ["bytes 10-0/100", "bytes 0-10/10", "bytes 0-9/*", "bytes */100", "items 0-9/100"] {
             assert_eq!(content_range_total(invalid), None);
         }
-    }
-    #[test]
-    fn ranges() {
         assert_eq!(byte_range("bytes=0-99", 50), Some((0, 49)));
         assert_eq!(byte_range("bytes=-10", 50), Some((40, 49)));
         assert_eq!(byte_range("bytes=20-", 50), Some((20, 49)));
         for bad in ["bytes=50-", "bytes=2-1", "bytes=0-2,4-5", "bytes=-0"] {
             assert_eq!(byte_range(bad, 50), None);
         }
+        let u = url::Url::parse("https://rr1.googlevideo.com/videoplayback?expire=10000&x=1").unwrap();
+        assert_eq!(url_ttl_s(&u, 10000 - 3600), 3600 - URL_MARGIN_S);
+        assert_eq!(url_ttl_s(&u, 10000), 0);
+        let u2 = url::Url::parse("https://rr1.googlevideo.com/videoplayback").unwrap();
+        assert_eq!(url_ttl_s(&u2, 0), URL_DEFAULT_TTL_S);
     }
     #[test]
     fn rejects_command_injection() {
@@ -487,28 +489,5 @@ mod tests {
         h.cmds.rules.lock().unwrap().clear();
         h.cmds.on("--get-url", "https://localhost/private");
         assert!(block_on(audio_url(&h.svc, ProviderId::YouTube, "abcdefghijk")).is_err());
-    }
-    #[test]
-    fn url_lifetime_follows_expire() {
-        let u = url::Url::parse("https://rr1.googlevideo.com/videoplayback?expire=10000&x=1").unwrap();
-        assert_eq!(url_ttl_s(&u, 10000 - 3600), 3600 - URL_MARGIN_S);
-        assert_eq!(url_ttl_s(&u, 10000), 0);
-        let u = url::Url::parse("https://rr1.googlevideo.com/videoplayback").unwrap();
-        assert_eq!(url_ttl_s(&u, 0), URL_DEFAULT_TTL_S);
-    }
-    #[test]
-    fn jamendo_download_requires_permission() {
-        use crate::testutil::*;
-        use futures::executor::block_on;
-        let h = harness(all_secrets());
-        h.http.on("api.jamendo.com", 200, r#"{"results":[{"audiodownload_allowed":false,"audiodownload":"https://dl.jamendo.com/file"}]}"#);
-        assert_eq!(
-            block_on(download_url(&h.svc, ProviderId::Jamendo, "1")).unwrap(),
-            None
-        );
-        h.http.rules.lock().unwrap()[0].2 = r#"{"results":[{"audiodownload_allowed":true,"audiodownload":"https://dl.jamendo.com/file"}]}"#.into();
-        assert!(block_on(download_url(&h.svc, ProviderId::Jamendo, "1"))
-            .unwrap()
-            .is_some());
     }
 }

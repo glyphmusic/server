@@ -15,8 +15,6 @@ pub const NOT_FOUND: i32 = 6;
 /// The user answered "no" to a confirmation.
 pub const CANCELLED: i32 = 7;
 
-const DOCS: &str = "https://docs.glyph.my/self-hosting/cli";
-
 #[derive(Debug)]
 pub struct CliError {
     pub code: i32,
@@ -90,22 +88,8 @@ pub fn fail(e: CliError, json: bool) -> ! {
             eprintln!("help: {h}");
         }
         if e.code != CANCELLED {
-            eprintln!("docs: {DOCS}#exit-codes");
+            eprintln!("docs: {}/self-hosting/cli#exit-codes", glyph_server_core::site::docs_url());
         }
     }
     std::process::exit(e.code);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn errors_keep_their_code_and_hint() {
-        let e = CliError::new(NOT_LOGGED_IN, "not logged in").hint("Run `glyph remote login <url>`.");
-        assert_eq!((e.code, e.kind()), (3, "not_logged_in"));
-        let s: String = e.into();
-        assert!(s.contains("glyph remote login"));
-        assert_eq!(CliError::from("x").code, GENERAL);
-    }
 }

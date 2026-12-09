@@ -59,6 +59,12 @@ pub struct Person {
 }
 
 #[derive(Debug, Serialize)]
+pub struct PendingInvite {
+    pub code: String,
+    pub person: Person,
+}
+
+#[derive(Debug, Serialize)]
 pub struct CollabPlaylist {
     pub owner: Person,
     pub id: String,
@@ -72,6 +78,8 @@ pub struct CollabPlaylist {
     pub people: Vec<Person>,
     pub role: &'static str,
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingInvite>,
     pub ready: bool,
 }
 
@@ -261,7 +269,7 @@ impl Accounts {
     pub(super) async fn collab_owned(&self, user_id: &str) -> Result<Vec<String>, ApiErr> {
         let mut ids = self.store.collab_member_playlists(user_id).await.map_err(store_err)?;
         for i in self.store.invites_of_owner(user_id).await.map_err(store_err)? {
-            if i.invitee_id.is_none() && !ids.contains(&i.playlist_id) {
+            if !ids.contains(&i.playlist_id) {
                 ids.push(i.playlist_id);
             }
         }
@@ -315,6 +323,16 @@ impl Accounts {
                 people.push(p);
             }
         }
+        let mut pending = Vec::new();
+        if is_owner {
+            for inv in mine() {
+                if let Some(uid) = inv.invitee_id.as_deref() {
+                    if let Some(person) = self.person(uid).await? {
+                        pending.push(PendingInvite { code: inv.code.clone(), person });
+                    }
+                }
+            }
+        }
         Ok(CollabPlaylist {
             owner: owner_person,
             id: pid.to_string(),
@@ -328,6 +346,7 @@ impl Accounts {
             people,
             role: if is_owner { "owner" } else { "member" },
             link,
+            pending,
             ready,
         })
     }

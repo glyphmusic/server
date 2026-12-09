@@ -2,6 +2,7 @@
 # Off by default; independent of the admin password. HTTPS required outside loopback.
 # Copy to server.toml. Environment variables (YOUTUBE_API_KEY, ...) override this file.
 bind = "0.0.0.0:8787"
+# service_domain = ""            # "" = glyph.my (links, docs, product hosts; GLYPH_SERVICE_DOMAIN)
 # cache_dir = "cache"            # optional disk cache for long-lived entries
 cache_entries = 10000
 trust_proxy = false              # true behind a loopback reverse proxy that overwrites forwarded headers

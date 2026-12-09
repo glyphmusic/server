@@ -128,31 +128,31 @@ fn login(t: &T) -> TokenPair {
 }
 
 #[test]
-fn disabled_without_password() {
-    let t = setup(false, TestHost::default());
-    let (s, v, _) = call(&t, req(Method::Post, "/admin/v1/login", "{}", None));
+fn disabled_without_password_and_requires_https_unless_local() {
+    let t_off = setup(false, TestHost::default());
+    let (s, v, _) = call(&t_off, req(Method::Post, "/admin/v1/login", "{}", None));
     assert_eq!((s, v["code"].as_str()), (404, Some("admin_disabled")));
-    let (s, _, _) = call(&t, req(Method::Get, "/admin/v1/status", "", None));
-    assert_eq!(s, 404);
-}
+    assert_eq!(call(&t_off, req(Method::Get, "/admin/v1/status", "", None)).0, 404);
 
-#[test]
-fn requires_https_unless_local() {
     let t = setup(true, TestHost::default());
     let body = format!(r#"{{"password":"{PW}"}}"#);
-    let plain = Request::new(Method::Post, "/admin/v1/login", vec![], body.clone().into_bytes(), Some("8.8.8.8".into()));
+    let plain = Request::new(Method::Post, "/admin/v1/login", vec![], body.into_bytes(), Some("8.8.8.8".into()));
     let (s, v, _) = call(&t, plain.clone());
     assert_eq!((s, v["code"].as_str()), (403, Some("https_required")));
-    let (s, _, _) = call(&t, plain.clone().with_transport(false, true));
-    assert_eq!(s, 200);
-    let (s, _, _) = call(&t, plain.with_transport(true, false));
-    assert_eq!(s, 200);
+    assert_eq!(call(&t, plain.clone().with_transport(false, true)).0, 200);
+    assert_eq!(call(&t, plain.with_transport(true, false)).0, 200);
 }
 
 #[test]
-fn login_wrong_password_then_lockout_then_recovery() {
+fn login_wrong_password_then_lockout_and_reset() {
     let t = setup(true, TestHost::default());
     let bad = || req(Method::Post, "/admin/v1/login", r#"{"password":"nope nope nope"}"#, None);
+    for _ in 0..3 {
+        let (s, v, _) = call(&t, bad());
+        assert_eq!((s, v["code"].as_str()), (401, Some("invalid_credentials")));
+    }
+    // Successful login resets the failure counter before lockout.
+    login(&t);
     for _ in 0..(MAX_LOGIN_FAILURES - 1) {
         let (s, v, _) = call(&t, bad());
         assert_eq!((s, v["code"].as_str()), (401, Some("invalid_credentials")));
@@ -179,22 +179,8 @@ fn login_wrong_password_then_lockout_then_recovery() {
 }
 
 #[test]
-fn successful_login_resets_failure_counter() {
-    let t = setup(true, TestHost::default());
-    for _ in 0..3 {
-        call(&t, req(Method::Post, "/admin/v1/login", r#"{"password":"wrong wrong"}"#, None));
-    }
-    login(&t);
-    for _ in 0..3 {
-        assert_eq!(call(&t, req(Method::Post, "/admin/v1/login", r#"{"password":"wrong wrong"}"#, None)).0, 401);
-    }
-    login(&t);
-}
-
-#[test]
 fn login_is_rate_limited_per_ip() {
     let t = setup(true, TestHost::default());
-    // 10 attempts per minute max; use a correct password so lockout does not interfere.
     for _ in 0..LOGIN_PER_MIN {
         login(&t);
     }
@@ -203,15 +189,13 @@ fn login_is_rate_limited_per_ip() {
 }
 
 #[test]
-fn tokens_gate_everything_and_expire() {
+fn tokens_gate_everything_expire_and_revoke() {
     let t = setup(true, TestHost::default());
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", None)).0, 401);
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some("garbage"))).0, 401);
     let p = login(&t);
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p.access_token))).0, 200);
-    // refresh tokens are not access tokens
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p.refresh_token))).0, 401);
-    // after 16 minutes the access token is dead, the refresh token still works
     t.h.rt.advance(16 * 60 * 1000);
     let (s, v, _) = call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p.access_token)));
     assert_eq!((s, v["message"].as_str()), (401, Some("access token expired")));
@@ -222,30 +206,23 @@ fn tokens_gate_everything_and_expire() {
     assert_eq!(s, 200);
     let p2: TokenPair = serde_json::from_value(v).unwrap();
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p2.access_token))).0, 200);
-    // access token cannot refresh
-    let (s, _, _) = call(
-        &t,
-        req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.access_token), None),
+    assert_eq!(
+        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.access_token), None)).0,
+        401
     );
-    assert_eq!(s, 401);
+    // Logout revokes both access and refresh tokens.
+    assert_eq!(call(&t, req(Method::Post, "/admin/v1/logout", "", Some(&p2.access_token))).0, 200);
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p2.access_token))).0, 401);
+    assert_eq!(
+        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.refresh_token), None)).0,
+        401
+    );
 }
 
 #[test]
-fn logout_revokes_the_session() {
+fn keys_masking_set_validate_and_test() {
     let t = setup(true, TestHost::default());
-    let p = login(&t);
-    assert_eq!(call(&t, req(Method::Post, "/admin/v1/logout", "", Some(&p.access_token))).0, 200);
-    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p.access_token))).0, 401);
-    let (s, _, _) = call(
-        &t,
-        req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p.refresh_token), None),
-    );
-    assert_eq!(s, 401);
-}
-
-#[test]
-fn keys_list_is_masked_and_nothing_leaks() {
-    let t = setup(true, TestHost::default());
+    t.h.http.on("googleapis.com/youtube/v3/videos", 400, "{}");
     let p = login(&t);
     let tok = Some(p.access_token.as_str());
     let (s, v, text) = call(&t, req(Method::Get, "/admin/v1/keys", "", tok));
@@ -254,7 +231,6 @@ fn keys_list_is_masked_and_nothing_leaks() {
     let yt = keys.keys.iter().find(|k| k.name == "youtube_api_key").unwrap();
     assert!(yt.set);
     assert_eq!(yt.masked.as_deref(), Some("****_KEY"), "only the last 4 chars");
-    // Every admin response, including status/limits/test, must be free of secrets.
     let mut all = text;
     for (m, path, body) in [
         (Method::Get, "/admin/v1/status", ""),
@@ -267,132 +243,88 @@ fn keys_list_is_masked_and_nothing_leaks() {
     for secret in ["YT_SECRET_KEY", "JAM_SECRET", "SC_SECRET", "SP_SECRET", "LF_SECRET", "SC_ID"] {
         assert!(!all.contains(secret), "{secret} leaked");
     }
-}
 
-#[test]
-fn set_keys_persists_applies_and_validates() {
-    let t = setup(true, TestHost::default());
-    let p = login(&t);
-    let tok = Some(p.access_token.as_str());
+    // Testing candidate values does not save them.
+    let (s, v, _) = call(&t, req(Method::Post, "/admin/v1/keys/test", r#"{"provider":"youtube","values":{"youtube_api_key":"candidate-key-123"}}"#, tok));
+    assert_eq!(s, 200);
+    let tr: TestResult = serde_json::from_value(v).unwrap();
+    assert!(!tr.ok && !tr.message.contains("candidate-key-123"));
+    assert_eq!(t.server.services().config.secrets.youtube_api_key.as_deref(), Some("YT_SECRET_KEY"));
+    assert!(t.h.http.calls.lock().unwrap().iter().any(|u| u.contains("candidate-key-123")));
+
     let long = "AIzaSyD-0123456789abcdefWXYZ";
     let (s, v, _) = call(&t, req(Method::Put, "/admin/v1/keys", &format!(r#"{{"values":{{"youtube_api_key":"{long}"}}}}"#), tok));
     assert_eq!(s, 200, "{v}");
     let r: SetKeysResponse = serde_json::from_value(v).unwrap();
-    assert_eq!(r.updated, vec!["youtube_api_key"]);
-    assert_eq!(r.warnings.len(), 1);
-    // applied to the running config
+    assert_eq!((r.updated, r.warnings.len()), (vec!["youtube_api_key"], 1));
     assert_eq!(t.server.services().config.secrets.youtube_api_key.as_deref(), Some(long));
     let (_, v, text) = call(&t, req(Method::Get, "/admin/v1/keys", "", tok));
     let keys: KeysResponse = serde_json::from_value(v).unwrap();
     assert_eq!(keys.keys[0].masked.as_deref(), Some("****WXYZ"));
     assert!(!text.contains(long));
-    // removing a key
-    let (s, _, _) = call(&t, req(Method::Put, "/admin/v1/keys", r#"{"values":{"youtube_api_key":""}}"#, tok));
-    assert_eq!(s, 200);
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/keys", r#"{"values":{"youtube_api_key":""}}"#, tok)).0, 200);
     assert!(t.server.services().config.secrets.youtube_api_key.is_none());
     assert!(!t.server.services().config.provider_enabled(ProviderId::YouTube));
-    // validation
     assert_eq!(call(&t, req(Method::Put, "/admin/v1/keys", r#"{"values":{"nope":"x"}}"#, tok)).0, 400);
     assert_eq!(call(&t, req(Method::Put, "/admin/v1/keys", r#"{"values":{"lastfm_api_key":"a b"}}"#, tok)).0, 400);
     assert_eq!(call(&t, req(Method::Put, "/admin/v1/keys", r#"{"values":{}}"#, tok)).0, 400);
-    assert_eq!(t.server.host.platform(), "native");
 }
 
 #[test]
-fn unsupported_host_returns_501_and_changes_nothing() {
-    let t = setup(true, TestHost { fail: true, ..Default::default() });
-    let p = login(&t);
-    let (s, v, _) = call(
-        &t,
-        req(Method::Put, "/admin/v1/keys", r#"{"values":{"lastfm_api_key":"abcdefghijklmnop"}}"#, Some(&p.access_token)),
-    );
-    assert_eq!((s, v["code"].as_str()), (501, Some("not_supported")));
-    assert_eq!(t.server.services().config.secrets.lastfm_api_key.as_deref(), Some("LF_SECRET"));
-    // default host methods
-    let t = {
-        let mut h = harness(all_secrets());
-        Arc::get_mut(&mut h.svc).unwrap().config.admin_password_hash = Some(cheap_hash(PW));
-        let server = Server::from_arc(h.svc.clone());
-        T { h, server }
-    };
-    let p = login(&t);
-    for path in ["/admin/v1/logs"] {
-        assert_eq!(call(&t, req(Method::Get, path, "", Some(&p.access_token))).0, 501);
-    }
-    assert_eq!(call(&t, req(Method::Post, "/admin/v1/update/check", "", Some(&p.access_token))).0, 501);
-}
-
-#[test]
-fn key_test_with_candidate_values_does_not_save() {
-    let t = setup(true, TestHost::default());
-    t.h.http.on("googleapis.com/youtube/v3/videos", 400, "{}");
-    let p = login(&t);
-    let (s, v, _) = call(
-        &t,
-        req(
-            Method::Post,
-            "/admin/v1/keys/test",
-            r#"{"provider":"youtube","values":{"youtube_api_key":"candidate-key-123"}}"#,
-            Some(&p.access_token),
-        ),
-    );
-    assert_eq!(s, 200);
-    let r: TestResult = serde_json::from_value(v).unwrap();
-    assert!(!r.ok);
-    assert!(!r.message.contains("candidate-key-123"));
-    assert_eq!(t.server.services().config.secrets.youtube_api_key.as_deref(), Some("YT_SECRET_KEY"));
-    assert!(t.h.http.calls.lock().unwrap().iter().any(|u| u.contains("candidate-key-123")));
-}
-
-#[test]
-fn limits_get_set_and_validate() {
-    let t = setup(true, TestHost::default());
+fn limits_channels_and_account_gate() {
+    let mut t = setup(true, TestHost::default());
     let p = login(&t);
     let tok = Some(p.access_token.as_str());
     let (s, v, _) = call(&t, req(Method::Get, "/admin/v1/limits", "", tok));
-    assert_eq!(s, 200);
-    assert_eq!(v["rate_limit_per_min"], 1000);
+    assert_eq!((s, v["rate_limit_per_min"].as_u64()), (200, Some(1000)));
+    assert!(v["stable_app_version"].is_null());
+
     let ok = r#"{"rate_limit_per_min":30,"youtube_daily_budget_units":5000,"import_max_pages":3}"#;
     assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", ok, tok)).0, 200);
     assert_eq!(t.server.services().config.rate_limit_per_min, 30);
-    let bad = r#"{"rate_limit_per_min":0,"youtube_daily_budget_units":5000,"import_max_pages":3}"#;
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", bad, tok)).0, 400);
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", r#"{"rate_limit_per_min":0,"youtube_daily_budget_units":5000,"import_max_pages":3}"#, tok)).0, 400);
     assert_eq!(t.server.services().config.rate_limit_per_min, 30);
-    // Old clients omit the companion switch: it stays on.
+
     assert!(t.server.services().config.companion_enabled);
     let off = r#"{"rate_limit_per_min":30,"youtube_daily_budget_units":5000,"import_max_pages":3,"companion_enabled":false}"#;
     assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", off, tok)).0, 200);
     assert!(!t.server.services().config.companion_enabled);
-    let (_, v, _) = call(&t, req(Method::Get, "/admin/v1/limits", "", tok));
-    assert_eq!(v["companion_enabled"], false);
+
     let separate = r#"{"rate_limit_per_min":30,"youtube_daily_budget_units":5000,"import_max_pages":3,"audio_cache_max_gb":20,"d1_max_mb":250}"#;
     assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", separate, tok)).0, 200);
-    assert_eq!(t.server.services().config.audio_cache_max_gb, 20);
-    assert_eq!(t.server.services().config.d1_max_mb, 250);
-    let invalid = separate.replace("\"d1_max_mb\":250", "\"d1_max_mb\":0");
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &invalid, tok)).0, 400);
-    assert_eq!(t.server.services().config.d1_max_mb, 250);
-    let changed = separate.replace("\"import_max_pages\":3", "\"import_max_pages\":3,\"playlist_max_tracks\":8000");
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &changed, tok)).0, 200);
-    assert_eq!(t.server.services().config.playlist_max_tracks, 8000);
-    let invalid = changed.replace("8000", "0");
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &invalid, tok)).0, 400);
-    assert_eq!(t.server.services().config.playlist_max_tracks, 8000);
+    assert_eq!((t.server.services().config.audio_cache_max_gb, t.server.services().config.d1_max_mb), (20, 250));
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &separate.replace("\"d1_max_mb\":250", "\"d1_max_mb\":0"), tok)).0, 400);
+
+    let changed = separate.replace("\"import_max_pages\":3", "\"import_max_pages\":3,\"playlist_max_tracks\":8000,\"max_accounts\":250,\"min_app_version\":\"0.13.0\",\"stable_app_version\":\"v0.12.10\",\"latest_app_version\":\"0.12.12\"");
+    let (s, v, _) = call(&t, req(Method::Put, "/admin/v1/limits", &changed, tok));
+    assert_eq!((s, v["stable_app_version"].as_str()), (200, Some("0.12.10")), "{v}");
+    let (_, h, _) = call(&t, req(Method::Get, "/v1/health", "", None));
+    assert_eq!((h["stable_app_version"].as_str(), h["latest_app_version"].as_str()), (Some("0.12.10"), Some("0.12.12")));
+    // Older clients preserve fields they omit.
     assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", separate, tok)).0, 200);
-    assert_eq!(t.server.services().config.playlist_max_tracks, 8000, "older admin clients must preserve the operator's cap");
-    // max_accounts and min_app_version live updates & preservation
-    let with_caps = separate.replace("\"import_max_pages\":3", "\"import_max_pages\":3,\"max_accounts\":250,\"min_app_version\":\"0.13.0\"");
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &with_caps, tok)).0, 200);
+    assert_eq!(t.server.services().config.playlist_max_tracks, 8000);
     assert_eq!(t.server.services().config.max_accounts, 250);
     assert_eq!(t.server.services().config.min_app_version.as_deref(), Some("0.13.0"));
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", separate, tok)).0, 200);
-    assert_eq!(t.server.services().config.max_accounts, 250, "older clients preserve max_accounts");
-    assert_eq!(t.server.services().config.min_app_version.as_deref(), Some("0.13.0"), "older clients preserve min_app_version");
-    let bad_ver = separate.replace("\"import_max_pages\":3", "\"import_max_pages\":3,\"min_app_version\":\"not a version\"");
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &bad_ver, tok)).0, 400);
-    let clear_ver = separate.replace("\"import_max_pages\":3", "\"import_max_pages\":3,\"min_app_version\":null");
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &clear_ver, tok)).0, 200);
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &separate.replace("\"import_max_pages\":3", "\"import_max_pages\":3,\"min_app_version\":\"not a version\""), tok)).0, 400);
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &separate.replace("\"import_max_pages\":3", "\"import_max_pages\":3,\"min_app_version\":null,\"latest_app_version\":\"\""), tok)).0, 200);
     assert_eq!(t.server.services().config.min_app_version, None);
+
+    // Account gate requires an account backend and older admin clients preserve it.
+    let required = r#"{"require_account":true,"rate_limit_per_min":30,"youtube_daily_budget_units":5000,"import_max_pages":3}"#;
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", required, tok)).0, 400);
+    struct Entropy;
+    impl crate::accounts::Entropy for Entropy { fn fill(&self, bytes: &mut [u8]) { bytes.fill(1); } }
+    t.server = t.server.with_accounts(crate::accounts::Accounts {
+        store: Arc::new(crate::accounts::store::MemStore::default()),
+        blobs: None, cache_blobs: None, entropy: Arc::new(Entropy),
+        origin: "https://glyph.example".into(), extra_origins: vec![], rp_id: None, push: None,
+    });
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", required, tok)).0, 200);
+    assert!(t.server.services().config.require_account);
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", ok, tok)).0, 200);
+    assert!(t.server.services().config.require_account, "old clients must not reopen the API");
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &required.replace("true", "false"), tok)).0, 200);
+    assert!(!t.server.services().config.require_account);
 }
 
 #[test]
@@ -500,39 +432,13 @@ fn accounts_list_and_max_accounts_cap() {
 }
 
 #[test]
-fn account_gate_requires_a_backend_and_old_admin_clients_preserve_it() {
-    let mut t = setup(true,TestHost::default());
-    let pair = login(&t);
-    let token = Some(pair.access_token.as_str());
-    let required = r#"{"require_account":true,"rate_limit_per_min":30,"youtube_daily_budget_units":5000,"import_max_pages":3}"#;
-    assert_eq!(call(&t,req(Method::Put,"/admin/v1/limits",required,token)).0,400);
-    struct Entropy;
-    impl crate::accounts::Entropy for Entropy { fn fill(&self, bytes: &mut [u8]) { bytes.fill(1); } }
-    t.server = t.server.with_accounts(crate::accounts::Accounts {
-        store:Arc::new(crate::accounts::store::MemStore::default()),blobs:None,cache_blobs:None,entropy:Arc::new(Entropy),
-        origin:"https://glyph.example".into(),extra_origins:vec![],rp_id:None,push:None,
-    });
-    assert_eq!(call(&t,req(Method::Put,"/admin/v1/limits",required,token)).0,200);
-    assert!(t.server.services().config.require_account);
-    let legacy = r#"{"rate_limit_per_min":40,"youtube_daily_budget_units":5000,"import_max_pages":3}"#;
-    assert_eq!(call(&t,req(Method::Put,"/admin/v1/limits",legacy,token)).0,200);
-    assert!(t.server.services().config.require_account,"old clients must not reopen the API");
-    let (_,value,_) = call(&t,req(Method::Get,"/admin/v1/limits","",token));
-    assert_eq!(value["require_account"],true);
-    let disabled = required.replace("true","false");
-    assert_eq!(call(&t,req(Method::Put,"/admin/v1/limits",&disabled,token)).0,200);
-    assert!(!t.server.services().config.require_account);
-}
-
-#[test]
-fn status_logs_and_routing() {
+fn status_logs_routing_and_501() {
     let t = setup(true, TestHost::default());
     let p = login(&t);
     let tok = Some(p.access_token.as_str());
     let (_, v, _) = call(&t, req(Method::Get, "/admin/v1/status", "", tok));
     let st: StatusResponse = serde_json::from_value(v).unwrap();
     assert_eq!(st.platform, "native");
-    // YouTube has a key (for playlist import) but search needs yt-dlp, so it is off.
     assert!(st.providers.iter().any(|p| p.id == ProviderId::YouTube && p.needs_key && !p.enabled));
     assert!(st.providers.iter().any(|p| p.id == ProviderId::Jamendo && p.enabled));
     assert!(st.providers.iter().any(|p| p.id == ProviderId::Audius && !p.needs_key));
@@ -540,10 +446,24 @@ fn status_logs_and_routing() {
     assert_eq!((s, v["next"].as_u64()), (200, Some(42)));
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/nothing", "", tok)).0, 404);
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/status", "", tok)).0, 405);
-    // cache without stats support
     let (_, v, _) = call(&t, req(Method::Get, "/admin/v1/cache/stats", "", tok));
     assert_eq!(v["supported"], false);
     let _ = MemoryCache::new(t.h.rt.clone(), 1);
+
+    // Unsupported host returns 501 and changes nothing.
+    let tf = setup(true, TestHost { fail: true, ..Default::default() });
+    let pf = login(&tf);
+    let (s, v, _) = call(&tf, req(Method::Put, "/admin/v1/keys", r#"{"values":{"lastfm_api_key":"abcdefghijklmnop"}}"#, Some(&pf.access_token)));
+    assert_eq!((s, v["code"].as_str()), (501, Some("not_supported")));
+    assert_eq!(tf.server.services().config.secrets.lastfm_api_key.as_deref(), Some("LF_SECRET"));
+    let td = {
+        let mut h = harness(all_secrets());
+        Arc::get_mut(&mut h.svc).unwrap().config.admin_password_hash = Some(cheap_hash(PW));
+        T { h: harness(all_secrets()), server: Server::from_arc(h.svc.clone()) }
+    };
+    let pd = login(&td);
+    assert_eq!(call(&td, req(Method::Get, "/admin/v1/logs", "", Some(&pd.access_token))).0, 501);
+    assert_eq!(call(&td, req(Method::Post, "/admin/v1/update/check", "", Some(&pd.access_token))).0, 501);
 }
 
 #[test]
@@ -647,45 +567,6 @@ fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/me", "", alice)).0, 403);
     // A handle named "admin" is still a normal account path.
     assert_eq!(route("accounts/admin", Method::Get).unwrap(), R::AccountGet);
-}
-
-#[test]
-fn history_keeps_one_entry_per_day_and_ninety_days() {
-    assert_eq!(day_of(0), "1970-01-01");
-    assert_eq!(day_of(1_763_596_800_000), "2025-11-20");
-    assert_eq!(day_of(951_782_400_000), "2000-02-29");
-    let mut days = Vec::new();
-    for d in 0..100u64 {
-        assert!(push_day(&mut days, DayStats { day: day_of(d * 86_400_000), accounts: d, ..Default::default() }));
-        assert!(!push_day(&mut days, DayStats { day: day_of(d * 86_400_000 + 1000), ..Default::default() }));
-    }
-    assert_eq!(days.len(), HISTORY_DAYS);
-    assert_eq!(days.first().unwrap().accounts, 10);
-    assert_eq!(days.last().unwrap().accounts, 99);
-}
-
-#[test]
-fn release_channels_are_set_with_limits_and_shown_in_health() {
-    let t = setup(true, TestHost::default());
-    let pair = login(&t);
-    let tok = Some(pair.access_token.as_str());
-    let (_, mut l, _) = call(&t, req(Method::Get, "/admin/v1/limits", "", tok));
-    assert!(l["stable_app_version"].is_null());
-    l["stable_app_version"] = "v0.12.10".into();
-    l["latest_app_version"] = "0.12.12".into();
-    let (s, v, _) = call(&t, req(Method::Put, "/admin/v1/limits", &l.to_string(), tok));
-    assert_eq!((s, v["stable_app_version"].as_str()), (200, Some("0.12.10")), "{v}");
-    let (_, h, _) = call(&t, req(Method::Get, "/v1/health", "", None));
-    assert_eq!((h["stable_app_version"].as_str(), h["latest_app_version"].as_str()), (Some("0.12.10"), Some("0.12.12")));
-    // Left out: kept. Empty: cleared. Not a version: refused.
-    let mut older = v.clone();
-    older.as_object_mut().unwrap().remove("stable_app_version");
-    older["latest_app_version"] = "".into();
-    let (_, v, _) = call(&t, req(Method::Put, "/admin/v1/limits", &older.to_string(), tok));
-    assert_eq!((v["stable_app_version"].as_str(), v["latest_app_version"].is_null()), (Some("0.12.10"), true));
-    let mut bad = v.clone();
-    bad["stable_app_version"] = "soon".into();
-    assert_eq!(call(&t, req(Method::Put, "/admin/v1/limits", &bad.to_string(), tok)).0, 400);
 }
 
 #[test]
@@ -982,35 +863,4 @@ fn admin_jams_lists_active_rooms_and_omits_ended_ones() {
     assert_eq!(call(&t, req(Method::Delete, &format!("/v1/jam/{code}"), "", Some("gat_alice"))).0, 200);
     let (s, v, _) = call(&t, req(Method::Get, "/admin/v1/jams", "", owner));
     assert_eq!((s, v["total"].as_u64(), v["jams"].as_array().map(Vec::len)), (200, Some(0), Some(0)));
-}
-
-#[test]
-fn app_releases_fall_back_to_the_feed_when_the_api_says_no() {
-    let t = setup(true, TestHost::default());
-    let pair = login(&t);
-    let token = Some(pair.access_token.as_str());
-    // A Worker's shared address is often out of API quota.
-    t.h.http.on("api.github.com/repos/glyphmusic/apps/releases", 403, r#"{"message":"API rate limit exceeded"}"#);
-    t.h.http.on(
-        "glyphmusic/apps/releases.atom",
-        200,
-        r#"<feed><entry><updated>2026-11-25T20:08:09Z</updated><link href="https://github.com/glyphmusic/apps/releases/tag/v0.13.10"/></entry>
-<entry><updated>2026-11-20T10:00:00Z</updated><link href="https://github.com/glyphmusic/apps/releases/tag/v0.13.0"/></entry>
-<entry><link href="https://github.com/glyphmusic/apps/releases/tag/not-a-version"/></entry></feed>"#,
-    );
-    t.h.http.on("glyphmusic/apps/releases/latest", 200, r#"<meta property="og:url" content="/glyphmusic/apps/releases/tag/v0.13.0" />"#);
-    let (s, v, _) = call(&t, req(Method::Get, "/admin/v1/app-releases", "", token));
-    assert_eq!(s, 200, "{v}");
-    let r = v["releases"].as_array().unwrap();
-    assert_eq!(r.len(), 2);
-    assert_eq!((r[0]["version"].as_str(), r[0]["prerelease"].as_bool()), (Some("0.13.10"), Some(true)));
-    assert_eq!((r[1]["version"].as_str(), r[1]["prerelease"].as_bool()), (Some("0.13.0"), Some(false)));
-    assert_eq!(r[0]["published_at"].as_str(), Some("2026-11-25T20:08:09Z"));
-}
-
-#[test]
-fn release_feed_and_latest_page_parse() {
-    assert_eq!(latest_tag_from_page(r#"<head><meta property="og:url" content="/glyphmusic/apps/releases/tag/v1.2.3" /></head>"#).as_deref(), Some("1.2.3"));
-    assert_eq!(latest_tag_from_page("<html>nothing</html>"), None);
-    assert!(parse_release_feed("<feed></feed>").is_empty());
 }

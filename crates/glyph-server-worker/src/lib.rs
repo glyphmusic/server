@@ -242,6 +242,9 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
         config.rate_limit_per_min = n;
     }
     glyph_server_core::site::set_browser_public(secret(env, "SITE_BROWSER").is_some_and(|v| v == "1"));
+    let service_domain = secret(env, "SERVICE_DOMAIN").or_else(|| secret(env, "GLYPH_SERVICE_DOMAIN")).unwrap_or_default();
+    glyph_server_core::site::set_service_domain(&service_domain);
+    config.service_domain = service_domain;
     if let Some(n) = secret(env, "RATE_LIMIT_SCALE").and_then(|v| v.parse::<u32>().ok()) {
         config.limit_scale = n.clamp(1, 1_000);
     }
@@ -832,14 +835,25 @@ async fn fetch(req: worker::Request, env: Env, ctx: Context) -> Result<worker::R
     }
 }
 
-/// The one address search engines should index: `www.glyph.my` and plain
-/// `http://` on the site hosts move to `https://glyph.my` / `https://docs.glyph.my`.
+/// The one address search engines should index: `www.<domain>` and plain
+/// `http://` on the site hosts move to `https://<domain>` / `https://docs.<domain>`.
 fn canonical_address(url: &worker::Url) -> Option<worker::Url> {
     let host = url.host_str()?;
-    let to_host = match host {
-        "www.glyph.my" => "glyph.my",
-        "glyph.my" | "docs.glyph.my" | "errors.glyph.my" | "id.glyph.my" | "music.glyph.my" | "browser.glyph.my" if url.scheme() == "http" => host,
-        _ => return None,
+    let d = glyph_server_core::site::service_host();
+    let www = format!("www.{d}");
+    let to_host = if host == www {
+        d.as_str()
+    } else if url.scheme() == "http"
+        && (host == d
+            || host == format!("docs.{d}")
+            || host == format!("errors.{d}")
+            || host == format!("id.{d}")
+            || host == format!("music.{d}")
+            || host == format!("browser.{d}"))
+    {
+        host
+    } else {
+        return None;
     };
     let mut to = url.clone();
     to.set_scheme("https").ok()?;
@@ -893,6 +907,8 @@ async fn web_player(req: &worker::Request, env: &Env, request: &glyph_server_cor
 
 async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worker::Response> {
     let ctx = Arc::new(ctx);
+    let service_domain = secret(&env, "SERVICE_DOMAIN").or_else(|| secret(&env, "GLYPH_SERVICE_DOMAIN")).unwrap_or_default();
+    glyph_server_core::site::set_service_domain(&service_domain);
     let url = req.url()?;
     if let Some(to) = canonical_address(&url).filter(|_| matches!(req.method(), worker::Method::Get | worker::Method::Head)) {
         return worker::Response::redirect_with_status(to, 301);
