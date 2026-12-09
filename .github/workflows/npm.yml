@@ -1,16 +1,11 @@
 name: Publish npm CLI
 on:
-  workflow_call:
-    inputs:
-      tag:
-        description: Published GitHub release tag (for example v0.11.7)
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
       tag:
         description: Published GitHub release tag (for example v0.11.7)
         required: true
+        type: string
 permissions:
   contents: read
   id-token: write
