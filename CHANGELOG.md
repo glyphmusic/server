@@ -2,6 +2,10 @@
 
 ## 0.15.3 - 2026-12-09
 
+### Fixed
+
+- The surround check never found a 5.1 version: it looked for a field yt-dlp does not have. It now reads yt-dlp's real format fields, and answers kept before the fix are no longer used (new cache keys). A video YouTube keeps refusing counts as stereo for a day instead of keeping its song unfinished.
+
 ### Added
 
 - `POST /v1/versions/resolve` and `POST /v1/versions/pick`: official slowed, super slowed, ultra slowed and sped up versions of a song, found once and kept for every listener. What listeners pick ranks first.

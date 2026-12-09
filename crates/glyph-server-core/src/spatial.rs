@@ -35,6 +35,8 @@ const MIN_CHANNELS: u8 = 3;
 const MAX_CHANNELS: u8 = 16;
 /// Pause after each YouTube call.
 const PACE_MS: u64 = 900;
+/// Failed checks of one video before it counts as stereo (for a day).
+const MAX_VIDEO_FAILS: u8 = 2;
 /// Search results looked at, and how many matching uploads are checked.
 const SEARCH_N: usize = 8;
 const MAX_CANDIDATES: usize = 3;
@@ -59,7 +61,7 @@ struct Entry {
 pub fn song_key(t: &Track) -> Option<String> {
     let artist = plain_words(&normalize_artist(&t.artist));
     let title = plain_words(&normalize_title(&t.title));
-    (!artist.is_empty() && !title.is_empty()).then(|| format!("spatial:v1:{artist}:{title}"))
+    (!artist.is_empty() && !title.is_empty()).then(|| format!("spatial:v2:{artist}:{title}"))
 }
 
 fn fresh(e: &Entry, now: u64) -> bool {
@@ -147,7 +149,7 @@ enum VideoProbe {
 
 /// Cache key of one checked video (its channel count, 2 = stereo).
 fn video_key(video_id: &str) -> String {
-    format!("spatialvid:v1:{video_id}")
+    format!("spatialvid:v2:{video_id}")
 }
 
 /// Channels of `video_id` when it has a multichannel stream. Each video's
@@ -161,7 +163,20 @@ async fn channels_of(svc: &Services, video_id: &str) -> VideoProbe {
     let probe = match youtube::surround_channels(svc, video_id).await {
         Ok(Some(channels)) => VideoProbe::Found(channels.clamp(MIN_CHANNELS, MAX_CHANNELS)),
         Ok(None) => VideoProbe::Stereo,
-        Err(_) => return VideoProbe::Failed,
+        Err(_) => {
+            // A video YouTube keeps refusing (age gate, removed, bot check)
+            // would keep its song unfinished forever: after a second failure
+            // it counts as stereo for a day.
+            let fails_key = format!("spatialvid:fail:v2:{video_id}");
+            let fails = cache::get_json::<u8>(&*svc.cache, &fails_key).await.unwrap_or(0) + 1;
+            pause(svc).await;
+            if fails < MAX_VIDEO_FAILS {
+                cache::put_json(&*svc.cache, &fails_key, &fails, DAY).await;
+                return VideoProbe::Failed;
+            }
+            cache::put_json(&*svc.cache, &key, &2u8, DAY).await;
+            return VideoProbe::Stereo;
+        }
     };
     let (channels, ttl) = match probe {
         VideoProbe::Found(c) => (c, FOUND_TTL_S),
@@ -388,7 +403,7 @@ mod tests {
         instant(&h);
         h.cmds.on(
             "watch?v=aaaaaaaaaaa",
-            r#"{"id":"aaaaaaaaaaa","title":"Money","formats":[{"vcodec":"none","acodec":"mp4a.40.2","mime_type":"audio/mp4","audio_channels":6,"abr":384},{"vcodec":"none","acodec":"mp4a.40.2","mime_type":"audio/mp4","audio_channels":2,"abr":128}]}"#,
+            r#"{"id":"aaaaaaaaaaa","title":"Money","formats":[{"format_id":"258","vcodec":"none","acodec":"mp4a.40.2","ext":"m4a","audio_ext":"m4a","audio_channels":6,"abr":384},{"vcodec":"none","acodec":"mp4a.40.2","mime_type":"audio/mp4","audio_channels":2,"abr":128}]}"#,
         );
         let t = song("Money", ProviderId::YouTube);
         let req = SpatialCheckRequest {

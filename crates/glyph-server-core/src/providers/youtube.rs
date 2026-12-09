@@ -49,6 +49,11 @@ struct Format {
     acodec: Option<String>,
     #[serde(default)]
     mime_type: Option<String>,
+    /// yt-dlp's container (`m4a` for audio-only MP4); yt-dlp has no `mime_type`.
+    #[serde(default)]
+    ext: Option<String>,
+    #[serde(default)]
+    audio_ext: Option<String>,
     #[serde(default)]
     audio_channels: Option<u32>,
     #[serde(default)]
@@ -185,7 +190,9 @@ pub async fn surround_channels(svc: &Services, video_id: &str) -> PResult<Option
         .filter(|f| {
             f.vcodec.as_deref().unwrap_or("none") == "none"
                 && f.acodec.as_deref().is_some_and(|a| a.starts_with("mp4a.40.2"))
-                && f.mime_type.as_deref().is_some_and(|m| m.starts_with("audio/mp4"))
+                && (f.mime_type.as_deref().is_some_and(|m| m.starts_with("audio/mp4"))
+                    || f.ext.as_deref() == Some("m4a")
+                    || f.audio_ext.as_deref() == Some("m4a"))
                 && f.audio_channels.is_some_and(|c| (3..=16).contains(&c))
         })
         .max_by(|a, b| {
