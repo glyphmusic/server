@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.9 - 2026-12-10
+
+No database migrations in this release.
+
+### Added
+
+- Plugin campaigns: `GET /v1/plugins/campaigns` lists official Glyph plugins (id and a from/until window in device local dates) that apps install automatically during the window. The Jolly theme runs from 10 Dec 2026 through 15 Jan 2027.
+
 ## 0.15.8 - 2026-12-10
 
 No database migrations in this release.

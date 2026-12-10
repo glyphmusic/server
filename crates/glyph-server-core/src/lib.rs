@@ -16,6 +16,7 @@ pub mod artist;
 pub mod availability;
 pub mod bans;
 pub mod cache;
+pub mod campaigns;
 pub mod chunks;
 pub mod community;
 pub mod companion_auth;

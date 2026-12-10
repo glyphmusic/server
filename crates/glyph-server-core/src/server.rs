@@ -151,6 +151,7 @@ fn base_headers(content_type: &str) -> Vec<(String, String)> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Route {
     Health,
+    PluginCampaigns,
     Search,
     SearchPick,
     Resolve,
@@ -190,6 +191,7 @@ enum Route {
 fn route(path: &str) -> Option<(Route, Method)> {
     Some(match path.trim_end_matches('/') {
         "/v1/health" => (Route::Health, Method::Get),
+        "/v1/plugins/campaigns" => (Route::PluginCampaigns, Method::Get),
         "/v1/search" => (Route::Search, Method::Get),
         "/v1/search/pick" => (Route::SearchPick, Method::Post),
         "/v1/resolve" => (Route::Resolve, Method::Post),
@@ -1075,6 +1077,7 @@ async fn resolve_follow_identity(server: &Server, svc: &Services, req: &Request)
 async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Request, (accounts, covers): (bool, bool), member: bool) -> Result<Response, ApiErr> {
     {
         match route {
+            Route::PluginCampaigns => Ok(Response::json(200, &crate::campaigns::response_json())),
             Route::Health => Ok(Response::json(
                 200,
                 &HealthResponse {
