@@ -328,7 +328,8 @@ impl Server {
         // storage lookups. Health remains available for liveness probes.
         let member = if req.path != "/v1/health" && req.method != Method::Options {
             // Pictures count like other media (many per page), not like API calls.
-            match self.admit(&req, req.path.trim_end_matches('/') == "/v1/cover/img").await {
+            let is_cover = req.path.trim_end_matches('/') == "/v1/cover/img" || req.path.starts_with("/v1/covers/");
+            match self.admit(&req, is_cover).await {
                 Ok(member) => member,
                 Err(e) => return Response::error(e),
             }
@@ -1285,9 +1286,12 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                     .await
                     .unwrap_or_default();
                 let resp = glyph_protocol::VideoSearchResponse { query, results };
-                if !resp.results.is_empty() {
-                    cache::put_json(&*svc.cache, &cache_key, &resp, HOUR).await;
-                }
+                let ttl = if resp.results.is_empty() { 300 } else { HOUR };
+                let cache = svc.cache.clone();
+                let to_store = resp.clone();
+                svc.rt.defer(Box::pin(async move {
+                    cache::put_json(&*cache, &cache_key, &to_store, ttl).await;
+                })).await;
                 Ok(Response::json(200, &resp))
             }
             Route::VideoResolve => {
@@ -1593,11 +1597,19 @@ async fn lyrics(svc: &Arc<Services>, req: &Request) -> Result<Response, ApiErr> 
                 }
             }
         };
-        if ttl > 0 {
-            cache::put_json(&*svc.cache, &key, &found, ttl).await;
-        }
-        if let Some(ref l) = found {
-            crate::rating::note_lyrics_rating(svc, title, artist, l).await;
+        if ttl > 0 || found.is_some() {
+            let svc_bg = svc.clone();
+            let found_bg = found.clone();
+            let title_bg = title.to_string();
+            let artist_bg = artist.to_string();
+            svc.rt.defer(Box::pin(async move {
+                if ttl > 0 {
+                    cache::put_json(&*svc_bg.cache, &key, &found_bg, ttl).await;
+                }
+                if let Some(ref l) = found_bg {
+                    crate::rating::note_lyrics_rating(&svc_bg, &title_bg, &artist_bg, l).await;
+                }
+            })).await;
         }
         match found {
             Some(l) => Ok(Response::json(200, &l)),

@@ -934,7 +934,8 @@ async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worke
         }
     }
 
-    let server = build_server(&env, saved_limits(&env).await, saved_bans(&env).await, Some(ctx.clone()));
+    let (limits, bans) = futures::join!(saved_limits(&env), saved_bans(&env));
+    let server = build_server(&env, limits, bans, Some(ctx.clone()));
     // Deployed Workers are HTTPS-only; `wrangler dev` serves http://localhost.
     let secure = url.scheme() == "https";
     let local = matches!(url.host_str(), Some("localhost") | Some("127.0.0.1") | Some("[::1]"));
@@ -1056,7 +1057,7 @@ async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worke
                         }
                         if has_done {
                             if let Some(tx) = done_tx.borrow_mut().take() {
-                                let _ = tx.send(b.clone());
+                                let _ = tx.send(std::mem::take(&mut *b));
                             }
                         }
                     }

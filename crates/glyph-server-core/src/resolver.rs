@@ -259,9 +259,15 @@ pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) ->
     let want = &req.track;
     let prio = if req.youtube_only { vec![ProviderId::YouTube] } else { effective_priority(&req.priority) };
 
+    let key = if req.youtube_only { format!("{}:youtube-only", cache_key(want, &prio)) } else { cache_key(want, &prio) };
+    // Run promoted-replacement lookup and resolve cache lookup in parallel.
+    let (promoted, cached_hit) = futures::join!(
+        crate::match_feedback::lookup_promoted(svc, want),
+        cache::get_json::<ResolveResponse>(&*svc.cache, &key),
+    );
     // A consensus-promoted replacement from wrong-song feedback supersedes
     // any stale cached auto-match (when its provider is enabled and allowed).
-    if let Some(promoted) = crate::match_feedback::lookup_promoted(svc, want).await {
+    if let Some(promoted) = promoted {
         if (!req.youtube_only || promoted.source == ProviderId::YouTube)
             && prio.contains(&promoted.source)
             && svc.config.provider_enabled(promoted.source)
@@ -280,14 +286,32 @@ pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) ->
         }
     }
 
-    let key = if req.youtube_only { format!("{}:youtube-only", cache_key(want, &prio)) } else { cache_key(want, &prio) };
     // Only full sources are final mappings. A preview or an old miss must
     // retry the higher-priority providers, including on the companion.
-    if let Some(mut hit) = cache::get_json::<ResolveResponse>(&*svc.cache, &key).await {
+    if let Some(mut hit) = cached_hit {
         if hit.source.as_ref().is_some_and(|source| !matches!(source, PlaybackSource::Preview { .. })) {
             hit.unavailable = false;
             personalize(&mut hit, want);
             return hit;
+        }
+    }
+
+    // Fast path: youtube_only with an already-known valid YouTube video ID needs zero companion/network calls.
+    if req.youtube_only && svc.config.provider_enabled(ProviderId::YouTube) {
+        if let Some(id) = want.claimed_id(ProviderId::YouTube).filter(|id| crate::media::valid_video_id(id)) {
+            if let Ok(pb) = providers::playback_for(svc, ProviderId::YouTube, id).await {
+                let mut m = want.clone();
+                m.source = ProviderId::YouTube;
+                m.id = id.to_string();
+                let resp = ResolveResponse {
+                    matched: Some(m),
+                    source: Some(pb),
+                    confidence: 1.0,
+                    youtube_hint: None,
+                    unavailable: false,
+                };
+                return resp;
+            }
         }
     }
 

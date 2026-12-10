@@ -87,6 +87,7 @@ the public instance; replace every one of them:**
 | `[[r2_buckets]]` | keep if you created the bucket, delete the block otherwise (covers are then off) |
 | `routes` | your API host, e.g. `{ pattern = "api.example.com", custom_domain = true }`; delete it to use only workers.dev |
 | `PUBLIC_ORIGIN` | `https://api.example.com` (the address the login page is served from) |
+| `SERVICE_DOMAIN` | the domain site links use: docs, error help, status, product hosts and redirects, e.g. `example.com` (default `glyph.my`); separate from the API host |
 | `ACCOUNT_RP_ID` | the domain passkeys belong to, e.g. `example.com` (see section 4) |
 | `RATE_LIMIT_PER_MIN` | general API limit per client and minute (default 60) |
 | `YOUTUBE_DAILY_BUDGET_UNITS` | YouTube Data API budget (default 9000) |

@@ -50,19 +50,29 @@ fn account_playback_requires_target_ack_and_uses_push_room() {
         let poll_path = "/v1/devices/playback/poll";
         // Single device on the account: poll does not touch the push/jam room.
         assert_eq!(call(&t, Method::Post, poll_path, state.clone(), Some(&owner.access_token)).0, 200);
-        assert!(room.0.lock().unwrap().is_empty());
+        assert!(room.states.lock().unwrap().is_empty());
 
         let login = start(&t, "Phone");
         call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code":login.user_code}), Some(&owner.access_token));
         let LoginPollResponse::Done { session: phone } = poll(&t, &login) else { panic!() };
         assert_eq!(call(&t, Method::Post, poll_path, state.clone(), Some(&phone.access_token)).0, 200);
-        assert!(room.0.lock().unwrap().contains_key(&phone.device_id));
+        assert!(room.states.lock().unwrap().contains_key(&phone.device_id));
         // The room answers for presence: the phone is online without a store entry.
         let (_, own) = call(&t, Method::Post, poll_path, state, Some(&owner.access_token));
         let phone_row = own["devices"].as_array().unwrap().iter().find(|d| d["device"]["id"] == phone.device_id).unwrap().clone();
         assert_eq!((phone_row["online"].as_bool(), phone_row["state"]["playing"].as_bool()), (Some(true), Some(true)));
         let command = serde_json::json!({"target":phone.device_id,"command":{"action":"pause"}});
+        assert_eq!(call(&t, Method::Post, "/v1/devices/playback/command", command.clone(), Some(&owner.access_token)).0, 200);
+        // Older client (live_commands=false): command waits in mailbox for poll.
+        let (_, polled) = call(&t, Method::Post, poll_path, serde_json::json!({"track":null,"playing":true,"position_ms":1000,"duration_ms":null,"volume":0.5,"available":true,"live_commands":true}), Some(&phone.access_token));
+        assert_eq!(polled["commands"].as_array().unwrap().len(), 1);
+        assert!(room.delivered.lock().unwrap().is_empty());
+
+        // Live-capable client (live_commands=true): pushed directly over WS, skipping mailbox write.
         assert_eq!(call(&t, Method::Post, "/v1/devices/playback/command", command, Some(&owner.access_token)).0, 200);
+        assert_eq!(room.delivered.lock().unwrap().len(), 1);
+        let (_, polled2) = call(&t, Method::Post, poll_path, serde_json::json!({"track":null,"playing":true,"position_ms":1000,"duration_ms":null,"volume":0.5,"available":true,"live_commands":true}), Some(&phone.access_token));
+        assert!(polled2["commands"].as_array().unwrap().is_empty());
     }
 }
 
@@ -242,6 +252,7 @@ fn companion_block_stops_youtube_streams_of_one_account() {
 fn abuse_privileges_require_live_sessions_and_revoke_immediately() {
     let t = setup();
     let (session, _, _) = sign_up(&t, "abuse_test");
+    let (s2, _, _) = sign_up(&t, "abuse_exp");
     t.s.update_config(|c| c.rate_limit_per_min = 2);
     t.h.rt.advance(61_000);
     let req = |token: &str, ip: &str| Request::new(Method::Get, "/v1/lyrics",
@@ -261,7 +272,6 @@ fn abuse_privileges_require_live_sessions_and_revoke_immediately() {
         accounts.store.delete_device(&user, &device.id).await.unwrap();
         assert!(accounts.abuse_identity(&t.s.services(), &req(&session.access_token, "ip")).await.is_none());
 
-        let (s2, _, _) = sign_up(&t, "abuse_exp");
         assert!(accounts.abuse_identity(&t.s.services(), &req(&s2.access_token, "ip")).await.is_some());
         t.h.rt.advance(ACCESS_TTL);
         assert!(accounts.abuse_identity(&t.s.services(), &req(&s2.access_token, "ip")).await.is_none());
@@ -1436,14 +1446,22 @@ impl RecPush {
 
 /// A push room that also keeps the devices' playback states.
 #[derive(Default)]
-struct StatePush(std::sync::Mutex<std::collections::HashMap<String, glyph_protocol::playback::State>>);
+struct StatePush {
+    states: std::sync::Mutex<std::collections::HashMap<String, glyph_protocol::playback::State>>,
+    delivered: std::sync::Mutex<Vec<String>>,
+}
 
 #[async_trait::async_trait]
 impl jam::JamPush for StatePush {
     async fn send(&self, _code: &str, _to: jam::To, _msg: Option<&str>, _close: Option<u16>) {}
 
+    async fn send_delivered(&self, _code: &str, _to: jam::To, msg: &str) -> bool {
+        self.delivered.lock().unwrap().push(msg.to_string());
+        true
+    }
+
     async fn playback_states(&self, _scope: &str, device: &str, report: Option<&glyph_protocol::playback::State>) -> Option<Vec<(String, glyph_protocol::playback::State)>> {
-        let mut states = self.0.lock().unwrap();
+        let mut states = self.states.lock().unwrap();
         if let Some(state) = report {
             states.insert(device.to_string(), state.clone());
         }

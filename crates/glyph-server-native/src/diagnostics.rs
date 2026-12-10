@@ -1,9 +1,35 @@
 //! Fixed, bounded component diagnostics; no shell or caller-supplied commands.
 use crate::{settings::Settings, update};
 use glyph_server_core::admin::types::{CompanionStatus, MaintenanceResponse, ToolStatus};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::io::AsyncReadExt;
 
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn version_cache() -> &'static Mutex<HashMap<(String, bool), (Instant, Option<String>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, bool), (Instant, Option<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn invalidate_version_cache() {
+    if let Ok(mut cache) = version_cache().lock() {
+        cache.clear();
+    }
+}
+
 pub async fn tool_version(program: &str, ffmpeg: bool) -> Option<String> {
+    let key = (program.to_string(), ffmpeg);
+    if let Ok(cache) = version_cache().lock() {
+        if let Some((at, value)) = cache.get(&key) {
+            if at.elapsed() < VERSION_CACHE_TTL {
+                return value.clone();
+            }
+        }
+    }
     let work = async {
         let mut child = tokio::process::Command::new(program)
             .arg(if ffmpeg { "-version" } else { "--version" })
@@ -30,10 +56,14 @@ pub async fn tool_version(program: &str, ffmpeg: bool) -> Option<String> {
             .map(|s| s.chars().filter(|c| !c.is_control()).take(160).collect())
             .filter(|s: &String| !s.is_empty())
     };
-    tokio::time::timeout(std::time::Duration::from_secs(3), work)
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), work)
         .await
         .ok()
-        .flatten()
+        .flatten();
+    if let Ok(mut cache) = version_cache().lock() {
+        cache.insert(key, (Instant::now(), result.clone()));
+    }
+    result
 }
 pub async fn snapshot(s: &Settings) -> CompanionStatus {
     snapshot_with(
@@ -108,6 +138,7 @@ pub async fn maintenance(
             // Drain only existing workers, preserving the pool's current scheduling
             // and warmup implementation owned by the r-dlp work.
             crate::ytdlp_pool::reload().await;
+            invalidate_version_cache();
         }
         let message = if applied {
             "r-dlp updated and extractor workers reloaded; subsequent requests use the new binary"
@@ -124,7 +155,9 @@ pub async fn maintenance(
     } else {
         let info = update::check_info(repo).await?;
         let result = if apply && info.update_available {
-            Some(update::apply(repo).await?)
+            let applied = update::apply(repo).await?;
+            invalidate_version_cache();
+            Some(applied)
         } else {
             None
         };

@@ -59,9 +59,9 @@ pub fn build_server(s: &Settings, logs: Arc<LogBuffer>) -> Server {
         http: Arc::new(ReqwestClient::new()),
         cache: if companion_mode() {
             // Keep resolved URLs in bounded memory so seeks/refills do not
-            // launch yt-dlp again. Audio bytes still live only on Cloudflare;
+            // launch r-dlp/yt-dlp again. Audio bytes still live only on Cloudflare;
             // nothing is persisted to the companion's disk.
-            Arc::new(LruDiskCache::new(128, None)) as Arc<dyn glyph_server_core::Cache>
+            Arc::new(LruDiskCache::new(2048, None)) as Arc<dyn glyph_server_core::Cache>
         } else {
             Arc::new(LruDiskCache::new(s.cache_entries, s.cache_dir.clone()))
         },
@@ -110,7 +110,16 @@ fn watch_access(server: Server, config_path: std::path::PathBuf) {
 /// volume keeps it across restarts.
 /// Companion of a Cloudflare Worker (YTDLP_SERVICE_TOKEN set).
 fn companion_mode() -> bool {
-    std::env::var("YTDLP_SERVICE_TOKEN").ok().is_some_and(|t| t.len() >= 32)
+    let read = || std::env::var("YTDLP_SERVICE_TOKEN").ok().is_some_and(|t| t.len() >= 32);
+    #[cfg(test)]
+    {
+        return read();
+    }
+    #[cfg(not(test))]
+    {
+        static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MODE.get_or_init(read)
+    }
 }
 
 pub fn companion_off_flag(s: &Settings) -> std::path::PathBuf {
@@ -230,9 +239,13 @@ fn prefetch_audio_url(svc: &Arc<Services>, resolved: &glyph_protocol::ResolveRes
     });
 }
 
-/// Checked per request, so switching needs no restart.
-fn companion_disabled() -> bool {
-    COMPANION_OFF.get().is_some_and(|p| p.exists())
+/// Checked asynchronously per request, so switching needs no restart
+/// without blocking a Tokio worker thread.
+async fn companion_disabled() -> bool {
+    match COMPANION_OFF.get() {
+        Some(p) => tokio::fs::try_exists(p).await.unwrap_or(false),
+        None => false,
+    }
 }
 
 pub async fn run(s: Settings, logs: Arc<LogBuffer>, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
@@ -241,7 +254,9 @@ pub async fn run(s: Settings, logs: Arc<LogBuffer>, shutdown: impl Future<Output
         tracing::warn!("admin.password_hash is not a valid Argon2id hash: the admin API stays OFF (run `glyph-server setup`)");
     }
     let server = build_server(&s, logs);
-    watch_access(server.clone(), s.config_path.clone());
+    if !companion_mode() {
+        watch_access(server.clone(), s.config_path.clone());
+    }
     if let Some(rdlp) = crate::ytdlp_pool::init_rdlp(s.rdlp_path.as_deref()) { tracing::info!("r-dlp: {rdlp}"); }
     if let Some(program) = server.services().config.ytdlp_path.clone() { crate::ytdlp_pool::warm(program); }
     let enabled = server.services().config.enabled_providers();
@@ -380,7 +395,7 @@ async fn handle(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<Socke
         for (k,v) in &resp.headers { out = out.header(k.as_str(),v.as_str()); }
         return out.body(Body::from(resp.bytes().unwrap_or_default().to_vec())).unwrap();
     }
-    if std::env::var("YTDLP_SERVICE_TOKEN").ok().is_some_and(|t| t.len() >= 32) && path_only != "/v1/health" {
+    if companion_mode() && path_only != "/v1/health" {
         return plain(StatusCode::NOT_FOUND, "not found");
     }
     // The web player: its built files, the app page for page addresses.
@@ -647,6 +662,9 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
         .read_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(300))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .http2_keep_alive_interval(Some(std::time::Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 5 && attempt.url().scheme() == "https" && attempt.url().host_str().is_some_and(|h| h.ends_with(".googlevideo.com")) { attempt.follow() } else { attempt.stop() }
         })).build())
@@ -669,13 +687,18 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
     let resp = match req.send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            let status = match r.status().as_u16() {
-                401 | 403 | 404 => StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            let raw_status = r.status().as_u16();
+            tracing::warn!(status = raw_status, expect_video, "upstream media denied request");
+            let status = match raw_status {
+                401 | 403 | 404 => StatusCode::from_u16(raw_status).unwrap_or(StatusCode::BAD_GATEWAY),
                 _ => StatusCode::BAD_GATEWAY,
             };
             return plain(status, "audio upstream denied the request");
         }
-        Err(_) => return plain(StatusCode::BAD_GATEWAY, "audio upstream unavailable"),
+        Err(err) => {
+            tracing::warn!(error = %err, expect_video, "upstream media fetch failed");
+            return plain(StatusCode::BAD_GATEWAY, "audio upstream unavailable");
+        }
     };
     let content_type = resp
         .headers()
@@ -724,7 +747,9 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
         for (key, value) in validators { out = out.header(key, value); }
         let permit = permit.take();
         let next_start = first_end + 1;
-        let url_owned = url.to_string();
+        // Reuse the resolved edge URL and User-Agent so subsequent chunks do
+        // not pay an extra 302 redirect RTT on googlevideo.com.
+        let url_owned = resp.url().to_string();
         let client_clone = client.clone();
         let first_stream = resp.bytes_stream().map(move |chunk| {
             chunk.map_err(|_| std::io::Error::other("audio transfer failed"))
@@ -745,6 +770,7 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
                     let resp = client
                         .get(&url)
                         .header("accept-encoding", "identity")
+                        .header("user-agent", GOOGLEVIDEO_UA)
                         .header("range", format!("bytes={from}-{to}"))
                         .send()
                         .await
@@ -813,14 +839,54 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
     out.body(Body::from_stream(stream)).unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "audio transfer failed"))
 }
 
+fn companion_env_token(role: glyph_server_core::companion_auth::Role) -> Option<String> {
+    use glyph_server_core::companion_auth::{self, Role};
+    let read = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .filter(|t| t.len() >= companion_auth::MIN_TOKEN_LEN)
+    };
+    #[cfg(test)]
+    {
+        return match role {
+            Role::Service => read("YTDLP_SERVICE_TOKEN"),
+            Role::Admin => read("COMPANION_ADMIN_TOKEN"),
+        };
+    }
+    #[cfg(not(test))]
+    {
+        static SERVICE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        static ADMIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        match role {
+            Role::Service => SERVICE.get_or_init(|| read("YTDLP_SERVICE_TOKEN")).clone(),
+            Role::Admin => ADMIN.get_or_init(|| read("COMPANION_ADMIN_TOKEN")).clone(),
+        }
+    }
+}
+
+fn companion_signed_only() -> bool {
+    let read = || {
+        std::env::var("GLYPH_COMPANION_SIGNED_ONLY")
+            .is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    };
+    #[cfg(test)]
+    {
+        return read();
+    }
+    #[cfg(not(test))]
+    {
+        static SIGNED_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SIGNED_ONLY.get_or_init(read)
+    }
+}
+
 /// Who may call a companion path: a request signed with the role's secret
 /// (`companion_auth`), or, for service paths while `GLYPH_COMPANION_SIGNED_ONLY`
 /// is unset, the older plain bearer token.
 fn companion_authorized(path: &str, target: &str, headers: &[(String, String)], method: &str, body: &[u8]) -> Result<(), StatusCode> {
     use glyph_server_core::companion_auth::{self, Role};
     let role = companion_auth::role_of(path);
-    let var = match role { Role::Service => "YTDLP_SERVICE_TOKEN", Role::Admin => "COMPANION_ADMIN_TOKEN" };
-    let token = std::env::var(var).ok().filter(|t| t.len() >= companion_auth::MIN_TOKEN_LEN).ok_or(StatusCode::NOT_FOUND)?;
+    let token = companion_env_token(role).ok_or(StatusCode::NOT_FOUND)?;
     let one = |name: &str| {
         let mut values = headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str());
         let first = values.next();
@@ -833,7 +899,7 @@ fn companion_authorized(path: &str, target: &str, headers: &[(String, String)], 
         let fresh = SEEN.get_or_init(Default::default).lock().map(|mut g| g.first_use(sig, now)).unwrap_or(false);
         return if fresh { Ok(()) } else { Err(StatusCode::UNAUTHORIZED) };
     }
-    let signed_only = std::env::var("GLYPH_COMPANION_SIGNED_ONLY").is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+    let signed_only = companion_signed_only();
     if role == Role::Admin || signed_only {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -863,7 +929,7 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
     if path == "/internal/status" {
         if method != Method::Get {return plain(StatusCode::METHOD_NOT_ALLOWED,"GET required");}
         let svc=server.services();
-        let status=crate::diagnostics::snapshot_with(svc.config.ytdlp_path.as_deref(),!companion_disabled()).await;
+        let status=crate::diagnostics::snapshot_with(svc.config.ytdlp_path.as_deref(),!companion_disabled().await).await;
         return Response::builder().header("content-type","application/json").header("cache-control","no-store")
             .body(Body::from(serde_json::to_vec(&status).unwrap())).unwrap();
     }
@@ -883,7 +949,7 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
     }
     // Switched off with `glyph-server companion off` (only the Worker, which
     // holds the token, learns about it).
-    if companion_disabled() { return plain(StatusCode::FORBIDDEN, "companion disabled"); }
+    if companion_disabled().await { return plain(StatusCode::FORBIDDEN, "companion disabled"); }
     static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     // Resolves mostly wait on provider APIs; their yt-dlp steps still pass
     // the command slots below.
@@ -915,7 +981,11 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
             return companion_variant(&svc, id, variant, _permit, background).await;
         }
         let url = match audio_url(&svc, glyph_protocol::ProviderId::YouTube, id).await {
-            Ok(u) => u, Err(_) => return plain(StatusCode::BAD_GATEWAY, "audio lookup failed"),
+            Ok(u) => u,
+            Err(err) => {
+                tracing::warn!(%id, error = ?err, "companion audio URL lookup failed");
+                return plain(StatusCode::BAD_GATEWAY, "audio lookup failed");
+            }
         };
         let mut permit = Some(_permit);
         let range = headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.as_str());
@@ -929,7 +999,10 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
         let hd = target.split_once('?').map(|(_, q)| glyph_server_core::params::Query::parse(q).get("stream") == Some("hd")).unwrap_or(false);
         let url = match video_url(&svc, id, hd).await {
             Ok(u) => u,
-            Err(_) => return plain(StatusCode::BAD_GATEWAY, "video lookup failed"),
+            Err(err) => {
+                tracing::warn!(%id, hd, error = ?err, "companion video URL lookup failed");
+                return plain(StatusCode::BAD_GATEWAY, "video lookup failed");
+            }
         };
         let mut permit = Some(_permit);
         let range = headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.as_str());

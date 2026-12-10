@@ -1,6 +1,8 @@
-# Glyph server 0.15.5 - 2026-12-09
+# Glyph server 0.15.6 - 2026-12-10
 
-- **Configurable service domain**: set `service_domain` (`GLYPH_SERVICE_DOMAIN` / `SERVICE_DOMAIN`) so site links, docs, error catalog, status, web CSP and canonical redirects follow your domain instead of `glyph.my`.
-- **Shared playlists**: owners now receive pending invites on shared playlists so they can review or cancel them.
+- **Faster Jams**: member requests reach a connected host live without a database write.
+- **Faster resolving and search**: YouTube-only songs with a known id resolve without network calls, cache writes happen after the answer, and search demand counters stay out of Workers KV.
+- **Spatial search**: more candidates and better filtering of stereo uploads and stems.
+- **Live sockets**: browser devices connect with a short-lived ticket, and reconnecting devices are announced again.
 
 See CHANGELOG.md for the complete changes.

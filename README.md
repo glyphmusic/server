@@ -230,7 +230,10 @@ glyph-server --bind 0.0.0.0:8787
 ```
 
 Configuration: environment variables, or `server.toml` (see `server.example.toml`; env wins).
-Optional disk cache: `GLYPH_CACHE_DIR` / `cache_dir`. Behind a reverse proxy set
+Optional disk cache: `GLYPH_CACHE_DIR` / `cache_dir`. `service_domain` /
+`GLYPH_SERVICE_DOMAIN` sets the domain every site link points to (docs, error
+help, status, product hosts, canonical redirects; empty = `glyph.my`), separate
+from the server address. Behind a reverse proxy set
 `GLYPH_TRUST_PROXY=1` only with a reverse proxy on loopback. Forwarded headers
 from remote peers are ignored. The local proxy must overwrite incoming client-IP
 and HTTPS headers; for `X-Forwarded-For` it must supply the actual client IP first.

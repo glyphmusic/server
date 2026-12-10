@@ -1,6 +1,6 @@
 //! Private, expiring playback mailboxes. Identity always comes from authentication.
 use super::*;
-use glyph_protocol::playback::{Command, Delivery, Output, Poll, Receipt, Send, State};
+use glyph_protocol::playback::{Delivery, Output, Poll, Receipt, Send, State};
 
 pub const LIVE_HEADER: &str = "x-glyph-playback-live";
 
@@ -8,6 +8,8 @@ const PREFIX: &str = "/v1/devices/playback/";
 const BODY_LIMIT: usize = 256 * 1024;
 const PRESENCE_TTL: u64 = 45_000;
 const COMMAND_TTL: u64 = 30_000;
+const WS_TICKET_SCOPE: &str = "_ws_ticket";
+const WS_TICKET_TTL: u64 = 30_000;
 
 impl Accounts {
     pub(super) async fn playback_route(
@@ -16,11 +18,37 @@ impl Accounts {
         req: &Request,
         path: &str,
     ) -> Result<Response, ApiErr> {
+        let now = svc.rt.now_ms();
+        // Browser WebSocket upgrade authenticated via single-use 30s ticket
+        // (browsers cannot attach custom Authorization headers to WebSocket).
+        if req.method == Method::Get && path == "/v1/devices/playback/live" && req.header("authorization").is_none() {
+            if let Some(ticket) = req.query.get("ticket") {
+                if self.push.is_none() { return Err(ApiErr::not_found("playback push unavailable")); }
+                if !req.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) {
+                    return Err(ApiErr::new(426, "websocket_required", "connect with a WebSocket"));
+                }
+                if ticket.len() != 32 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(unauthorized());
+                }
+                let Some(val) = self.store.mcp_get(WS_TICKET_SCOPE, ticket, now).await.map_err(store_err)? else {
+                    return Err(unauthorized());
+                };
+                let _ = self.store.mcp_delete(WS_TICKET_SCOPE, ticket).await;
+                let Some((user_id, device_id)) = val.split_once(':') else {
+                    return Err(unauthorized());
+                };
+                self.limit(svc, &format!("playback-live:{device_id}"), 60, 3600).await?;
+                return Ok(Response {
+                    status: 200,
+                    headers: vec![(LIVE_HEADER.into(), format!("{user_id} {device_id}"))],
+                    body: Body::Bytes(vec![]),
+                });
+            }
+        }
         let a = self.auth(svc, req).await?;
         if req.method != Method::Post && !(req.method == Method::Get && path.ends_with("/live")) {
             return Err(method());
         }
-        let now = svc.rt.now_ms();
         let scope = format!("playback:{}", a.user.id);
         let devices = self.store.devices(&a.user.id).await.map_err(store_err)?;
         // Every report passes here: counted where it costs no database write.
@@ -28,6 +56,14 @@ impl Accounts {
             return Err(ApiErr::rate_limited(retry_after_s));
         }
         match path.strip_prefix(PREFIX) {
+            Some("live/ticket") => {
+                if self.push.is_none() { return Err(ApiErr::not_found("playback push unavailable")); }
+                self.limit(svc, &format!("playback-live:{}", a.device.id), 60, 3600).await?;
+                let ticket = hex(&self.random(16));
+                let val = format!("{}:{}", a.user.id, a.device.id);
+                self.store.mcp_put(WS_TICKET_SCOPE, &ticket, &val, now + WS_TICKET_TTL).await.map_err(store_err)?;
+                Ok(Response::json(200, &serde_json::json!({ "ticket": ticket })))
+            }
             Some("live") => {
                 if self.push.is_none() { return Err(ApiErr::not_found("playback push unavailable")); }
                 if !req.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) { return Err(ApiErr::new(426, "websocket_required", "connect with a WebSocket")); }
@@ -43,6 +79,12 @@ impl Accounts {
                 receipt.error = receipt.error.map(|e| e.chars().take(512).collect());
                 self.store.mcp_put(&scope, &format!("receipt:{}", receipt.id), &serde_json::to_string(&receipt).unwrap(), now + COMMAND_TTL).await.map_err(store_err)?;
                 self.store.mcp_delete(&scope, &key).await.map_err(store_err)?;
+                if let Some(push) = &self.push {
+                    if let Ok(Some(sender)) = self.store.mcp_get(&scope, &format!("sender:{}", receipt.id), now).await {
+                        let frame = serde_json::to_string(&glyph_protocol::playback::Live::Receipt { receipt: receipt.clone() }).unwrap_or_default();
+                        push.send(&scope, jam::To::Member(sender), Some(&frame), None).await;
+                    }
+                }
                 Ok(Response::json(200, &receipt))
             }
             Some("receipt") => {
@@ -100,41 +142,28 @@ impl Accounts {
                 }
                 let state = self.playback_states(&scope, &a.device.id, None, &devices, now).await?.remove(&send.target);
                 let confirm = req.query.get("confirm").is_some_and(|s| s == "1");
-                if !state.is_some_and(|s| s.available && (!confirm || s.acknowledgements)) {
+                let Some(target_state) = state.filter(|s| s.available && (!confirm || s.acknowledgements)) else {
                     return Err(ApiErr::new(
                         409,
                         "device_unavailable",
                         "device is offline or busy",
                     ));
+                };
+                if let Err(msg) = send.command.validate() {
+                    return Err(ApiErr::bad_request(msg));
                 }
-                match &send.command {
-                    Command::Transfer {
-                        tracks,
-                        index,
-                        position_ms,
-                        ..
-                    } if tracks.is_empty()
-                        || tracks.len() > 100
-                        || *index >= tracks.len()
-                        || *position_ms > 604_800_000 =>
-                    {
-                        return Err(ApiErr::bad_request("invalid transfer"))
+                // Fast path: unconfirmed controls to a live-capable device go straight
+                // over its WebSocket without touching D1.
+                if !confirm && target_state.live_commands {
+                    if let Some(push) = &self.push {
+                        let frame = serde_json::to_string(&glyph_protocol::playback::Live::Command {
+                            command: send.command.clone(),
+                        })
+                        .unwrap();
+                        if push.send_delivered(&scope, jam::To::Member(send.target.clone()), &frame).await {
+                            return Ok(Response::json(200, &serde_json::json!({"id": None::<String>})));
+                        }
                     }
-                    Command::Volume { volume }
-                        if !volume.is_finite() || !(0.0..=1.0).contains(volume) =>
-                    {
-                        return Err(ApiErr::bad_request("invalid volume"))
-                    }
-                    Command::Seek { position_ms } if *position_ms > 604_800_000 => {
-                        return Err(ApiErr::bad_request("invalid seek"))
-                    }
-                    Command::QueueAdd { tracks, .. } if tracks.is_empty() || tracks.len() > 100 => {
-                        return Err(ApiErr::bad_request("invalid queue add"))
-                    }
-                    Command::Repeat { mode } if !matches!(mode.as_str(), "off" | "all" | "one") => {
-                        return Err(ApiErr::bad_request("invalid repeat mode"))
-                    }
-                    _ => {}
                 }
                 let id = hex(&self.random(8));
                 let key = if confirm { format!("delivery:{}:{id}", send.target) } else { format!("command:{}:{now:020}:{id}", send.target) };

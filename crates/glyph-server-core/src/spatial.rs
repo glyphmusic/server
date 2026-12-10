@@ -41,8 +41,8 @@ const FAST_PACE_MS: u64 = 150;
 /// Failed checks of one video before it counts as stereo (for a day).
 const MAX_VIDEO_FAILS: u8 = 2;
 /// Search results looked at, and how many matching uploads are checked.
-const SEARCH_N: usize = 8;
-const MAX_CANDIDATES: usize = 3;
+const SEARCH_N: usize = 10;
+const MAX_CANDIDATES: usize = 6;
 /// Lengths may differ this much between the song and its 5.1 upload.
 const MAX_LENGTH_DIFF_MS: u64 = 15_000;
 /// After this long, the request answers what it has and leaves the rest for
@@ -64,7 +64,7 @@ struct Entry {
 pub fn song_key(t: &Track) -> Option<String> {
     let artist = plain_words(&normalize_artist(&t.artist));
     let title = plain_words(&normalize_title(&t.title));
-    (!artist.is_empty() && !title.is_empty()).then(|| format!("spatial:v2:{artist}:{title}"))
+    (!artist.is_empty() && !title.is_empty()).then(|| format!("spatial:v3:{artist}:{title}"))
 }
 
 fn fresh(e: &Entry, now: u64) -> bool {
@@ -112,9 +112,28 @@ fn main_artist(artist: &str) -> &str {
     artist[..end].trim()
 }
 
-/// Words in an upload title that mean a different recording.
-const OTHER_VERSION: [&str; 12] =
-    ["cover", "karaoke", "instrumental", "remix", "live", "nightcore", "slowed", "reverb", "sped", "acoustic", "piano", "8d"];
+/// Words in an upload title that mean a different recording or a stereo-only
+/// effect / isolated stem.
+const OTHER_VERSION: [&str; 16] = [
+    "cover", "karaoke", "instrumental", "remix", "live", "nightcore", "slowed", "reverb",
+    "sped", "acoustic", "piano", "8d", "binaural", "isolated", "stems", "acapella",
+];
+
+/// Phrases that mean only a subset of channels (not the full song).
+const STEM_PHRASES: [&str; 2] = ["channels only", "surround only"];
+
+/// Markers that an alternative upload is actually trying to be a surround mix
+/// (skips ordinary stereo uploads that YouTube puts at the top of search).
+const SURROUND_HINTS: [&str; 11] = [
+    "5.1", "7.1", "surround", "atmos", "multichannel", "multi-channel",
+    "dts", "quadraphonic", "spatial", "sacd", "dolby",
+];
+
+fn has_surround_hint(cand: &Track) -> bool {
+    let title = cand.title.to_lowercase();
+    let artist = cand.artist.to_lowercase();
+    SURROUND_HINTS.iter().any(|h| title.contains(h) || artist.contains(h))
+}
 
 /// `true` when `cand` is plausibly the same recording as `t`.
 fn same_song(t: &Track, cand: &Track) -> bool {
@@ -125,11 +144,15 @@ fn same_song(t: &Track, cand: &Track) -> bool {
     }
     let cand_title = words(&cand.title);
     let cand_all: Vec<String> = cand_title.iter().cloned().chain(words(&cand.artist)).collect();
-    if !title.iter().all(|w| cand_title.contains(w)) || !artist.iter().all(|w| cand_all.contains(w)) {
+    if !title.iter().all(|w| cand_all.contains(w)) || !artist.iter().all(|w| cand_all.contains(w)) {
         return false;
     }
     let original = words(&t.title);
     if OTHER_VERSION.iter().any(|w| cand_title.iter().any(|c| c == w) && !original.iter().any(|o| o == w)) {
+        return false;
+    }
+    let low_title = cand.title.to_lowercase();
+    if STEM_PHRASES.iter().any(|p| low_title.contains(p)) {
         return false;
     }
     match (t.duration_ms, cand.duration_ms) {
@@ -152,7 +175,7 @@ enum VideoProbe {
 
 /// Cache key of one checked video (its channel count, 2 = stereo).
 fn video_key(video_id: &str) -> String {
-    format!("spatialvid:v2:{video_id}")
+    format!("spatialvid:v3:{video_id}")
 }
 
 /// Channels of `video_id` when it has a multichannel stream. Each video's
@@ -175,7 +198,7 @@ async fn channels_of(svc: &Services, video_id: &str) -> VideoProbe {
             // A video YouTube keeps refusing (age gate, removed, bot check)
             // would keep its song unfinished forever: after a second failure
             // it counts as stereo for a day.
-            let fails_key = format!("spatialvid:fail:v2:{video_id}");
+            let fails_key = format!("spatialvid:fail:v3:{video_id}");
             let fails = cache::get_json::<u8>(&*svc.cache, &fails_key).await.unwrap_or(0) + 1;
             pause(svc, fast).await;
             if fails < MAX_VIDEO_FAILS {
@@ -237,7 +260,7 @@ async fn probe(svc: &Services, item: &SpatialCheckItem, now: u64, deadline_ms: u
         .into_iter()
         .take(SEARCH_N)
         .map(|c| c.track)
-        .filter(|c| own != Some(c.id.as_str()) && same_song(&item.track, c))
+        .filter(|c| own != Some(c.id.as_str()) && has_surround_hint(c) && same_song(&item.track, c))
         .take(MAX_CANDIDATES);
     for cand in picks {
         if out_of_time() {
@@ -355,10 +378,16 @@ mod tests {
         let song = song("Money (2011 Remaster)", ProviderId::Deezer);
         assert!(same_song(&song, &track("x", ProviderId::YouTube, "Pink Floyd - Money 5.1 Surround", "Some Channel", 384)));
         assert!(same_song(&song, &track("x", ProviderId::YouTube, "Money [5.1]", "Pink Floyd", 382)));
+        // Swapped "Title - Artist" upload split by YouTube parser.
+        assert!(same_song(&song, &track("x", ProviderId::YouTube, "Pink Floyd (5.1 Surround)", "Money", 382)));
         assert!(!same_song(&song, &track("x", ProviderId::YouTube, "Money 5.1", "Other Band", 382)));
         assert!(!same_song(&song, &track("x", ProviderId::YouTube, "Money (Live) 5.1", "Pink Floyd", 382)));
+        assert!(!same_song(&song, &track("x", ProviderId::YouTube, "Money (Binaural Surround)", "Pink Floyd", 382)));
+        assert!(!same_song(&song, &track("x", ProviderId::YouTube, "Money (5.1 Surround Channels Only)", "Pink Floyd", 382)));
         assert!(!same_song(&song, &track("x", ProviderId::YouTube, "Money 5.1", "Pink Floyd", 500)));
         assert!(!same_song(&song, &track("x", ProviderId::YouTube, "Time 5.1", "Pink Floyd", 382)));
+        assert!(has_surround_hint(&track("x", ProviderId::YouTube, "Money (5.1 Surround)", "Pink Floyd", 382)));
+        assert!(!has_surround_hint(&track("x", ProviderId::YouTube, "Money (2023 Remaster)", "Pink Floyd", 382)));
         assert_eq!(core_title("Song (feat. X) - Remastered"), "Song");
         assert_eq!(main_artist("A, B & C"), "A");
         assert_eq!(main_artist("Daft Punk feat. Pharrell"), "Daft Punk");

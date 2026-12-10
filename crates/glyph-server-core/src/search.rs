@@ -111,9 +111,16 @@ async fn bump_query_demand(svc: &Services, q: &str) -> u32 {
     let bucket = svc.rt.now_ms() / DEMAND_WINDOW_MS;
     let cur_key = format!("demand:q:{bucket}:{qk}");
     let prev_key = format!("demand:q:{}:{qk}", bucket.saturating_sub(1));
-    let cur = cache::get_json::<u32>(&*svc.cache, &cur_key).await.unwrap_or(0).saturating_add(1);
-    cache::put_json(&*svc.cache, &cur_key, &cur, DEMAND_TTL_S).await;
-    let prev = cache::get_json::<u32>(&*svc.cache, &prev_key).await.unwrap_or(0);
+    let (cur_raw, prev_raw) = futures::join!(
+        cache::get_json::<u32>(&*svc.cache, &cur_key),
+        cache::get_json::<u32>(&*svc.cache, &prev_key),
+    );
+    let cur = cur_raw.unwrap_or(0).saturating_add(1);
+    let prev = prev_raw.unwrap_or(0);
+    let cache = svc.cache.clone();
+    svc.rt.defer(Box::pin(async move {
+        cache::put_json(&*cache, &cur_key, &cur, DEMAND_TTL_S).await;
+    })).await;
     cur.saturating_add(prev / 2)
 }
 

@@ -475,6 +475,13 @@ const FILES: &[(&str, &str, u32, &[u8])] = &[
     ("/.well-known/security.txt", "text/plain; charset=utf-8", 86400, include_bytes!("site/security.txt")),
     ("/site.webmanifest", "application/manifest+json", 86400, include_bytes!("site/site.webmanifest")),
     ("/og.png", "image/png", 86400, include_bytes!("site/og.png")),
+    ("/og-download.png", "image/png", 86400, include_bytes!("site/og-download.png")),
+    ("/og-plugins.png", "image/png", 86400, include_bytes!("site/og-plugins.png")),
+    ("/og-changelog.png", "image/png", 86400, include_bytes!("site/og-changelog.png")),
+    ("/og-docs.png", "image/png", 86400, include_bytes!("site/og-docs.png")),
+    ("/og-privacy.png", "image/png", 86400, include_bytes!("site/og-privacy.png")),
+    ("/og-browser.png", "image/png", 86400, include_bytes!("site/og-browser.png")),
+    ("/og-id.png", "image/png", 86400, include_bytes!("site/og-id.png")),
     ("/favicon.ico", "image/x-icon", 604800, include_bytes!("site/glyph.ico")),
     ("/favicon-music.svg", "image/svg+xml", 604800, include_bytes!("site/favicon-music.svg")),
     ("/favicon-browser.svg", "image/svg+xml", 604800, include_bytes!("site/favicon-browser.svg")),
@@ -794,7 +801,7 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
             ("cache-control".into(), format!("public, max-age={max_age}")),
             ("x-content-type-options".into(), "nosniff".into()),
         ];
-        if *fpath == "/llms.txt" || *fpath == "/og.png" {
+        if *fpath == "/llms.txt" || (fpath.starts_with("/og") && fpath.ends_with(".png")) {
             headers.push(("access-control-allow-origin".into(), "*".into()));
         }
         return Ok(Response { status: 200, headers, body: Body::Bytes(body) });

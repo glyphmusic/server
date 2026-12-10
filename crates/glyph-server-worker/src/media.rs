@@ -344,7 +344,53 @@ pub async fn handle(
     let mut from_r2 = false;
     if let (Some(bucket), Some(k)) = (&audio_bucket, &r2_key) {
         let max_age_ms = u64::from(svc.config.audio_cache_days) * 86_400_000;
-        if let Ok(Some(obj)) = bucket.get(k).execute().await {
+        let is_head = req.method() == worker::Method::Head;
+        // Fast path for Range / HEAD requests: fetch metadata via `head` and read only the requested byte slice from R2.
+        if is_head || range.is_some() {
+            if let Ok(Some(meta)) = bucket.head(k).await {
+                let age_ms = worker::Date::now().as_millis().saturating_sub(meta.uploaded().as_millis());
+                if age_ms <= max_age_ms {
+                    if let Ok(db) = env.d1("GLYPH_DB") {
+                        let key = k.clone();
+                        ctx.wait_until(async move { super::audio_cache::touch(&db, &key).await; });
+                    }
+                    let content_type = meta.http_metadata().content_type.unwrap_or_else(|| "audio/mp4".into());
+                    let total = meta.size();
+                    let headers = Headers::new();
+                    headers.set("content-type", &content_type)?;
+                    headers.set("accept-ranges", "bytes")?;
+                    headers.set("cache-control", "public, max-age=3600")?;
+                    headers.set("x-content-type-options", "nosniff")?;
+                    headers.set("content-security-policy", "default-src 'none'; sandbox")?;
+                    headers.set("referrer-policy", "no-referrer")?;
+                    headers.set("x-glyph-cache", "R2")?;
+                    if is_head {
+                        headers.set("content-length", &total.to_string())?;
+                        return Ok(Response::empty()?.with_status(200).with_headers(headers));
+                    }
+                    if let Some(ref range_hdr) = range {
+                        let Some((start, end)) = media::byte_range(range_hdr, total) else {
+                            let mut out = Response::error("range not satisfiable", 416)?;
+                            out.headers_mut().set("content-range", &format!("bytes */{total}"))?;
+                            return Ok(out);
+                        };
+                        let len = end - start + 1;
+                        if let Ok(Some(obj)) = bucket
+                            .get(k)
+                            .range(worker::Range::OffsetWithLength { offset: start, length: len })
+                            .execute()
+                            .await
+                        {
+                            if let Some(body) = obj.body() {
+                                headers.set("content-range", &format!("bytes {start}-{end}/{total}"))?;
+                                headers.set("content-length", &len.to_string())?;
+                                return Ok(Response::from_stream(body.stream()?)?.with_status(206).with_headers(headers));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Ok(Some(obj)) = bucket.get(k).execute().await {
             // Older than `audio_cache_days`: fetch again (and replace it).
             let age_ms = (worker::Date::now().as_millis()).saturating_sub(obj.uploaded().as_millis());
             if age_ms <= max_age_ms {

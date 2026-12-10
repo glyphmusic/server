@@ -541,12 +541,15 @@ impl AccountStore for D1Store {
 
     async fn mark_device(&self, id: &str, ip_hash: Option<&str>, hw_hash: Option<&str>, app_version: Option<&str>) -> StoreResult<()> {
         let o = |v: Option<&str>| opt(&v.map(str::to_string));
-        self.run(
+        // Fixed-row update (no storage growth): bypass `storage::guarded` and keep per-request auth cache intact.
+        self.stmt(
             "UPDATE devices SET ip_hash = COALESCE(?2, ip_hash), hw_hash = COALESCE(?3, hw_hash), app_version = COALESCE(?4, app_version) WHERE id = ?1",
             &[s(id), o(ip_hash), o(hw_hash), o(app_version)],
-        )
-            .await
-            .map(|_| ())
+        )?
+        .run()
+        .await
+        .map_err(err)
+        .map(|_| ())
     }
 
     async fn account_stats(&self, now: u64) -> StoreResult<Option<AccountStats>> {
@@ -742,7 +745,7 @@ impl AccountStore for D1Store {
             self.stmt(
                 "UPDATE users SET purged_rev = max(purged_rev, coalesce(
                    (SELECT max(rev) FROM sync_items WHERE user_id = ?1 AND deleted = 1 AND updated_at < ?2), 0))
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND EXISTS (SELECT 1 FROM sync_items WHERE user_id = ?1 AND deleted = 1 AND updated_at < ?2)",
                 &[uid.clone(), b.clone()],
             )?,
             self.stmt("DELETE FROM sync_items WHERE user_id = ?1 AND deleted = 1 AND updated_at < ?2", &[uid, b])?,
@@ -1191,8 +1194,17 @@ impl AccountStore for D1Store {
     }
 
     async fn clear_track_unavailable(&self, song_key: &str) -> StoreResult<()> {
-        self.run("DELETE FROM unavailable_tracks WHERE song_key = ?1", &[s(song_key)])
+        // Read-first: 99.9%+ of resolved tracks are not marked unavailable, so avoid a D1 write.
+        let exists: Option<serde_json::Value> = self
+            .first("SELECT 1 AS x FROM unavailable_tracks WHERE song_key = ?1 LIMIT 1", &[s(song_key)])
+            .await?;
+        if exists.is_none() {
+            return Ok(());
+        }
+        self.stmt("DELETE FROM unavailable_tracks WHERE song_key = ?1", &[s(song_key)])?
+            .run()
             .await
+            .map_err(err)
             .map(|_| ())
     }
 

@@ -543,7 +543,7 @@ async fn fetch_artist_top_tracks(svc: &Services, artist: &str, limit: usize) -> 
         return Vec::new();
     }
     // Reuse existing cached artist pages (14-day cache) before making any external call.
-    let page_key = format!("artist:v1:en:{}", plain_words(trimmed));
+    let page_key = format!("artist:v8:en:{}", plain_words(trimmed));
     if let Some(page) = cache::get_json::<ArtistResponse>(&*svc.cache, &page_key).await {
         if !page.top.is_empty() {
             return page.top.into_iter().take(limit).collect();

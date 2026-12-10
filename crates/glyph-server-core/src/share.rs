@@ -855,7 +855,7 @@ mod tests {
         for bad in ["https://evil.example", "glyph:playlist:", "glyph:playlist:<script>"] {
             assert_eq!(clean_code(bad), None, "{bad}");
         }
-        assert_eq!((clean_kind(Some("album")), clean_kind(Some("track")), clean_kind(Some("artist")), clean_kind(Some("x"))), ("album", "track", "artist", "playlist"));
+        assert_eq!((clean_kind(Some("album")), clean_kind(Some("track")), clean_kind(Some("artist")), clean_kind(Some("x"))), ("album".to_string(), "track".to_string(), "artist".to_string(), "playlist".to_string()));
         assert_eq!(clean_color(Some(" #FF8A3D ")).as_deref(), Some("#ff8a3d"));
         for bad in ["ff8a3d", "#fff", "#gg0000", "red\"><script>"] {
             assert_eq!(clean_color(Some(bad)), None, "{bad}");

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.15.6 - 2026-12-10
+
+No database migrations in this release.
+
+### Added
+
+- Playback devices in a browser can connect to the live playback socket with a single-use 30 second ticket (`POST /v1/devices/playback/live/ticket`), since browsers cannot send an `Authorization` header on a WebSocket. Receipts of playback commands are pushed live to the sender.
+- Connected apps are woken over their live socket when an assistant (MCP) request arrives, so they answer immediately instead of waiting for the next pull.
+- Site: own link preview images for the changelog, docs, download, ID, plugins and privacy pages, and a refreshed main preview image.
+
+### Changed
+
+- Jam: requests from members (play, skip, queue and the like) reach a connected host straight over the live socket without a database write; joining, leaving and knocking still go through the database. Hosts that do not support it keep working as before.
+- Resolving a YouTube-only song with a known video id needs no companion or network call, and the promoted-replacement and cache lookups run at the same time, so repeated resolves are faster.
+- Search, lyrics, community charts and demand counters store their cache entries after the answer is sent, and search demand counters and a few other short-lived keys no longer use Workers KV (they used up its free daily writes).
+- Empty search results are kept for five minutes instead of being searched again every time.
+- Cover requests under `/v1/covers/` use the cover rate limit like `/v1/cover/img`.
+- The Worker skips a database write when clearing an "unavailable" mark that does not exist, and the device list update no longer grows storage.
+- yt-dlp pool: the yt-dlp and ffmpeg version checks are kept for a while and refreshed after an update, r-dlp answers are read with a size limit and checked for the right request, and the variant stream cache drops the least recently used entry first.
+
+### Fixed
+
+- Spatial (5.1) search: more candidates are tried, stereo uploads that do not look like a surround mix and stems or "channels only" uploads are skipped, and earlier misses are searched again (new cache keys).
+- Jam and device live sockets: a device that reconnects after its socket closed is announced again, and each device is stored on its own so devices no longer overwrite one another.
+- Playback commands are validated in one place (transfer, volume, seek, queue add, repeat) with the same limits as before.
 ## 0.15.5 - 2026-12-09
 
 ### Added

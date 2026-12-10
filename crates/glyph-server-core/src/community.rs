@@ -234,8 +234,12 @@ pub async fn charts(
         return CommunityChartsResponse::default();
     };
     let since_day = day_bucket(svc.rt.now_ms()).saturating_sub(RECENT_PLAY_WINDOW_DAYS);
-    let liked_rows = acc.store.community_most_liked(limit).await.unwrap_or_default();
-    let played_rows = acc.store.community_most_played(since_day, limit).await.unwrap_or_default();
+    let (liked_rows, played_rows) = futures::join!(
+        acc.store.community_most_liked(limit),
+        acc.store.community_most_played(since_day, limit),
+    );
+    let liked_rows = liked_rows.unwrap_or_default();
+    let played_rows = played_rows.unwrap_or_default();
 
     let mut most_liked: Vec<Track> = liked_rows
         .into_iter()
@@ -246,8 +250,10 @@ pub async fn charts(
         .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
         .collect();
 
-    crate::rating::apply_cached_ratings(svc, &mut most_liked).await;
-    crate::rating::apply_cached_ratings(svc, &mut most_played).await;
+    futures::join!(
+        crate::rating::apply_cached_ratings(svc, &mut most_liked),
+        crate::rating::apply_cached_ratings(svc, &mut most_played),
+    );
 
     let resp = CommunityChartsResponse { most_liked, most_played };
     let ttl = if resp.most_liked.is_empty() && resp.most_played.is_empty() {
@@ -255,7 +261,11 @@ pub async fn charts(
     } else {
         CHARTS_CACHE_TTL_S
     };
-    cache::put_json(&*svc.cache, &cache_key, &resp, ttl).await;
+    let cache = svc.cache.clone();
+    let to_store = resp.clone();
+    svc.rt.defer(Box::pin(async move {
+        cache::put_json(&*cache, &cache_key, &to_store, ttl).await;
+    })).await;
     resp
 }
 

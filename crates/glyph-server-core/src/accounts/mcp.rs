@@ -1096,7 +1096,8 @@ impl Accounts {
                     let _ = self.store.mcp_put(&a.user.id, &online_key, &serde_json::to_string(&rec).unwrap_or_default(), now + ONLINE_TTL).await;
                 }
                 let psync_key = format!("psync:{}", a.device.id);
-                let deadline = now + glyph_protocol::mcp::PULL_WAIT_MS;
+                let wait = if req.query.get("wait").is_some_and(|w| w == "0") { 0 } else { glyph_protocol::mcp::PULL_WAIT_MS };
+                let deadline = now + wait;
                 let mut seen_approvals: Vec<String> = req
                     .query
                     .get("seen")
@@ -1398,6 +1399,10 @@ impl Accounts {
             .mcp_put(user_id, &call_key, &serde_json::to_string(&call).unwrap_or_default(), now + CALL_TTL)
             .await
             .map_err(store_err)?;
+        // Wake connected apps over their live WebSocket so they pull immediately.
+        if let Some(push) = &self.push {
+            push.send(&format!("playback:{user_id}"), jam::To::All, Some(r#"{"t":"mcp_wake"}"#), None).await;
+        }
         let deadline = now + timeout_ms;
         let result_key = format!("result:{call_id}");
         let mut wait_ms = 50u64;

@@ -81,10 +81,11 @@ fn jobs() -> &'static Mutex<HashMap<String, Arc<Job>>> {
 fn cached(key: &str) -> Option<Bytes> {
     let mut cache = variant_cache().lock().unwrap();
     cache.retain(|(_, at, _)| at.elapsed() < std::time::Duration::from_secs(600));
-    cache
-        .iter()
-        .find(|(k, _, _)| k == key)
-        .map(|(_, _, bytes)| bytes.clone())
+    let pos = cache.iter().position(|(k, _, _)| k == key)?;
+    let (k, at, bytes) = cache.remove(pos)?;
+    let out = bytes.clone();
+    cache.push_back((k, at, bytes));
+    Some(out)
 }
 
 pub(super) async fn companion_variant(

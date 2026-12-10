@@ -81,6 +81,8 @@ pub const LIVE_HEADER: &str = "x-glyph-jam-live";
 pub enum To {
     All,
     Host,
+    /// Host sockets that support direct `Live::Op` without D1 mailbox.
+    HostV2,
     /// Everyone but the host.
     Guests,
     /// One member's sockets (handle).
@@ -96,6 +98,12 @@ pub trait JamPush: MaybeSendSync {
     /// their sockets with this code. Failures are dropped: the apps catch up
     /// by asking.
     async fn send(&self, code: &str, to: To, msg: Option<&str>, close: Option<u16>);
+    /// Sends `msg` to `to` and returns `true` when at least one open socket
+    /// received it. Used for direct playback commands so D1 writes can be
+    /// skipped when the target is connected live.
+    async fn send_delivered(&self, _code: &str, _to: To, _msg: &str) -> bool {
+        false
+    }
     /// Account playback rooms (`playback:{user}`) also keep the devices'
     /// states, so reports cost no database writes: stores `report` for
     /// `device` (when given; changes go to the other devices at once) and
@@ -349,9 +357,24 @@ impl Accounts {
         self.jam_put(code, "rev", &format!("{}:{now}", state.rev), meta).await
     }
 
-    /// Queues a request for the host and tells its app.
+    /// Queues a request for the host and tells its app. For live-capable hosts,
+    /// non-membership ops are delivered straight over WebSocket without a D1 write.
     #[allow(clippy::too_many_arguments)]
     async fn jam_op(&self, svc: &Services, code: &str, meta: &Meta, from: &str, op: Op, avatar: Option<String>, now: u64) -> Result<(), ApiErr> {
+        let fast = !matches!(op, Op::Join | Op::Leave | Op::Knock);
+        if fast {
+            if let Some(push) = &self.push {
+                if self.jam_has(code, "live", now).await.unwrap_or(false) && self.jam_push_budget(svc, now).await {
+                    let frame = serde_json::to_string(&Live::Op {
+                        op: OpFrom { from: from.to_string(), op: op.clone(), avatar: avatar.clone() },
+                    })
+                    .unwrap_or_default();
+                    if push.send_delivered(code, To::HostV2, &frame).await {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         // Same-millisecond ops keep their order (per instance); the random
         // part keeps keys of different instances apart.
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -752,7 +775,9 @@ impl Accounts {
                 }
                 self.jam_put(&code, "live", "1", &meta).await?;
                 let role = if host { "host" } else { "guest" };
-                Ok(Response { status: 200, headers: vec![(LIVE_HEADER.into(), format!("{role} {me}"))], body: Body::Bytes(vec![]) })
+                let v2 = req.header(glyph_protocol::jam::LIVE_VERSION_HEADER).is_some_and(|v| v == "2");
+                let live = if v2 { format!("{role} {me} v2") } else { format!("{role} {me}") };
+                Ok(Response { status: 200, headers: vec![(LIVE_HEADER.into(), live)], body: Body::Bytes(vec![]) })
             }
             ("" | "time" | "join" | "leave" | "op" | "ops" | "state" | "now" | "kick" | "admit" | "claim" | "live", _) => Err(method()),
             _ => Err(ApiErr::not_found("unknown endpoint")),

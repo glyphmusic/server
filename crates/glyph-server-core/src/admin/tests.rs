@@ -256,7 +256,7 @@ fn keys_masking_set_validate_and_test() {
     let (s, v, _) = call(&t, req(Method::Put, "/admin/v1/keys", &format!(r#"{{"values":{{"youtube_api_key":"{long}"}}}}"#), tok));
     assert_eq!(s, 200, "{v}");
     let r: SetKeysResponse = serde_json::from_value(v).unwrap();
-    assert_eq!((r.updated, r.warnings.len()), (vec!["youtube_api_key"], 1));
+    assert_eq!((r.updated, r.warnings.len()), (vec!["youtube_api_key".to_string()], 1));
     assert_eq!(t.server.services().config.secrets.youtube_api_key.as_deref(), Some(long));
     let (_, v, text) = call(&t, req(Method::Get, "/admin/v1/keys", "", tok));
     let keys: KeysResponse = serde_json::from_value(v).unwrap();

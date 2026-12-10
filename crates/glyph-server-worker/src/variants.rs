@@ -24,19 +24,18 @@ async fn piece(bucket:&Bucket,key:&str,w:&Window)->Result<Vec<u8>> {
 }
 
 pub async fn cached(ctx:&worker::Context,db:&D1Database,bucket:Bucket,id:&str,quality:AudioVariant,range:Option<&str>,head:bool,days:u32)->Result<Option<Response>> {
-    #[derive(serde::Deserialize)]struct Row{manifest:String,created:u64}
-    let row=db.prepare("SELECT manifest,created FROM audio_variants WHERE track_id=?1 AND quality=?2")
+    #[derive(serde::Deserialize)]struct Row{manifest:String,created:u64,ready_parts:usize}
+    let row=db.prepare(
+        "SELECT v.manifest, v.created,
+                (SELECT COUNT(*) FROM audio_cache WHERE state='ready' AND key IN (SELECT json_extract(value,'$.key') FROM json_each(v.manifest,'$.parts'))) AS ready_parts
+         FROM audio_variants v WHERE v.track_id=?1 AND v.quality=?2"
+    )
         .bind(&[s(id),s(quality.name())])?.first::<Row>(None).await?;
     let Some(row)=row else{return Ok(None)};
     if worker::Date::now().as_millis().saturating_sub(row.created)>u64::from(days)*86_400_000 {return Ok(None);}
     let Ok(manifest)=serde_json::from_str::<Manifest>(&row.manifest) else{return Ok(None)};
-    if !manifest.valid(id,quality){return Ok(None);}
-    let keys:Vec<_>=manifest.parts.iter().map(|p|p.key.clone()).collect();
-    let keys_json=serde_json::to_string(&keys)?;
-    #[derive(serde::Deserialize)]struct Count{count:usize}
-    let count=db.prepare("SELECT COUNT(*) AS count FROM audio_cache WHERE state='ready' AND key IN(SELECT value FROM json_each(?1))")
-        .bind(&[s(&keys_json)])?.first::<Count>(None).await?;
-    if count.map(|v|v.count)!=Some(keys.len()){return Ok(None);}
+    if !manifest.valid(id,quality) || row.ready_parts!=manifest.parts.len() {return Ok(None);}
+    let keys_json=serde_json::to_string(&manifest.parts.iter().map(|p|&p.key).collect::<Vec<_>>())?;
     let (start,end,partial)=if let Some(range)=range {
         let Some((a,b))=byte_range(range,manifest.total) else{
             let mut r=Response::error("range not satisfiable",416)?;

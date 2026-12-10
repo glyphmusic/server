@@ -986,7 +986,7 @@ mod tests {
         );
         let a = block_on(lookup_artist(&h.svc, "NTLXSQ?", true)).unwrap().unwrap();
         assert_eq!(a.photo.as_deref(), Some("https://yt3.ggpht.com/real=s900-c"));
-        assert_eq!(a.banner.as_deref(), Some("https://yt3.googleusercontent.com/banner=w2560"));
+        assert_eq!(a.banner.as_deref(), Some("https://yt3.ggpht.com/banner=w2560"));
 
         let h2 = harness(Default::default());
         h2.http.on(

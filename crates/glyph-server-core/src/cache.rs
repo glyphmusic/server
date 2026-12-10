@@ -57,8 +57,7 @@ impl Cache for TieredCache {
         Some(v)
     }
     async fn put(&self, key: &str, value: Vec<u8>, ttl_s: u64) {
-        self.l1.put(key, value.clone(), ttl_s).await;
-        self.l2.put(key, value, ttl_s).await;
+        futures::join!(self.l1.put(key, value.clone(), ttl_s), self.l2.put(key, value, ttl_s));
     }
 }
 
@@ -73,14 +72,27 @@ pub struct MinTtlCache {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl Cache for MinTtlCache {
     async fn get(&self, key: &str) -> Option<Vec<u8>> {
-        // Short-lived keys (search<=55m, skip=10m, token<=58m) are never stored
-        // when min_ttl_s >= 3600; skip the L2 roundtrip on L1 misses.
-        if self.min_ttl_s >= HOUR && (key.starts_with("search:") || key.starts_with("skip:") || key.starts_with("token:")) {
+        // Short-lived and ephemeral keys are never stored in KV when min_ttl_s >= 3600;
+        // skip the L2 KV roundtrip on L1 misses.
+        if self.min_ttl_s >= HOUR
+            && (key.starts_with("search:")
+                || key.starts_with("skip:")
+                || key.starts_with("token:")
+                || key.starts_with("demand:")
+                || key.starts_with("picks:q:")
+                || key.starts_with("community:charts:v1:")
+                || key.starts_with("import-page-v2:")
+                || key.starts_with("sc-import-"))
+        {
             return None;
         }
         self.inner.get(key).await
     }
     async fn put(&self, key: &str, value: Vec<u8>, ttl_s: u64) {
+        // Ephemeral demand counters must stay out of Workers KV (1,000 writes/day free tier).
+        if self.min_ttl_s >= HOUR && key.starts_with("demand:") {
+            return;
+        }
         if ttl_s >= self.min_ttl_s {
             self.inner.put(key, value, ttl_s).await;
         }
