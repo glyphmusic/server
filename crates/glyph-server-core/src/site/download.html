@@ -113,7 +113,7 @@
     <p><strong>Stable</strong> gets tested versions. <strong>Latest</strong> gets every new version first and can have more bugs. You can switch later in the app under Settings &gt; About &gt; Channel.</p>
     <p>Windows: run the setup to install Glyph Music. New versions update the same installation and keep your library and settings. For the portable ZIP, unzip it and run <code>glyph.exe</code>.</p>
     <p>macOS: open the <code>.dmg</code> and drag Glyph to Applications. Linux: make the <code>.AppImage</code> executable and run it, or install the <code>.deb</code> / <code>.rpm</code>. The <code>.tar.gz</code> works on both: unpack it and run <code>glyph</code>.</p>
-    <p>Android and Wear OS (preview): open the <code>.apk</code> on your device and allow installing it. To update, install the new APK over the old one.</p>
+    <p>Android and Wear OS (preview): open the <code>.apk</code> on your device and allow installing it. To update, install the new APK over the old one. Xiaomi phones with a rear display: take the HyperOS APK instead of the normal Android one. If you picked the wrong one, the app tells you and offers the other download.</p>
     <p>iPhone &amp; iPad: open the <a href="<!--WEB_HREF-->?install=1" style="text-decoration:underline;text-underline-offset:2px">Web App</a> in Safari, tap <strong>Share</strong>, then choose <strong>Add to Home Screen</strong>. Glyph installs as a full-screen app and syncs with your Glyph ID.</p>
     <p>Each release has a <code>SHA256SUMS.txt</code> to check the download. The desktop app updates itself from the same releases.</p>
   </div>
@@ -163,6 +163,7 @@
         { os: "linux", name: "Linux", sub: "x64", fmts: [["AppImage", /-linux-x64\.AppImage$/], ["deb", /-linux-x64\.deb$/], ["rpm", /-linux-x64\.rpm$/], ["tar.gz", /-x86_64-unknown-linux-gnu\.tar\.gz$/]] },
         { os: "linux-arm", name: "Linux", sub: "arm64", fmts: [["AppImage", /-linux-arm64\.AppImage$/], ["deb", /-linux-arm64\.deb$/], ["rpm", /-linux-arm64\.rpm$/], ["tar.gz", /-aarch64-unknown-linux-gnu\.tar\.gz$/]] },
         { os: "android", name: "Android", sub: "Preview", fmts: [["apk", /-android\.apk$/]] },
+        { os: "android-hyperos", name: "Android (Xiaomi HyperOS)", sub: "Xiaomi phones with a rear display", fmts: [["apk", /-android-hyperos\.apk$/]] },
         { os: "wearos", name: "Wear OS", sub: "Preview", fmts: [["apk", /-wearos\.apk$/]] },
         { os: "ios", target: "pwa", name: "iPhone & iPad", sub: "Web App · Add to Home Screen", href: WEB_HREF + "?install=1", cta: "Open Web App" },
       ],
