@@ -197,6 +197,17 @@
   const ua = navigator.userAgent;
   const isIos = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const mine = isIos ? "ios" : /Android/.test(ua) ? "android" : /Windows/.test(ua) ? "windows" : /Mac OS X|Macintosh/.test(ua) ? "macos" : /Linux|X11/.test(ua) && !/Android/.test(ua) ? (/aarch64|arm64/i.test(ua) ? "linux-arm" : "linux") : "";
+  // glyph.my/download#<platform> puts that download first (for sharing a
+  // direct link, e.g. #hyperos and #android-hyperos for Xiaomi rear-screen
+  // phones, #windows, #macos, #linux, #wearos, #ios).
+  const HASH_ALIASES = { hyperos: "android-hyperos", xiaomi: "android-hyperos", wear: "wearos", watch: "wearos", iphone: "ios", ipad: "ios", mac: "macos" };
+  const ALL_OS = new Set([...APPS.music.plats, ...APPS.browser.plats].map(p => p.os));
+  const pickedFromHash = () => {
+    let h = "";
+    try { h = decodeURIComponent(location.hash.replace(/^#/, "")).trim().toLowerCase(); } catch (_) {}
+    return ALL_OS.has(h) ? h : HASH_ALIASES[h] || "";
+  };
+  let picked = pickedFromHash() || mine;
   const $ = id => document.getElementById(id);
   const mb = n => (n / 1048576).toFixed(1) + " MB";
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
@@ -367,7 +378,7 @@
     btn.removeAttribute("download");
     btn.innerHTML = DL_ICON;
     old.replaceWith(btn);
-    const main = info.plats.find(p => p.os === mine);
+    const main = info.plats.find(p => p.os === picked) || info.plats.find(p => p.os === mine);
     const mf = main && !main.href ? filesOf(list[ch], main)[0] : null;
     const ma = mf && mf.a;
     if (main && main.href) {
@@ -411,6 +422,7 @@
     syncUrl();
     render(appId, ch);
   }));
+  window.addEventListener("hashchange", () => { picked = pickedFromHash() || mine; render(appId, ch); });
   render(appId, ch);
 })();
 </script>
