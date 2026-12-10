@@ -18,6 +18,9 @@ impl Accounts {
         if collab::owns(path) {
             return self.collab_route(svc, req, path).await;
         }
+        if supporter::owns(path) {
+            return self.supporter_route(svc, req, path).await;
+        }
         let m = req.method;
         if m == Method::Options {
             return Ok(Response { status: 204, headers: vec![("allow".into(), "GET, POST, PUT, PATCH, DELETE, OPTIONS".into())], body: Body::Bytes(vec![]) });

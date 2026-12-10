@@ -112,6 +112,28 @@ impl Secrets {
     }
 }
 
+/// Buy Me a Coffee webhook + Resend email config. Never prints secrets in Debug.
+#[derive(Clone, Default)]
+pub struct SupporterConfig {
+    /// Buy Me a Coffee webhook signing secret (`BMC_WEBHOOK_SECRET`).
+    pub bmc_webhook_secret: Option<String>,
+    /// Resend API key for sending claim-code emails (`RESEND_API_KEY`).
+    pub resend_api_key: Option<String>,
+    /// Sender address for claim-code emails (`RESEND_FROM`, default `Glyph <noreply@glyph.my>`).
+    pub resend_from: Option<String>,
+}
+
+impl std::fmt::Debug for SupporterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = |o: &Option<String>| if o.is_some() { "<set>" } else { "<unset>" };
+        f.debug_struct("SupporterConfig")
+            .field("bmc_webhook_secret", &set(&self.bmc_webhook_secret))
+            .field("resend_api_key", &set(&self.resend_api_key))
+            .field("resend_from", &self.resend_from)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// SHA-256 of the optional self-hosted server bearer (never an account token).
@@ -176,6 +198,8 @@ pub struct Config {
     pub stable_app_version: Option<String>,
     /// App release the Latest update channel offers (`None` = newest).
     pub latest_app_version: Option<String>,
+    /// Buy Me a Coffee webhook and Resend email settings for supporter codes.
+    pub supporter: SupporterConfig,
 }
 
 impl Config {
@@ -210,6 +234,7 @@ impl Config {
             min_app_version: None,
             stable_app_version: None,
             latest_app_version: None,
+            supporter: SupporterConfig::default(),
         }
     }
 

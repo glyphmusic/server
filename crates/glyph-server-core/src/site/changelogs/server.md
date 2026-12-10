@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.15.7 - 2026-12-10
+
+No database migrations in this release.
+
+### Added
+
+- Supporter rewards: Buy Me a Coffee webhook (`POST /v1/webhooks/bmc`) with HMAC-SHA256 verification, Resend one-time code delivery (without storing donor emails), automatic refund/cancel/pause revocation, and single-use code redemption (`POST /v1/account/redeem`).
+- Profiles now expose `supporter_tier` (`1` to `4`) based on cumulative redeemed donations and memberships.
+- Hosting transparency: public `GET /v1/supporters/stats` endpoint, admin ledger and monthly goal endpoints (`GET /admin/v1/supporters`, `PUT /admin/v1/supporters/goal`), and a live "Keep Glyph running." hosting-cost card on glyph.my.
+- Site: added Buy Me a Coffee links and `/donate` redirect.
+
+### Changed
+
+- Taste engine: improved recommendation scoring and candidate diversity.
+
 ## 0.15.6 - 2026-12-10
 
 No database migrations in this release.

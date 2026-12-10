@@ -416,7 +416,7 @@ fn panel_page_with_links(
     for (key, label, path) in PAGES.iter().filter(|p| shown(p.0)) {
         menu += &format!(r#"<a class="pg" href="{}"{}><span class="nm">{label}</span></a>"#, href(key, *path), current(key));
     }
-    menu += r#"<a class="pg" href="https://github.com/glyphmusic/apps"><span class="nm">GitHub</span></a></div>"#;
+    menu += r#"<a class="pg" href="https://github.com/glyphmusic/apps"><span class="nm">GitHub</span></a><a class="pg" href="https://buymeacoffee.com/glyphmusic" rel="noopener"><span class="nm">Buy Me a Coffee</span></a></div>"#;
     apply_service_domain(&filter_browser(html))
         .replace("/*PANEL*/", PANEL_CSS)
         .replace("/*MENU*/", MENU_JS)

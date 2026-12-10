@@ -472,6 +472,36 @@ body {
 .foot-card .flinks a { color: rgba(255, 255, 255, .56); transition: color .14s; }
 .foot-card .flinks a:hover { color: #fff; }
 
+.sup-sec { padding: 0 0 72px; scroll-margin-top: 76px; }
+.sup-card {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 28px 36px;
+  align-items: center;
+  padding: 28px 30px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, .04);
+}
+.sup-card h3 { margin: 0 0 8px; font-size: 20px; font-weight: 600; letter-spacing: -.02em; color: #fff; }
+.sup-card p { margin: 0; font-size: 13.5px; line-height: 1.55; color: rgba(255, 255, 255, .62); }
+.sup-meter { display: flex; flex-direction: column; gap: 10px; }
+.sup-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; }
+.sup-row strong { color: #fff; font-weight: 600; }
+.sup-row span { color: rgba(255, 255, 255, .58); font-variant-numeric: tabular-nums; }
+.sup-track { width: 100%; height: 8px; border-radius: 999px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+.sup-fill { height: 100%; width: 0%; border-radius: 999px; background: var(--pink); transition: width .4s ease-out; }
+.sup-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 4px; }
+.sup-sub { font-size: 12px; color: rgba(255, 255, 255, .48); font-variant-numeric: tabular-nums; }
+.sup-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 36px; padding: 0 14px; border-radius: 8px;
+  background: var(--pink); color: #09090b; font-size: 13px; font-weight: 600;
+  text-decoration: none;
+  transition: opacity .14s;
+}
+.sup-btn:hover { opacity: .88; }
+@media (max-width: 760px) { .sup-card { grid-template-columns: 1fr; padding: 22px 20px; } }
+
 .lightbox { position: fixed; inset: 0; z-index: 70; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 3vh 3vw; background: rgba(0, 0, 0, .92); cursor: zoom-out; opacity: 0; transition: opacity .18s; }
 .lightbox.open { opacity: 1; }
 .lightbox img { max-width: 100%; max-height: calc(100% - 36px); width: auto; height: auto; border-radius: 10px; }
@@ -775,6 +805,26 @@ body {
       </div>
     </div>
   </section>
+
+  <section class="sup-sec" id="support">
+    <div class="sup-card">
+      <div>
+        <h3>Keep Glyph running.</h3>
+        <p>Glyph is free, open source and ad-free. Donations help cover monthly hosting, domains and infrastructure. Supporters receive a one-time code by email for a tiered crown and profile badge in the app.</p>
+      </div>
+      <div class="sup-meter">
+        <div class="sup-row">
+          <strong>Monthly hosting</strong>
+          <span id="sup-mrr">&euro;0 / &euro;25 / mo (0%)</span>
+        </div>
+        <div class="sup-track"><div class="sup-fill" id="sup-fill"></div></div>
+        <div class="sup-foot">
+          <span class="sup-sub" id="sup-total">&euro;0 total received</span>
+          <a class="sup-btn" href="https://buymeacoffee.com/glyphmusic" rel="noopener">Support Glyph</a>
+        </div>
+      </div>
+    </div>
+  </section>
 </div>
 
 <div class="bottom-band">
@@ -803,6 +853,7 @@ body {
         <a href="/privacy">Privacy</a>
         <a href="https://github.com/glyphmusic/apps">GitHub</a>
         <a href="https://x.com/glyph_my" rel="me noopener">X</a>
+        <a href="https://buymeacoffee.com/glyphmusic" rel="noopener">Buy Me a Coffee</a>
       </div>
     </footer>
   </div>
@@ -1072,6 +1123,24 @@ body {
       }
     }
   }
+})();
+// Load live hosting-cost coverage from /v1/supporters/stats.
+(() => {
+  fetch("/v1/supporters/stats").then(r => r.ok ? r.json() : null).then(d => {
+    if (!d) return;
+    const fmt = c => "\u20ac" + (c % 100 === 0 ? String(c / 100) : (c / 100).toFixed(2));
+    const mrrEl = document.getElementById("sup-mrr");
+    const fillEl = document.getElementById("sup-fill");
+    const totEl = document.getElementById("sup-total");
+    const pct = Math.max(0, Math.min(100, Number(d.covered_pct) || 0));
+    if (mrrEl) mrrEl.textContent = fmt(d.mrr_cents || 0) + " / " + fmt(d.monthly_goal_cents || 2500) + " / mo (" + pct + "%)";
+    if (fillEl) fillEl.style.width = pct + "%";
+    if (totEl) {
+      let s = fmt(d.total_cents || 0) + " total received";
+      if (d.active_members > 0) s += " \u00b7 " + d.active_members + " monthly";
+      totEl.textContent = s;
+    }
+  }).catch(() => {});
 })();
 </script>
 </body>

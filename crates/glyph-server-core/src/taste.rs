@@ -2574,8 +2574,8 @@ const THEME_POOL_TTL_S: u64 = 12 * HOUR;
 const THEME_POOL_MISS_TTL_S: u64 = HOUR;
 /// A user's personal theme mix stays this long (and only the same day).
 const THEME_MIX_TTL_S: u64 = 6 * HOUR;
-const THEME_POOL_MAX: usize = 80;
-const THEME_TAGGED_ARTISTS: usize = 80;
+const THEME_POOL_MAX: usize = 120;
+const THEME_TAGGED_ARTISTS: usize = 100;
 
 /// The cached songs of one theme, with the genres of their artists.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2596,7 +2596,43 @@ struct DzPlaylistEntry {
     #[serde(default, deserialize_with = "crate::providers::de_u64_lenient")]
     id: Option<u64>,
     #[serde(default)]
+    title: String,
+    #[serde(default)]
     nb_tracks: Option<u32>,
+    #[serde(default)]
+    user: Option<DzPlaylistUser>,
+}
+#[derive(Deserialize)]
+struct DzPlaylistUser {
+    #[serde(default)]
+    name: String,
+}
+
+/// Official Deezer mood radio for a canonical mood (`/radio/{id}/tracks`).
+fn deezer_mood_radio_id(mood: &str) -> Option<u64> {
+    Some(match mood.to_ascii_lowercase().as_str() {
+        "chill" => 37675,
+        "melancholic" => 39051,
+        "energetic" => 36901,
+        "warm" => 39031,
+        "upbeat" => 37665,
+        _ => return None,
+    })
+}
+
+fn is_low_energy_theme(theme: &MixTheme) -> bool {
+    !theme.moods.is_empty()
+        && theme.moods.iter().map(|m| mood_energy_valence(m).0).sum::<f32>() / theme.moods.len() as f32 <= 0.35
+}
+
+fn title_contradicts_theme(theme: &MixTheme, title: &str) -> bool {
+    if !is_low_energy_theme(theme) {
+        return false;
+    }
+    let tl = title.to_ascii_lowercase();
+    ["electro", "hardstyle", "sped up", "nightcore", "montagem", "phonk", "club mix", "remix"]
+        .iter()
+        .any(|w| tl.contains(w))
 }
 
 /// Deezer's genre chart for a canonical genre (`/chart/{id}/tracks`).
@@ -2630,16 +2666,56 @@ fn deezer_genre_id(genre: &str) -> Option<u64> {
 /// for a mood theme, its moods) are not known.
 fn tags_fit_theme(theme: &MixTheme, tags: Option<&ArtistTags>) -> Option<bool> {
     let at = tags?;
+    if at.genres.is_empty() && at.moods.is_empty() {
+        return None;
+    }
     if !theme.genres.is_empty() {
         if at.genres.is_empty() {
             return None;
         }
-        return Some(theme.genres.iter().any(|q| at.genres.iter().any(|g| genre_similarity(q, g) >= 0.65)));
+        let g = theme
+            .genres
+            .iter()
+            .flat_map(|q| at.genres.iter().map(move |g| genre_similarity(q, g)))
+            .fold(0.0f32, f32::max);
+        if g < 0.65 {
+            return Some(false);
+        }
     }
-    if !theme.moods.is_empty() && !at.moods.is_empty() {
-        return Some(theme.moods.iter().any(|q| at.moods.iter().any(|m| mood_similarity(q, m) >= 0.7)));
+    if !theme.moods.is_empty() {
+        let mut all_moods: Vec<&str> = at.moods.iter().map(String::as_str).collect();
+        for g in &at.genres {
+            for &gm in genre_default_moods(g) {
+                if !all_moods.iter().any(|x| x.eq_ignore_ascii_case(gm)) {
+                    all_moods.push(gm);
+                }
+            }
+        }
+        if all_moods.is_empty() {
+            return if theme.genres.is_empty() { None } else { Some(true) };
+        }
+        let m = theme
+            .moods
+            .iter()
+            .flat_map(|q| all_moods.iter().map(move |md| mood_similarity(q, md)))
+            .fold(0.0f32, f32::max);
+        let target_e = theme.moods.iter().map(|q| mood_energy_valence(q).0).sum::<f32>()
+            / theme.moods.len() as f32;
+        let avg_e = all_moods.iter().map(|md| mood_energy_valence(md).0).sum::<f32>()
+            / all_moods.len() as f32;
+        let has_intense = all_moods.iter().any(|md| mood_energy_valence(md).0 >= 0.90);
+        let has_energetic = all_moods.iter().any(|md| mood_energy_valence(md).0 >= 0.75);
+        if target_e <= 0.35 && (has_intense || (has_energetic && m < 0.99) || avg_e > target_e + 0.30) {
+            return Some(false);
+        }
+        if target_e >= 0.75 && avg_e < target_e - 0.32 {
+            return Some(false);
+        }
+        if theme.genres.is_empty() {
+            return Some(m >= 0.78);
+        }
     }
-    None
+    Some(true)
 }
 
 /// Songs for `theme`, the same for every user: the top playlist named like
@@ -2649,7 +2725,7 @@ fn tags_fit_theme(theme: &MixTheme, tags: Option<&ArtistTags>) -> Option<bool> {
 /// artist is known to fit. Cached for everyone, so only the first search for
 /// a theme asks Deezer.
 async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
-    let key = format!("tastetheme:v2:{}", theme.key());
+    let key = format!("tastetheme:v3:{}", theme.key());
     if let Some(hit) = cache::get_json::<ThemePool>(&*svc.cache, &key).await {
         return hit;
     }
@@ -2665,16 +2741,55 @@ async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
         }
     };
 
-    // 1. The best playlist named like the theme ("Chill", "90s Hip-Hop").
+    // 1. Curated playlists named like the theme ("Chill", "90s Hip-Hop"),
+    //    strongly preferring Deezer editorial playlists over random user lists.
     let name = theme.name();
     if !name.is_empty() {
-        let url = build_url("https://api.deezer.com/search/playlist", &[("q", name.as_str()), ("limit", "5")]);
+        let url = build_url("https://api.deezer.com/search/playlist", &[("q", name.as_str()), ("limit", "25")]);
         let hits = with_timeout(&*svc.rt, timeout, fetch_json::<DzPlaylistSearchResp>(svc, HttpRequest::get(url)))
             .await
             .and_then(Result::ok);
-        let pick = hits.and_then(|r| r.data.into_iter().find(|p| p.nb_tracks.unwrap_or(0) >= 15).and_then(|p| p.id));
-        if let Some(id) = pick {
-            let url = build_url(&format!("https://api.deezer.com/playlist/{id}/tracks"), &[("limit", "60")]);
+        let name_l = name.to_ascii_lowercase();
+        let want_xmas = ["christmas", "weihnacht", "xmas", "noel"].iter().any(|w| name_l.contains(w));
+        let low_e = is_low_energy_theme(theme);
+        let mut ranked: Vec<(i32, u64)> = hits
+            .map(|r| {
+                r.data
+                    .into_iter()
+                    .filter_map(|p| {
+                        let id = p.id?;
+                        let n = p.nb_tracks.unwrap_or(0);
+                        if n < 15 {
+                            return None;
+                        }
+                        let tl = p.title.to_ascii_lowercase();
+                        if !want_xmas && ["christmas", "weihnacht", "xmas", "noel"].iter().any(|w| tl.contains(w)) {
+                            return None;
+                        }
+                        let uname = p.user.map(|u| u.name.to_ascii_lowercase()).unwrap_or_default();
+                        let editorial = uname.contains("deezer");
+                        let mut score = if editorial { 100 } else { 0 };
+                        if n >= 30 && n <= 300 {
+                            score += 15;
+                        }
+                        if low_e && (uname.contains("edm") || uname.contains("dance") || tl.contains("party") || tl.contains("club") || tl.contains("house")) {
+                            score -= 40;
+                        }
+                        Some((score, id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        let has_editorial = ranked.first().is_some_and(|(s, _)| *s >= 50);
+        let picks: Vec<u64> = ranked
+            .into_iter()
+            .filter(|(s, _)| !has_editorial || *s >= 50)
+            .map(|(_, id)| id)
+            .take(2)
+            .collect();
+        for id in picks {
+            let url = build_url(&format!("https://api.deezer.com/playlist/{id}/tracks"), &[("limit", "40")]);
             let list: Vec<Track> = with_timeout(&*svc.rt, timeout, fetch_json::<DzTopTracksResp>(svc, HttpRequest::get(url)))
                 .await
                 .and_then(Result::ok)
@@ -2684,13 +2799,44 @@ async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
         }
     }
 
-    // 2. Starter artists of the genre (their top songs are cached for a week).
-    let starters: Vec<&str> = STARTER_ARTISTS
-        .iter()
-        .filter(|(_, g)| theme.genres.iter().any(|q| genre_similarity(q, g) >= 0.8))
-        .map(|(a, _)| *a)
-        .take(2)
-        .collect();
+    // 1b. Official Deezer mood radio for mood-only themes (e.g. Chill Out, Workout).
+    if theme.genres.is_empty() {
+        if let Some(radio_id) = theme.moods.iter().find_map(|m| deezer_mood_radio_id(m)) {
+            let url = build_url(&format!("https://api.deezer.com/radio/{radio_id}/tracks"), &[("limit", "25")]);
+            let list: Vec<Track> = with_timeout(&*svc.rt, timeout, fetch_json::<DzTopTracksResp>(svc, HttpRequest::get(url)))
+                .await
+                .and_then(Result::ok)
+                .map(|r| r.data.into_iter().map(|t| deezer::to_candidate(t).track).collect())
+                .unwrap_or_default();
+            add(list, false, &mut found);
+        }
+    }
+
+    // 2. Starter artists of the genre or mood (their top songs are cached for a week).
+    let starters: Vec<&str> = if !theme.genres.is_empty() {
+        STARTER_ARTISTS
+            .iter()
+            .filter(|(_, g)| theme.genres.iter().any(|q| genre_similarity(q, g) >= 0.8))
+            .map(|(a, _)| *a)
+            .take(2)
+            .collect()
+    } else if !theme.moods.is_empty() {
+        STARTER_ARTISTS
+            .iter()
+            .filter(|(_, g)| {
+                let at = ArtistTags {
+                    genres: vec![(*g).to_string()],
+                    moods: genre_default_moods(g).iter().map(|m| (*m).to_string()).collect(),
+                    ..Default::default()
+                };
+                tags_fit_theme(theme, Some(&at)) == Some(true)
+            })
+            .map(|(a, _)| *a)
+            .take(3)
+            .collect()
+    } else {
+        Vec::new()
+    };
     for a in starters {
         let top = fetch_artist_top_tracks(svc, a, 8).await;
         add(top, false, &mut found);
@@ -2726,6 +2872,9 @@ async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
     let tracks: Vec<Track> = found
         .into_iter()
         .filter(|(t, chart)| {
+            if title_contradicts_theme(theme, &t.title) {
+                return false;
+            }
             let fit = tags_fit_theme(theme, by_artist.get(&canonical_artist_key(&primary_artist_display(&t.artist))).copied());
             if *chart { fit == Some(true) } else { fit != Some(false) }
         })
@@ -2739,8 +2888,76 @@ async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
     pool
 }
 
-/// The user's personal mix of `pool`, ranked by the taste in `taste`.
-fn personal_theme_mix(pool: &ThemePool, theme: &MixTheme, taste: &TasteRecommendRequest, hide_explicit: bool) -> Option<DailyMix> {
+/// Fetches top tracks for up to 3 of the user's positive artists (and 2 of
+/// their similar artists) whose tags fit `theme`, so the personal mix reflects
+/// the user's actual taste instead of only generic editorial tracks.
+async fn taste_theme_tracks(svc: &Services, theme: &MixTheme, taste: &TasteRecommendRequest) -> (Vec<Track>, Vec<ArtistTags>) {
+    let mut seed_names: Vec<String> = Vec::new();
+    let mut seed_seen: HashSet<String> = HashSet::new();
+    for sig in taste.positive_artists.iter().take(18) {
+        if !sig.weight.is_finite() || sig.weight < 0.25 {
+            continue;
+        }
+        let a = primary_artist_display(&sig.artist);
+        let k = canonical_artist_key(&a);
+        if !k.is_empty() && seed_seen.insert(k) {
+            seed_names.push(a);
+        }
+    }
+    let tagged = futures::future::join_all(seed_names.iter().map(|a| cached_or_builtin_tags(svc, a))).await;
+    let mut fitting_artists: Vec<String> = Vec::new();
+    let mut similar_candidates: Vec<String> = Vec::new();
+    let mut extra_tags: Vec<ArtistTags> = Vec::new();
+    for (name, at_opt) in seed_names.into_iter().zip(tagged) {
+        if let Some(at) = at_opt {
+            if tags_fit_theme(theme, Some(&at)) == Some(true) {
+                if fitting_artists.len() < 3 {
+                    fitting_artists.push(name);
+                }
+                for sim in &at.similar {
+                    let sk = canonical_artist_key(sim);
+                    if !sk.is_empty() && seed_seen.insert(sk) {
+                        similar_candidates.push(sim.clone());
+                    }
+                }
+                extra_tags.push(at);
+            }
+        }
+    }
+    let sim_tagged = futures::future::join_all(similar_candidates.iter().take(6).map(|a| cached_or_builtin_tags(svc, a))).await;
+    for (name, at_opt) in similar_candidates.into_iter().take(6).zip(sim_tagged) {
+        if let Some(at) = at_opt {
+            if tags_fit_theme(theme, Some(&at)) == Some(true) {
+                fitting_artists.push(name);
+                extra_tags.push(at);
+                if fitting_artists.len() >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+    let top_lists = futures::future::join_all(fitting_artists.iter().map(|a| fetch_artist_top_tracks(svc, a, 5))).await;
+    let mut out: Vec<Track> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for list in top_lists {
+        for t in list {
+            if !title_contradicts_theme(theme, &t.title) && seen.insert(canonical_song_key(&t.title, &t.artist)) {
+                out.push(t);
+            }
+        }
+    }
+    (out, extra_tags)
+}
+
+/// The user's personal mix of `pool` + taste-matched `extra`, ranked by `taste`.
+fn personal_theme_mix(
+    pool: &ThemePool,
+    extra_tracks: &[Track],
+    extra_tags: &[ArtistTags],
+    theme: &MixTheme,
+    taste: &TasteRecommendRequest,
+    hide_explicit: bool,
+) -> Option<DailyMix> {
     let mut artist_aff: HashMap<String, f32> = HashMap::new();
     for sig in taste.positive_artists.iter().take(MAX_POSITIVE_SIGNALS) {
         let k = canonical_artist_key(&sig.artist);
@@ -2750,33 +2967,41 @@ fn personal_theme_mix(pool: &ThemePool, theme: &MixTheme, taste: &TasteRecommend
     }
     let negative: HashSet<String> = taste.negative_artists.iter().take(MAX_NEGATIVE_SIGNALS).map(|a| canonical_artist_key(a)).collect();
     let disliked: HashSet<&String> = taste.disliked_track_keys.iter().collect();
+    let known: HashSet<&String> = taste.known_track_keys.iter().collect();
     let user_genres: HashMap<String, f32> =
         taste.genre_scores.iter().filter(|s| s.score.is_finite()).map(|s| (s.tag.clone(), s.score.clamp(-1.0, 1.0))).collect();
     let user_moods: HashMap<String, f32> =
         taste.mood_scores.iter().filter(|s| s.score.is_finite()).map(|s| (s.tag.clone(), s.score.clamp(-1.0, 1.0))).collect();
-    let tags: HashMap<String, &ArtistTags> = pool.artist_tags.iter().map(|t| (canonical_artist_key(&t.artist), t)).collect();
+    let mut tags: HashMap<String, &ArtistTags> = pool.artist_tags.iter().map(|t| (canonical_artist_key(&t.artist), t)).collect();
+    for t in extra_tags {
+        tags.entry(canonical_artist_key(&t.artist)).or_insert(t);
+    }
     let key = theme.key();
 
     let mut scored: Vec<(Track, f32)> = Vec::new();
-    for t in &pool.tracks {
+    let mut seen: HashSet<String> = HashSet::new();
+    for (t, is_taste_extra) in extra_tracks.iter().map(|t| (t, true)).chain(pool.tracks.iter().map(|t| (t, false))) {
         if hide_explicit && t.maybe_explicit() {
             continue;
         }
         let ak = canonical_artist_key(&primary_artist_display(&t.artist));
-        if ak.is_empty() || negative.contains(&ak) || disliked.contains(&canonical_song_key(&t.title, &t.artist)) {
+        let sk = canonical_song_key(&t.title, &t.artist);
+        if ak.is_empty() || negative.contains(&ak) || disliked.contains(&sk) || !seen.insert(sk.clone()) {
             continue;
         }
         let tag_aff = tags
             .get(&ak)
             .map(|at| soft_tag_vector_affinity(&at.genres, &at.moods, &user_genres, &user_moods))
             .unwrap_or(0.0);
-        let s = artist_aff.get(&ak).copied().unwrap_or(0.0) * 1.2 + tag_aff * 0.8 + daily_jitter(&taste.date_key, &key, &t.id);
+        let known_pen = if known.contains(&sk) { -0.45 } else { 0.0 };
+        let taste_boost = if is_taste_extra { 0.25 } else { 0.0 };
+        let s = artist_aff.get(&ak).copied().unwrap_or(0.0) * 1.1 + tag_aff * 0.8 + taste_boost + known_pen + daily_jitter(&taste.date_key, &key, &t.id);
         if s.is_finite() && s > -0.3 {
             scored.push((t.clone(), s));
         }
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
-    let tracks = spread_mix_artists(scored.into_iter().map(|(t, _)| t).collect(), 3, 25);
+    let tracks = spread_mix_artists(scored.into_iter().map(|(t, _)| t).collect(), 2, 25);
     if tracks.len() < 5 {
         return None;
     }
@@ -2809,7 +3034,7 @@ pub async fn theme(svc: &Services, voter: Option<&str>, req: TasteThemeRequest) 
     let mix = match (&req.taste, voter) {
         (Some(taste), Some(v)) => {
             let mix_key = format!(
-                "tastetheme:mix:v2:{}:{}:{}:{}",
+                "tastetheme:mix:v3:{}:{}:{}:{}",
                 voter_hash(v),
                 theme.key(),
                 plain_words(&taste.date_key),
@@ -2818,13 +3043,17 @@ pub async fn theme(svc: &Services, voter: Option<&str>, req: TasteThemeRequest) 
             match cache::get_json::<Option<DailyMix>>(&*svc.cache, &mix_key).await {
                 Some(hit) => hit,
                 None => {
-                    let m = personal_theme_mix(&pool, &theme, taste, req.hide_explicit);
+                    let (extra_tracks, extra_tags) = taste_theme_tracks(svc, &theme, taste).await;
+                    let m = personal_theme_mix(&pool, &extra_tracks, &extra_tags, &theme, taste, req.hide_explicit);
                     cache::put_json(&*svc.cache, &mix_key, &m, THEME_MIX_TTL_S).await;
                     m
                 }
             }
         }
-        (Some(taste), None) => personal_theme_mix(&pool, &theme, taste, req.hide_explicit),
+        (Some(taste), None) => {
+            let (extra_tracks, extra_tags) = taste_theme_tracks(svc, &theme, taste).await;
+            personal_theme_mix(&pool, &extra_tracks, &extra_tags, &theme, taste, req.hide_explicit)
+        }
         _ => None,
     };
     let tracks: Vec<Track> = if req.hide_explicit {

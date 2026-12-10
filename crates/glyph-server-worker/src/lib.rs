@@ -238,6 +238,9 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
     let mut config = Config::new(secrets);
     config.proxy_audio = true;
     config.server_bearer_hash = secret(env, "GLYPH_SERVER_BEARER").map(|t| glyph_server_core::access::token_hash(&t));
+    config.supporter.bmc_webhook_secret = secret(env, "BMC_WEBHOOK_SECRET");
+    config.supporter.resend_api_key = secret(env, "RESEND_API_KEY");
+    config.supporter.resend_from = secret(env, "RESEND_FROM");
     if let Some(n) = secret(env, "RATE_LIMIT_PER_MIN").and_then(|v| v.parse().ok()) {
         config.rate_limit_per_min = n;
     }

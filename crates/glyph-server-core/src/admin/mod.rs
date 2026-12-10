@@ -67,6 +67,8 @@ enum R {
     History,
     AccountRole,
     AppReleases,
+    SupportersGet,
+    SupportersGoalPut,
 }
 
 impl R {
@@ -132,6 +134,8 @@ fn route(sub: &str, m: Method) -> Result<R, ApiErr> {
         "me" => (R::Me, Get),
         "history" => (R::History, Get),
         "app-releases" => (R::AppReleases, Get),
+        "supporters" => (R::SupportersGet, Get),
+        "supporters/goal" => (R::SupportersGoalPut, Put),
         "accounts" => (R::AccountsList, Get),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/profile/reset")) => (R::AccountProfileReset, Post),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/badges")) => (R::AccountBadges, Post),
@@ -542,6 +546,23 @@ impl Server {
                     None => AdminJamsResponse::default(),
                 };
                 Ok(Response::json(200, &res))
+            }
+            R::SupportersGet => {
+                let Some(a) = &self.accounts else {
+                    return Err(ApiErr::new(503, "accounts_disabled", "accounts are disabled on this server"));
+                };
+                Ok(Response::json(200, &a.admin_supporters(now).await?))
+            }
+            R::SupportersGoalPut => {
+                let Some(a) = &self.accounts else {
+                    return Err(ApiErr::new(503, "accounts_disabled", "accounts are disabled on this server"));
+                };
+                #[derive(serde::Deserialize)]
+                struct GoalReq {
+                    monthly_goal_cents: u64,
+                }
+                let b: GoalReq = parse_body(&req)?;
+                Ok(Response::json(200, &a.admin_set_supporter_goal(b.monthly_goal_cents, now).await?))
             }
             R::Stats => {
                 let now = svc.rt.now_ms();

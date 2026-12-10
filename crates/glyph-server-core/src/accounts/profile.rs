@@ -98,6 +98,9 @@ pub struct ProfileSettings {
     /// devices keep these readable (see `accounts::collab`).
     #[serde(default)]
     pub collab: Vec<String>,
+    /// Supporter crown tier (`1..=4`), if the user donated or has the supporter badge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supporter_tier: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -204,6 +207,9 @@ pub struct PublicProfile {
     /// Section order the owner picked.
     #[serde(default)]
     pub sections: Vec<String>,
+    /// Supporter crown tier (`1..=4`), if the user donated or has the supporter badge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supporter_tier: Option<u8>,
 }
 
 /// Badges shown on a profile, in a fixed order.
@@ -220,7 +226,7 @@ pub fn badges_of(user: &User, p: &Profile, admin: bool) -> Vec<String> {
     out
 }
 
-fn settings_of(p: &Profile, collab: Vec<String>) -> ProfileSettings {
+fn settings_of(p: &Profile, collab: Vec<String>, supporter_tier: Option<u8>) -> ProfileSettings {
     ProfileSettings {
         public: p.public,
         show_recent: p.show_recent,
@@ -234,6 +240,7 @@ fn settings_of(p: &Profile, collab: Vec<String>) -> ProfileSettings {
         links: p.links.clone(),
         color: p.color.clone(),
         collab,
+        supporter_tier,
     }
 }
 
@@ -296,7 +303,8 @@ impl Accounts {
         match (path, m) {
             ("/v1/profile", Method::Get) => {
                 let collab = self.collab_owned(&a.user.id).await?;
-                Ok(Response::json(200, &settings_of(&p, collab)))
+                let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
+                Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
             }
             ("/v1/profile", Method::Patch) => {
                 let r: ProfilePatch = json_body(req, 16 * 1024)?;
@@ -366,7 +374,8 @@ impl Accounts {
                     self.public_rebuild(&a.user.id, &p).await?;
                 }
                 let collab = self.collab_owned(&a.user.id).await?;
-                Ok(Response::json(200, &settings_of(&p, collab)))
+                let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
+                Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
             }
             ("/v1/profile/now", Method::Put) => {
                 self.limit(svc, &format!("prof-now:{}", a.user.id), 60, 60).await?;
@@ -465,7 +474,8 @@ impl Accounts {
                 p.updated_at = now;
                 self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
                 let collab = self.collab_owned(&a.user.id).await?;
-                Ok(Response::json(200, &settings_of(&p, collab)))
+                let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
+                Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
             }
             ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/now" | "/v1/profile/artists" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
             _ => Err(ApiErr::not_found("unknown endpoint")),
@@ -528,6 +538,7 @@ impl Accounts {
                 };
                 let admin = self.store.admins().await.map_err(store_err)?.contains(&user.id);
                 let badges = badges_of(&user, &p, admin);
+                let supporter_tier = self.supporter_tier(&user.id, &p, now_ms).await;
                 let (followers, following, follows) = self.store.user_follow_stats(&user.id, viewer.map(|v| v.id.as_str())).await.map_err(store_err)?;
                 Ok(Response::json(
                     200,
@@ -553,6 +564,7 @@ impl Accounts {
                             _ => vec![],
                         },
                         sections: clean_sections(&p.sections),
+                        supporter_tier,
                     },
                 ))
             }

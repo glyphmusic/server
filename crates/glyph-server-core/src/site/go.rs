@@ -13,6 +13,7 @@ const GH_API: &str = "https://api.github.com/repos/glyphmusic";
 const LINKS: &[(&str, &str)] = &[
     ("/x", "https://x.com/glyph_my"),
     ("/tiktok", "https://www.tiktok.com/@glyph_my"),
+    ("/donate", "https://buymeacoffee.com/glyphmusic"),
     // Discord server: set invite URL and uncomment together with the ABOUT_LINKS entry when ready.
     // ("/discord", "https://discord.gg/..."),
     ("/github", GH),
@@ -48,6 +49,7 @@ const ABOUT_LINKS: &[AboutLink] = &[
     // AboutLink { id: "discord", icon: "discord", label: "Discord", label_key: None, path: "/discord" },
     AboutLink { id: "releases", icon: "external-link", label: "Releases", label_key: Some("sp.link.releases"), path: "/releases" },
     AboutLink { id: "support", icon: "life-buoy", label: "Support", label_key: Some("sp.support"), path: "/issues" },
+    AboutLink { id: "donate", icon: "heart", label: "Buy Me a Coffee", label_key: None, path: "/donate" },
 ];
 
 /// Where `path` (without its trailing `/`) goes, if it is a short link.
@@ -96,6 +98,7 @@ mod tests {
         assert_eq!(r.status, 302);
         assert!(r.headers.iter().any(|(k, v)| k == "location" && v == "https://x.com/glyph_my"));
         assert_eq!(target("/tiktok").as_deref(), Some("https://www.tiktok.com/@glyph_my"));
+        assert_eq!(target("/donate").as_deref(), Some("https://buymeacoffee.com/glyphmusic"));
         assert_eq!(target("/updates/music").as_deref(), Some("https://api.github.com/repos/glyphmusic/apps/releases?per_page=15"));
         assert!(target("/issues/browser").unwrap().starts_with(GH));
         assert!(target("/updates/browser").unwrap().starts_with(GH_API));
