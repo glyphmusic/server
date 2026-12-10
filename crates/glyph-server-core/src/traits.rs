@@ -296,14 +296,20 @@ pub struct Services {
     pub config: Config,
 }
 
-/// Run `fut`, giving up after `ms` milliseconds.
+/// Run `fut`, giving up after `ms` milliseconds. When both finish in the
+/// same poll the future wins, so a fast answer never loses to a sleep that
+/// also completed (the test runtime's instant sleep relies on this).
 pub async fn with_timeout<T>(rt: &dyn Runtime, ms: u64, fut: impl Future<Output = T>) -> Option<T> {
-    use futures::FutureExt;
-    let fut = fut.fuse();
-    let sleep = rt.sleep(ms).fuse();
-    futures::pin_mut!(fut, sleep);
-    futures::select! {
-        v = fut => Some(v),
-        _ = sleep => None,
-    }
+    let mut fut = Box::pin(fut);
+    let mut sleep = Box::pin(rt.sleep(ms));
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(v) = fut.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(v));
+        }
+        if let std::task::Poll::Ready(()) = sleep.as_mut().poll(cx) {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
