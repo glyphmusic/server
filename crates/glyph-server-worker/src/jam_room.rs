@@ -299,6 +299,9 @@ impl DurableObject for JamRoom {
                     if state.volume.is_finite() && (0.0..=1.0).contains(&state.volume) {
                         state.upcoming.truncate(glyph_protocol::playback::MAX_SYNC_UPCOMING);
                         state.manual_len = state.manual_len.min(state.upcoming.len());
+                        if state.audio_fx.is_some_and(|fx| !fx.is_valid()) {
+                            state.audio_fx = None;
+                        }
                         self.report(&device, state).await?;
                     }
                 }

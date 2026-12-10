@@ -101,6 +101,9 @@ impl Accounts {
                 }
                 state.upcoming.truncate(glyph_protocol::playback::MAX_SYNC_UPCOMING);
                 state.manual_len = state.manual_len.min(state.upcoming.len());
+                if state.audio_fx.is_some_and(|fx| !fx.is_valid()) {
+                    state.audio_fx = None;
+                }
                 let mut online = self.playback_states(&scope, &a.device.id, Some(&state), &devices, now).await?;
                 let mut outputs = Vec::new();
                 for device in devices {

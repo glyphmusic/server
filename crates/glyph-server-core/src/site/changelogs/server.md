@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.8 - 2026-12-10
+
+No database migrations in this release.
+
+### Fixed
+
+- Playback and Jam: invalid sound effect values (speed, pitch or reverb outside the allowed range) from a device are dropped instead of being stored and synced to the other devices.
+
 ## 0.15.7 - 2026-12-10
 
 No database migrations in this release.
