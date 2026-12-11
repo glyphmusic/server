@@ -16,6 +16,38 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProfileHit {
+    pub handle: String,
+    pub avatar: Option<String>,
+}
+
+/// Preserve recency within each tier and limit only after matching.
+pub fn rank_public<T>(rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -> &str) -> Vec<T> {
+    let separator = |c: char| !c.is_alphanumeric();
+    let terms: Vec<_> = query.split(separator).filter(|w| !w.is_empty()).collect();
+    let mut ranked = Vec::new();
+    for row in rows {
+        let text = name(&row).to_lowercase();
+        let rank = if text == query {
+            0
+        } else if text.starts_with(query) {
+            1
+        } else if text.contains(query) {
+            2
+        } else if !terms.is_empty() && terms.iter().all(|term| {
+            text.contains(term) || text.split(separator).any(|word| glyph_protocol::taste::fuzzy_word_eq(term, word, false))
+        }) {
+            3
+        } else {
+            continue;
+        };
+        ranked.push((rank, row));
+    }
+    ranked.sort_by_key(|r| r.0);
+    ranked.into_iter().take(limit as usize).map(|(_, row)| row).collect()
+}
+
 pub type StoreResult<T> = Result<T, StoreError>;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,6 +194,7 @@ pub struct Invite {
 /// A playlist shown on a public profile (what the playlist search reads).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublicPlaylist {
+    pub created_at: Option<u64>,
     pub owner_id: String,
     pub playlist_id: String,
     pub name: String,
@@ -376,8 +409,11 @@ pub trait AccountStore: MaybeSendSync {
     async fn delete_public_playlist(&self, _owner_id: &str, _playlist_id: &str) -> StoreResult<()> {
         Ok(())
     }
-    /// Rows whose lowercase name contains `query_lc` and whose owner has a
-    /// public profile, newest first.
+    async fn search_public_profiles(&self, _query: &str, _limit: u32) -> StoreResult<Vec<ProfileHit>> {
+        Ok(Vec::new())
+    }
+
+    /// Only readable playlists shown on public profiles.
     async fn search_public_playlists(&self, _query_lc: &str, _limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
         Ok(Vec::new())
     }
@@ -971,17 +1007,25 @@ impl AccountStore for MemStore {
         self.m.lock().unwrap().public_playlists.remove(&(owner_id.to_string(), playlist_id.to_string()));
         Ok(())
     }
+    async fn search_public_profiles(&self, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
+        let m = self.m.lock().unwrap();
+        let rows = m.users.values().filter_map(|u| {
+            let p = m.profiles.get(&u.id)?;
+            p.public.then(|| ProfileHit { handle: u.handle.clone(), avatar: p.avatar.clone() })
+        }).collect();
+        Ok(rank_public(rows, query, limit, |p| &p.handle))
+    }
+
     async fn search_public_playlists(&self, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
         let m = self.m.lock().unwrap();
         let mut v: Vec<PublicPlaylist> = m
             .public_playlists
             .values()
-            .filter(|r| r.name.to_lowercase().contains(query_lc) && m.profiles.get(&r.owner_id).is_some_and(|p| p.public))
+            .filter(|r| m.profiles.get(&r.owner_id).is_some_and(|p| p.public))
             .cloned()
             .collect();
         v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.owner_id.cmp(&b.owner_id)).then_with(|| a.playlist_id.cmp(&b.playlist_id)));
-        v.truncate(limit as usize);
-        Ok(v)
+        Ok(rank_public(v, query_lc, limit, |r| &r.name))
     }
 
     async fn mcp_put(&self, scope: &str, key: &str, value: &str, expires: u64) -> StoreResult<()> {

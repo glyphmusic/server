@@ -1,0 +1,130 @@
+name: Build release artifacts
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to package. Leave empty to warm dependencies only.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Keep release optimization, but avoid whole-program linking on every tag.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: glyph-server
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        id: rust_cache
+        with:
+          workspaces: glyph-server
+          shared-key: release-cgu16-${{ matrix.target }}
+          save-if: ${{ inputs.tag == '' }}
+      - name: Build
+        if: inputs.tag != '' || steps.rust_cache.outputs.cache-hit != 'true'
+        working-directory: glyph-server
+        run: cargo build --release -p glyph-server-native --target ${{ matrix.target }}
+      - name: Package
+        if: inputs.tag != ''
+        working-directory: glyph-server
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="glyph-server-${VERSION}-${{ matrix.target }}"
+          mkdir -p dist/stage
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/glyph-server.exe" dist/stage/glyph.exe
+            cp LICENSE-MIT LICENSE-APACHE README.md dist/stage/
+            (cd dist/stage && 7z a -tzip "../${NAME}.zip" . >/dev/null)
+            ARCHIVE="dist/${NAME}.zip"
+          else
+            cp "target/${{ matrix.target }}/release/glyph-server" dist/stage/glyph
+            cp LICENSE-MIT LICENSE-APACHE README.md dist/stage/
+            tar -C dist/stage -czf "dist/${NAME}.tar.gz" .
+            ARCHIVE="dist/${NAME}.tar.gz"
+          fi
+          if command -v sha256sum >/dev/null; then
+            (cd dist && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")
+          else
+            (cd dist && shasum -a 256 "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")
+          fi
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        if: inputs.tag != ''
+        with:
+          compression-level: 0
+          name: release-${{ matrix.target }}
+          path: |
+            glyph-server/dist/*.zip
+            glyph-server/dist/*.tar.gz
+            glyph-server/dist/*.sha256
+          if-no-files-found: error
+
+  npm-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: glyph-server
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@v7
+        if: inputs.tag != ''
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # Also restores worker-build from ~/.cargo/bin, so `cargo install`
+      # below finds it already installed.
+      - uses: Swatinem/rust-cache@v2
+        id: rust_cache
+        with:
+          workspaces: glyph-server
+          shared-key: release-worker
+          save-if: ${{ inputs.tag == '' }}
+      - name: Build the portable Worker payload
+        if: inputs.tag != '' || steps.rust_cache.outputs.cache-hit != 'true'
+        working-directory: glyph-server/crates/glyph-server-worker
+        run: |
+          # Same version as the `worker` crate: newer worker-build refuses older crates.
+          cargo install worker-build --version 0.8.7 --locked
+          worker-build --release
+      - name: Verify package and build release tarball
+        if: inputs.tag != ''
+        working-directory: glyph-server/npm
+        run: |
+          test "$(node -p 'require("./package.json").version')" = "${GITHUB_REF_NAME#v}"
+          npm test
+          npm pack
+          sha256sum glyph-server-*.tgz > glyph-server-${GITHUB_REF_NAME#v}.tgz.sha256
+      - uses: actions/upload-artifact@v7
+        if: inputs.tag != ''
+        with:
+          compression-level: 0
+          name: release-npm
+          path: |
+            glyph-server/npm/*.tgz
+            glyph-server/npm/*.tgz.sha256
+          if-no-files-found: error

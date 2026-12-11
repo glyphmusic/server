@@ -154,6 +154,7 @@ enum Route {
     PluginCampaigns,
     Search,
     SearchPick,
+    DeezerPlaylists,
     Resolve,
     Lyrics,
     Similar,
@@ -193,6 +194,7 @@ fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/health" => (Route::Health, Method::Get),
         "/v1/plugins/campaigns" => (Route::PluginCampaigns, Method::Get),
         "/v1/search" => (Route::Search, Method::Get),
+        "/v1/search/playlists" => (Route::DeezerPlaylists, Method::Get),
         "/v1/search/pick" => (Route::SearchPick, Method::Post),
         "/v1/resolve" => (Route::Resolve, Method::Post),
         "/v1/lyrics" => (Route::Lyrics, Method::Get),
@@ -1111,6 +1113,14 @@ async fn dispatch(server: &Server, svc: &Arc<Services>, route: Route, req: Reque
                     headers: base_headers("application/x-ndjson; charset=utf-8"),
                     body: Body::Stream(boxed_stream(stream)),
                 })
+            }
+            Route::DeezerPlaylists => {
+                let query = req.query.required("q")?.trim();
+                if !(3..=100).contains(&query.chars().count()) {
+                    return Err(ApiErr::bad_request("invalid playlist query"));
+                }
+                let hits = crate::import::deezer_playlists(svc, query).await?;
+                Ok(Response::json(200, &hits))
             }
             Route::SearchPick => {
                 let r: glyph_protocol::SearchPickRequest = parse_body(&req)?;

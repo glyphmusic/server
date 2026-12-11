@@ -8,6 +8,38 @@ use crate::providers::{self, build_url, fetch_json, new_track, spotify, Provider
 use crate::traits::{HttpRequest, Services};
 use glyph_protocol::{ImportResponse, ProviderId};
 
+/// Public Deezer metadata only. Opening a result uses the normal paged reader.
+pub async fn deezer_playlists(svc: &Services, query: &str) -> Result<Vec<serde_json::Value>, ApiErr> {
+    if !svc.config.provider_enabled(ProviderId::Deezer) {
+        return Ok(Vec::new());
+    }
+    let key = format!("deezer-playlists-v2:{}:{}", svc.config.playlist_max_tracks, query.to_lowercase());
+    if let Some(hits) = crate::cache::get_json(&*svc.cache, &key).await {
+        return Ok(hits);
+    }
+    let url = build_url("https://api.deezer.com/search/playlist", &[("q", query), ("limit", "25")]);
+    let response: serde_json::Value = fetch_json(svc, HttpRequest::get(url)).await.map_err(map_err)?;
+    let data = response["data"].as_array().ok_or_else(|| ApiErr::unavailable("invalid Deezer results"))?;
+    let hits: Vec<_> = data.iter().filter_map(|row| {
+        let id = row["id"].as_u64()?;
+        let name = row["title"].as_str()?.trim();
+        let songs = row["nb_tracks"].as_u64()?;
+        if row["public"] != true || name.is_empty() || songs == 0 || songs > svc.config.playlist_max_tracks as u64 {
+            return None;
+        }
+        let cover = row["picture_medium"].as_str().filter(|url| url.starts_with("https://cdn-images.dzcdn.net/") || url.starts_with("https://e-cdns-images.dzcdn.net/"));
+        let creator = row["user"]["name"].as_str().or_else(|| row["creator"]["name"].as_str())
+            .map(str::trim).filter(|name| !name.is_empty());
+        let date = row["creation_date"].as_str().and_then(|date| date.get(..10)).filter(|date| *date != "0000-00-00");
+        Some(serde_json::json!({
+            "id": id.to_string(), "name": name, "songs": songs, "cover": cover,
+            "platform": "Deezer", "creator": creator, "creation_date": date
+        }))
+    }).collect();
+    crate::cache::put_json(&*svc.cache, &key, &hits, 600).await;
+    Ok(hits)
+}
+
 pub const DEFAULT_PLAYLIST_TRACKS: usize = 5_000;
 pub const HARD_MAX_PLAYLIST_TRACKS: usize = 50_000;
 fn default_max_tracks() -> usize { DEFAULT_PLAYLIST_TRACKS }
@@ -393,6 +425,13 @@ mod tests {
     #[test]
     fn deezer_import_reads_the_tracks_endpoint_beyond_the_embedded_preview() {
         let h = harness(all_secrets());
+        h.http.on("search/playlist?", 200, r#"{"data":[
+            {"id":1,"title":"Full list","nb_tracks":101,"public":true},
+            {"id":2,"title":"Hidden","nb_tracks":11,"public":false}
+        ]}"#);
+        let hits = block_on(deezer_playlists(&h.svc, "Full list")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["id"], "1");
         h.http.on("index=100", 200, r#"{"data":[{"id":2,"title":"Second"}],"total":101}"#);
         h.http.on("/tracks?", 200, r#"{"data":[{"id":1,"title":"First"}],"total":101,"next":"ignored"}"#);
         h.http.on("playlist/1", 200, r#"{"title":"Full list","nb_tracks":101,"tracks":{"data":[]}}"#);

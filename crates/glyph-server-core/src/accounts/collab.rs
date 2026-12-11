@@ -66,6 +66,7 @@ pub struct PendingInvite {
 
 #[derive(Debug, Serialize)]
 pub struct CollabPlaylist {
+    pub created_at: Option<u64>,
     pub owner: Person,
     pub id: String,
     pub name: String,
@@ -120,6 +121,7 @@ pub struct CollabList {
 
 #[derive(Debug, Serialize)]
 pub struct PlaylistHit {
+    pub created_at: Option<u64>,
     pub owner: Person,
     pub id: String,
     pub name: String,
@@ -216,7 +218,7 @@ fn public_row(owner_id: &str, playlist_id: &str, item: &Item) -> Option<PublicPl
     if name.is_empty() {
         return None;
     }
-    Some(PublicPlaylist { owner_id: owner_id.into(), playlist_id: playlist_id.into(), name, songs: songs_of(&v), cover: cover_of(&v), updated_at: item.updated_at })
+    Some(PublicPlaylist { created_at: v["created_at"].as_u64().filter(|at| *at > 0), owner_id: owner_id.into(), playlist_id: playlist_id.into(), name, songs: songs_of(&v), cover: cover_of(&v), updated_at: item.updated_at })
 }
 
 impl Accounts {
@@ -334,6 +336,7 @@ impl Accounts {
             }
         }
         Ok(CollabPlaylist {
+            created_at: value["created_at"].as_u64().filter(|at| *at > 0),
             owner: owner_person,
             id: pid.to_string(),
             name,
@@ -776,7 +779,19 @@ impl Accounts {
         if q.is_empty() || q.chars().count() > 100 {
             return Err(ApiErr::bad_request("q must be 1 to 100 characters"));
         }
-        let rows = self.store.search_public_playlists(&q.to_lowercase(), SEARCH_MAX).await.map_err(store_err)?;
+        let query = q.trim().to_lowercase();
+        if query.is_empty() {
+            return Err(ApiErr::bad_request("empty query"));
+        }
+        let handle = query.strip_prefix('@').unwrap_or(&query);
+        let profiles = if (3..=22).contains(&handle.len()) && handle.bytes().any(|b| b.is_ascii_alphanumeric())
+            && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.store.search_public_profiles(handle, 10).await.map_err(store_err)?
+        } else {
+            Vec::new()
+        };
+        let rows = self.store.search_public_playlists(&query, SEARCH_MAX).await.map_err(store_err)?;
         let mut owners: BTreeMap<String, Option<Person>> = BTreeMap::new();
         let mut playlists = Vec::new();
         for r in rows {
@@ -785,9 +800,9 @@ impl Accounts {
                 owners.insert(r.owner_id.clone(), p);
             }
             let Some(Some(owner)) = owners.get(&r.owner_id) else { continue };
-            playlists.push(PlaylistHit { owner: owner.clone(), id: r.playlist_id, name: r.name, cover: r.cover, songs: r.songs });
+            playlists.push(PlaylistHit { created_at: r.created_at, owner: owner.clone(), id: r.playlist_id, name: r.name, cover: r.cover, songs: r.songs });
         }
-        Ok(Response::json(200, &serde_json::json!({ "playlists": playlists })))
+        Ok(Response::json(200, &serde_json::json!({ "playlists": playlists, "profiles": profiles })))
     }
 
     /// Search rows after a push: readable shown playlists of a public profile

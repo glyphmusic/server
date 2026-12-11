@@ -2168,7 +2168,7 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     let (viewer, _, _) = sign_up(&t, "sviewer");
     let now = t.h.rt.now_ms();
     let shown = |name: &str, public: bool| {
-        let mut v = serde_json::json!({"name": name, "tracks": [collab_song("a1", "Alpha"), collab_song("b1", "Beta")]});
+        let mut v = serde_json::json!({"name": name, "created_at": 1700000000000u64, "tracks": [collab_song("a1", "Alpha"), collab_song("b1", "Beta")]});
         if public {
             v["public"] = true.into();
         }
@@ -2188,12 +2188,17 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     assert_eq!(search(&"a".repeat(101)).0, 400);
     // Private profile: nothing.
     assert!(ids(&search("summer").1).is_empty());
+    assert_eq!(search("sowenr").1["profiles"], serde_json::json!([]));
     // Public, and only p1 and p3 shown: p3 has no readable copy, p2 is not shown.
     let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "playlists": ["p1", "p3"]}), Some(&owner.access_token));
     assert_eq!(s, 200);
+    assert_eq!(search("@sowenr").1["profiles"][0]["handle"], "sowner");
+    assert_eq!(ids(&search("sumer").1), vec!["p1"]);
+    assert_eq!(ids(&search("mxi%20sumemr").1), vec!["p1"]);
     let (s, v) = search("SUMMER");
     assert_eq!(s, 200, "{v}");
     assert_eq!(ids(&v), vec!["p1"]);
+    assert_eq!(v["playlists"][0]["created_at"], 1700000000000u64);
     assert_eq!((v["playlists"][0]["owner"]["handle"].as_str(), v["playlists"][0]["name"].as_str(), v["playlists"][0]["songs"].as_u64()), (Some("sowner"), Some("Summer Mix"), Some(2)));
     assert!(ids(&search("mix").1).contains(&"p1".to_string()));
     assert!(ids(&search("winter").1).is_empty());

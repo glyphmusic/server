@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
-    AccountStats, AccountStore, BlobStore, Device, Invite, Item, Login, Passkey, Profile, PublicPlaylist, Share, StoreError,
+    AccountStats, AccountStore, BlobStore, Device, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_public, Share, StoreError,
     StoreResult, User, UserSummary,
 };
 use glyph_server_core::accounts::Entropy;
@@ -15,6 +15,28 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use worker::wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement};
+
+// Bound D1 transfer and edit-distance work. Prefer exact and literal hits,
+// then candidates sharing pieces of the longest word, even after a typo.
+fn search_candidates(column: &str, query: &str) -> (String, Vec<JsValue>) {
+    let word = query.split(|c: char| !c.is_alphanumeric()).max_by_key(|w| w.chars().count()).unwrap_or("");
+    let chars: Vec<char> = word.chars().collect();
+    let mut args = vec![s(query)];
+    let mut scores = Vec::new();
+    if chars.len() >= 3 {
+        let parts = if chars.len() >= 7 { 5 } else { 3 };
+        for i in 0..parts {
+            let fragment: String = chars[i * chars.len() / parts..(i + 1) * chars.len() / parts].iter().collect();
+            args.push(s(&fragment));
+            scores.push(format!("(instr({column}, ?{}) > 0)", args.len()));
+        }
+    }
+    let score = if scores.is_empty() { "0".into() } else { scores.join(" + ") };
+    let sql = format!("(instr({column}, ?1) > 0 OR ({score}) > 0)
+        ORDER BY CASE WHEN {column} = ?1 THEN 10 WHEN instr({column}, ?1) = 1 THEN 9
+        WHEN instr({column}, ?1) > 0 THEN 8 ELSE ({score}) END DESC");
+    (sql, args)
+}
 
 fn err(_: worker::Error) -> StoreError {
     // Never forward D1 error texts (they can contain SQL / values).
@@ -962,9 +984,9 @@ impl AccountStore for D1Store {
         let mut stmts = vec![self.stmt("DELETE FROM public_playlists WHERE owner_id = ?1", &[s(owner_id)])?];
         for r in rows {
             stmts.push(self.stmt(
-                "INSERT OR REPLACE INTO public_playlists (owner_id, playlist_id, name, name_lc, songs, cover, updated_at)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-                &[s(owner_id), s(&r.playlist_id), s(&r.name), s(&r.name.to_lowercase()), n(r.songs as u64), opt(&r.cover), n(r.updated_at)],
+                "INSERT OR REPLACE INTO public_playlists (owner_id, playlist_id, name, name_lc, songs, cover, updated_at, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+                &[s(owner_id), s(&r.playlist_id), s(&r.name), s(&r.name.to_lowercase()), n(r.songs as u64), opt(&r.cover), n(r.updated_at), r.created_at.map(n).unwrap_or(JsValue::NULL)],
             )?);
         }
         self.batch(stmts).await.map(|_| ())
@@ -972,9 +994,9 @@ impl AccountStore for D1Store {
 
     async fn put_public_playlist(&self, r: &PublicPlaylist) -> StoreResult<()> {
         self.run(
-            "INSERT OR REPLACE INTO public_playlists (owner_id, playlist_id, name, name_lc, songs, cover, updated_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-            &[s(&r.owner_id), s(&r.playlist_id), s(&r.name), s(&r.name.to_lowercase()), n(r.songs as u64), opt(&r.cover), n(r.updated_at)],
+            "INSERT OR REPLACE INTO public_playlists (owner_id, playlist_id, name, name_lc, songs, cover, updated_at, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+            &[s(&r.owner_id), s(&r.playlist_id), s(&r.name), s(&r.name.to_lowercase()), n(r.songs as u64), opt(&r.cover), n(r.updated_at), r.created_at.map(n).unwrap_or(JsValue::NULL)],
         )
         .await
         .map(|_| ())
@@ -982,6 +1004,15 @@ impl AccountStore for D1Store {
 
     async fn delete_public_playlist(&self, owner_id: &str, playlist_id: &str) -> StoreResult<()> {
         self.run("DELETE FROM public_playlists WHERE owner_id = ?1 AND playlist_id = ?2", &[s(owner_id), s(playlist_id)]).await.map(|_| ())
+    }
+
+    async fn search_public_profiles(&self, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
+        let (search, args) = search_candidates("u.handle", query);
+        let rows = self.all::<ProfileHit>(&format!(
+            "SELECT u.handle, f.avatar FROM profiles f JOIN users u ON u.id = f.user_id
+             WHERE f.public = 1 AND {search}, abs(length(u.handle) - length(?1)), u.handle LIMIT 256"
+        ), &args).await?;
+        Ok(rank_public(rows, query, limit, |p| &p.handle))
     }
 
     async fn search_public_playlists(&self, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
@@ -992,19 +1023,17 @@ impl AccountStore for D1Store {
             name: String,
             songs: u32,
             cover: Option<String>,
+            created_at: Option<u64>,
             updated_at: u64,
         }
-        let like = format!("%{}%", query_lc.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        Ok(self
-            .all::<Row>(
-                "SELECT p.owner_id, p.playlist_id, p.name, p.songs, p.cover, p.updated_at
-                 FROM public_playlists p JOIN profiles f ON f.user_id = p.owner_id AND f.public = 1
-                 WHERE p.name_lc LIKE ?1 ESCAPE '\\' ORDER BY p.updated_at DESC LIMIT ?2",
-                &[s(&like), n(limit as u64)],
-            )
-            .await?
-            .into_iter()
-            .map(|r| PublicPlaylist { owner_id: r.owner_id, playlist_id: r.playlist_id, name: r.name, songs: r.songs, cover: r.cover, updated_at: r.updated_at })
+        let (search, args) = search_candidates("p.name_lc", query_lc);
+        let rows = self.all::<Row>(&format!(
+            "SELECT p.owner_id, p.playlist_id, p.name, p.songs, p.cover, p.created_at, p.updated_at
+             FROM public_playlists p JOIN profiles f ON f.user_id = p.owner_id AND f.public = 1
+             WHERE {search}, p.updated_at DESC LIMIT 256"
+        ), &args).await?;
+        Ok(rank_public(rows, query_lc, limit, |r| &r.name).into_iter()
+            .map(|r| PublicPlaylist { created_at: r.created_at, owner_id: r.owner_id, playlist_id: r.playlist_id, name: r.name, songs: r.songs, cover: r.cover, updated_at: r.updated_at })
             .collect())
     }
 
