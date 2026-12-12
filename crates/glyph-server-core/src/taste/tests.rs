@@ -1,0 +1,289 @@
+use super::collaborative::{cooccur_key, CoOccurNode};
+use super::{canonical_artist_key, collab, recommend, tags_batch};
+use crate::cache::{self, DAY, HOUR};
+use crate::error::ApiErr;
+use crate::testutil::*;
+use futures::executor::block_on;
+use glyph_protocol::taste::{
+    ListeningMode, MixTheme, SessionEventContext, SessionEventOutcome, SessionEventSignal,
+    TasteArtistSignal, TasteCollabRequest, TastePurpose, TasteRecommendRequest, TasteSeedTrack,
+    TasteSessionContext, TasteTagSignal, TasteTagsRequest, TasteThemeRequest, TasteThemeResponse,
+};
+use glyph_protocol::{ProviderId, SimilarResponse, Track};
+
+fn sig(artist: &str, weight: f32) -> TasteArtistSignal {
+    TasteArtistSignal {
+        artist: artist.into(),
+        weight,
+        recent_weight: None,
+    }
+}
+
+fn mk_track(title: &str, artist: &str) -> Track {
+    Track {
+        id: format!("{artist}:{title}"),
+        source: ProviderId::Deezer,
+        title: title.into(),
+        artist: artist.into(),
+        album: None,
+        duration_ms: Some(210_000),
+        cover_url: Some("https://img.example/c.jpg".into()),
+        isrc: None,
+        permalink: None,
+        external_ids: Default::default(),
+        explicit: false,
+        explicit_rating: None,
+        popularity: None,
+    }
+}
+
+#[test]
+fn tags_batch_merges_lastfm_and_deezer_with_eras_and_single_objects() {
+    let h = harness(all_secrets());
+    h.http.on(
+        "ws.audioscrobbler.com",
+        200,
+        r#"{"toptags":{"tag":[{"name":"psychedelic rock","count":100},{"name":"2010s","count":85},{"name":"seen live","count":90},{"name":"dream pop","count":60}]},"similarartists":{"artist":[{"name":"Pond"},{"name":"MGMT"}]}}"#,
+    );
+    h.http.on("api.deezer.com/search/artist", 200, r#"{"data":[{"id":42,"name":"Tame Impala","nb_fan":3000000}]}"#);
+    h.http.on("api.deezer.com/artist/42/albums", 200, r#"{"data":[{"genre_id":85}]}"#);
+    h.http.on("api.deezer.com/artist/42/related", 200, r#"{"data":[{"name":"Unknown Mortal Orchestra"}]}"#);
+
+    let resp = block_on(tags_batch(&h.svc, TasteTagsRequest { artists: vec!["Tame Impala".into(), "tame impala".into(), "".into()] })).unwrap();
+    assert_eq!(resp.items.len(), 1);
+    let item = &resp.items[0];
+    assert!(item.genres.contains(&"Psychedelic".to_string()) && item.genres.contains(&"Dream Pop".to_string()) && item.genres.contains(&"Alternative".to_string()));
+    assert_eq!(item.eras, vec!["2010s"]);
+    assert!(item.similar.contains(&"Pond".to_string()) && item.similar.contains(&"Unknown Mortal Orchestra".to_string()));
+
+    let h2 = harness(all_secrets());
+    h2.http.on("ws.audioscrobbler.com", 200, r#"{"toptags":{"tag":{"name":"shoegaze","count":"50"}},"similarartists":{"artist":{"name":"Slowdive"}}}"#);
+    let resp2 = block_on(tags_batch(&h2.svc, TasteTagsRequest { artists: vec!["My Bloody Valentine".into()] })).unwrap();
+    assert_eq!((resp2.items[0].genres.clone(), resp2.items[0].similar.clone()), (vec!["Shoegaze".into()], vec!["Slowdive".into()]));
+}
+
+#[test]
+fn collaborative_filtering_hub_demotes_contrasts_negatives_and_dedupes() {
+    let h = harness(Default::default());
+    let _ = block_on(collab(&h.svc, Some("acc:user_a"), TasteCollabRequest {
+        positive: vec![sig("Tame Impala", 0.9), sig("Men I Trust", 0.85), sig("Crumb", 0.8)],
+        session_pairs: vec![("Tame Impala".into(), "Crumb".into())],
+        limit: Some(10),
+        contribute: true,
+        ..Default::default()
+    })).unwrap();
+    let _ = block_on(collab(&h.svc, Some("acc:user_b"), TasteCollabRequest {
+        positive: vec![sig("Tame Impala", 1.0), sig("Men I Trust", 0.7), sig("Khruangbin", 0.9)],
+        limit: Some(10),
+        contribute: true,
+        ..Default::default()
+    })).unwrap();
+    let rec = block_on(collab(&h.svc, Some("acc:user_c"), TasteCollabRequest {
+        positive: vec![sig("Tame Impala", 0.9), sig("Men I Trust", 0.8)],
+        negative: vec!["Khruangbin".into()],
+        limit: Some(10),
+        contribute: false,
+        ..Default::default()
+    })).unwrap();
+    assert!(rec.model_ready && rec.contributors >= 2 && rec.recommendations.len() == 1);
+    assert_eq!(rec.recommendations[0].artist, "Crumb");
+    assert!(rec.recommendations[0].collaborative && !rec.recommendations[0].because_of.is_empty());
+
+    // Same voter stuffing is deduped.
+    let h2 = harness(Default::default());
+    let req = TasteCollabRequest { positive: vec![sig("Artist A", 1.0), sig("Artist B", 1.0)], contribute: true, ..Default::default() };
+    let _ = block_on(collab(&h2.svc, Some("acc:spammer"), req.clone())).unwrap();
+    h2.rt.advance(2 * HOUR * 1000);
+    let _ = block_on(collab(&h2.svc, Some("acc:spammer"), req)).unwrap();
+    let node: CoOccurNode = block_on(cache::get_json(&*h2.svc.cache, &cooccur_key("artist a"))).unwrap();
+    assert_eq!((node.total_voters, node.neighbors["artist b"].co_voters), (1, 1));
+}
+
+#[test]
+fn server_recommend_infers_vibe_reset_pivots_away_from_skipped_genre_and_builds_mixes() {
+    let h = harness(Default::default());
+    // Pre-populate cached artist top tracks so the test exercises full server ranking & mixes offline.
+    block_on(cache::put_json(
+        &*h.svc.cache,
+        "tastetop:v1:men i trust",
+        &SimilarResponse {
+            tracks: vec![
+                mk_track("Show Me How", "Men I Trust"),
+                mk_track("Lauren", "Men I Trust"),
+                mk_track("Numb", "Men I Trust"),
+            ],
+        },
+        DAY,
+    ));
+    block_on(cache::put_json(
+        &*h.svc.cache,
+        "tastetop:v1:beach house",
+        &SimilarResponse {
+            tracks: vec![
+                mk_track("Space Song", "Beach House"),
+                mk_track("Myth", "Beach House"),
+            ],
+        },
+        DAY,
+    ));
+    block_on(cache::put_json(
+        &*h.svc.cache,
+        "tastetop:v1:metallica",
+        &SimilarResponse {
+            tracks: vec![
+                mk_track("Enter Sandman", "Metallica"),
+                mk_track("Master of Puppets", "Metallica"),
+            ],
+        },
+        DAY,
+    ));
+    block_on(cache::put_json(
+        &*h.svc.cache,
+        "tastetop:v1:crumb",
+        &SimilarResponse {
+            tracks: vec![
+                mk_track("Locket", "Crumb"),
+                mk_track("Ghostride", "Crumb"),
+            ],
+        },
+        DAY,
+    ));
+
+    // Seed community CF: Men I Trust -> Beach House & Crumb.
+    let _ = block_on(collab(
+        &h.svc,
+        Some("acc:community1"),
+        TasteCollabRequest {
+            positive: vec![sig("Men I Trust", 0.9), sig("Beach House", 0.9), sig("Crumb", 0.85)],
+            contribute: true,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+
+    // User likes both Metallica & Men I Trust long-term, BUT just skipped 2 Metallica songs in a row!
+    let req = TasteRecommendRequest {
+        purpose: TastePurpose::Home,
+        positive_artists: vec![sig("Metallica", 0.95), sig("Men I Trust", 0.85)],
+        seed_tracks: vec![
+            TasteSeedTrack { title: "Enter Sandman".into(), artist: "Metallica".into(), album: None, weight: 1.0, is_session: true },
+            TasteSeedTrack { title: "Show Me How".into(), artist: "Men I Trust".into(), album: None, weight: 0.9, is_session: false },
+        ],
+        familiar_tracks: vec![
+            mk_track("Show Me How", "Men I Trust"),
+            mk_track("Let It Happen", "Tame Impala"),
+            mk_track("Enter Sandman", "Metallica"),
+        ],
+        known_track_keys: vec!["show me how|men i trust".into()],
+        genre_scores: vec![
+            TasteTagSignal { tag: "Metal".into(), score: 0.9 },
+            TasteTagSignal { tag: "Dream Pop".into(), score: 0.85 },
+        ],
+        mood_scores: vec![
+            TasteTagSignal { tag: "Intense".into(), score: 0.8 },
+            TasteTagSignal { tag: "Dreamy".into(), score: 0.85 },
+        ],
+        session: TasteSessionContext {
+            recent_events: vec![
+                SessionEventSignal {
+                    title: "Enter Sandman".into(),
+                    artist: "Metallica".into(),
+                    album: None,
+                    outcome: SessionEventOutcome::SkippedEarly,
+                    context: SessionEventContext::Radio,
+                    age_mins: 1,
+                },
+                SessionEventSignal {
+                    title: "Master of Puppets".into(),
+                    artist: "Metallica".into(),
+                    album: None,
+                    outcome: SessionEventOutcome::SkippedEarly,
+                    context: SessionEventContext::Radio,
+                    age_mins: 2,
+                },
+            ],
+            recent_skip_streak: 2,
+            hour: 23,
+            is_weekend: false,
+            ..Default::default()
+        },
+        variety_preference: 0.6,
+        date_key: "2026-11-23".into(),
+        limit: Some(10),
+        contribute: false,
+        ..Default::default()
+    };
+
+    let resp = block_on(recommend(&h.svc, Some("acc:tester"), req)).unwrap();
+    assert_eq!(resp.engine, "server");
+    assert_eq!(resp.intent.mode, ListeningMode::VibeReset);
+    assert!(resp.intent.vibe_pivot);
+    assert!(!resp.recommendations.is_empty());
+    // Top recommendation should pivot to Dream Pop / Psychedelic (Beach House / Crumb / Men I Trust), NOT Metallica!
+    assert_ne!(canonical_artist_key(&resp.recommendations[0].track.artist), "metallica");
+    // Known track must not appear in fresh recommendations.
+    assert!(!resp.recommendations.iter().any(|r| r.track.title == "Show Me How"));
+    // Server built Daily Mixes including an intent/pivot mix!
+    assert!(resp.mixes.iter().any(|m| m.kind == "intent"));
+}
+
+#[test]
+fn theme_songs_are_cached_for_everyone_and_mixes_per_user() {
+    let h = harness(Default::default());
+    h.http.on(
+        "api.deezer.com/chart/116",
+        200,
+        r#"{"data":[
+                {"id":1,"title":"DNA.","duration":185,"artist":{"name":"Kendrick Lamar"},"album":{"title":"DAMN."}},
+                {"id":2,"title":"HUMBLE.","duration":177,"artist":{"name":"Kendrick Lamar"},"album":{"title":"DAMN."}},
+                {"id":3,"title":"SICKO MODE","duration":312,"artist":{"name":"Travis Scott"},"album":{"title":"ASTROWORLD"}},
+                {"id":4,"title":"EARFQUAKE","duration":190,"artist":{"name":"Tyler, The Creator"},"album":{"title":"IGOR"}},
+                {"id":5,"title":"Feel Good Inc.","duration":221,"artist":{"name":"Gorillaz"},"album":{"title":"Demon Days"}},
+                {"id":6,"title":"Aruarian Dance","duration":200,"artist":{"name":"Nujabes"},"album":{"title":"Samurai Champloo"}},
+                {"id":7,"title":"Enter Sandman","duration":331,"artist":{"name":"Metallica"},"album":{"title":"Metallica"}},
+                {"id":8,"title":"Christmas Song","duration":200,"artist":{"name":"Some Unknown Singer"},"album":{"title":"Xmas"}}
+            ]}"#,
+    );
+    h.http.on("api.deezer.com/search/playlist", 200, r#"{"data":[]}"#);
+    h.http.on("api.deezer.com/search/artist", 200, r#"{"data":[]}"#);
+
+    let theme = MixTheme::from_query("hip hop").unwrap();
+    let shared = block_on(theme_req(&h, None, &theme, None)).unwrap();
+    // Chart songs of another genre (Metallica) or of an unknown artist are dropped.
+    assert_eq!(shared.tracks.len(), 6);
+    assert!(!shared.tracks.iter().any(|t| t.artist == "Metallica" || t.artist == "Some Unknown Singer"));
+    assert!(shared.mix.is_none());
+    assert!(shared.artist_tags.iter().any(|t| t.genres.iter().any(|g| g == "Hip-Hop")));
+
+    let taste = TasteRecommendRequest {
+        positive_artists: vec![sig("Kendrick Lamar", 1.0)],
+        negative_artists: vec!["Gorillaz".into()],
+        date_key: "2026-11-29".into(),
+        ..Default::default()
+    };
+    let mine = block_on(theme_req(&h, Some("acc:user_a"), &theme, Some(taste.clone()))).unwrap();
+    let mix = mine.mix.expect("personal mix");
+    assert_eq!(mix.kind, "theme");
+    assert_eq!(mix.title, "Hip-Hop Mix");
+    assert!(mix.tracks.iter().any(|t| t.artist == "Kendrick Lamar"));
+    assert!(!mix.tracks.iter().any(|t| t.artist == "Gorillaz"));
+    let again = block_on(theme_req(&h, Some("acc:user_a"), &theme, Some(taste))).unwrap();
+    assert_eq!(again.mix, Some(mix));
+    // Only the first search for the theme asked Deezer.
+    assert_eq!(h.http.call_count("api.deezer.com/chart/116"), 1);
+
+    // The web player sends the search text; an artist name is no theme.
+    let by_text = TasteThemeRequest { query: Some("Hip-Hop".into()), ..Default::default() };
+    assert_eq!(block_on(super::theme(&h.svc, None, by_text)).unwrap().tracks.len(), 6);
+    let artist = TasteThemeRequest { query: Some("Daft Punk".into()), ..Default::default() };
+    assert!(block_on(super::theme(&h.svc, None, artist)).unwrap().tracks.is_empty());
+}
+
+async fn theme_req(
+    h: &Harness,
+    voter: Option<&str>,
+    theme: &MixTheme,
+    taste: Option<TasteRecommendRequest>,
+) -> Result<TasteThemeResponse, ApiErr> {
+    super::theme(&h.svc, voter, TasteThemeRequest { theme: theme.clone(), hide_explicit: false, taste, query: None }).await
+}

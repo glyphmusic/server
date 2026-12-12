@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 - 2026-12-12
+
+No database migrations in this release.
 
 ### Changed
 
 - Song searches start querying providers while loading ranking data. The first results still include demand and listener feedback.
+- Error links now open the dedicated directory at https://errors.glyph.my.
+- Split server routes, cover handling and recommendation logic into separate modules.
 
 ## 0.15.10 - 2026-12-12
 

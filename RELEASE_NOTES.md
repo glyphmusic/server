@@ -1,15 +1,8 @@
-# Glyph server Unreleased
+# Glyph server 0.16.0 - 2026-12-12
 
 - The server starts searching music catalogs sooner and still uses listener feedback to rank the results.
+- Error links open the new code directory at https://errors.glyph.my.
 
-# Glyph server 0.15.10 - 2026-12-12
+No database migrations in this release.
 
-### Changed
-
-- Public playlist and profile search now ranks close matches when a query contains a typo.
-- Public playlists and profile listings include the original creation date when known.
-- Apps can search Deezer playlists through `GET /v1/search/playlists?q=...`.
-
-### Migration
-
-- Apply D1 migration `0028_playlist_created_at.sql` before deploying the Worker. It adds a nullable creation date to public playlists and fills it from existing sync data when available.
+See CHANGELOG.md for the complete changes.
