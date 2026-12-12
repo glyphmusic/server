@@ -77,6 +77,7 @@ pub fn build_server(s: &Settings, logs: Arc<LogBuffer>) -> Server {
         started: Instant::now(),
         update_repo: s.update_repo.clone(),
         bans_path: crate::settings::bans_path(&s.config_path),
+        admin_sessions_dir: s.config_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default().join("admin-sessions"),
     }))
 }
 

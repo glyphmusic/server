@@ -24,6 +24,17 @@ pub trait AdminHost: MaybeSendSync {
         Capabilities::default()
     }
 
+    /// Persist an owner-session revocation until `expires_at_ms`.
+    /// `false` lets hosts without dedicated storage use the shared cache.
+    async fn revoke_owner_session(&self, _sid: &str, _expires_at_ms: u64) -> Result<bool, HostError> {
+        Ok(false)
+    }
+    /// Read a dedicated owner-session revocation.
+    /// `None` lets hosts without dedicated storage use the shared cache.
+    async fn owner_session_revoked(&self, _sid: &str, _now_ms: u64) -> Result<Option<bool>, HostError> {
+        Ok(None)
+    }
+
     /// Persist key changes (`None` removes). Returns warnings for the user.
     async fn persist_keys(&self, _values: &BTreeMap<String, Option<String>>) -> Result<Vec<String>, HostError> {
         Err(HostError::Unsupported(
