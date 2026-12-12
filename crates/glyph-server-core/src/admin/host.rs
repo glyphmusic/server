@@ -4,12 +4,51 @@
 
 use super::types::*;
 use crate::traits::MaybeSendSync;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub enum HostError {
     Unsupported(String),
     Failed(String),
+}
+
+/// Durable state for one owner session. Refresh generations are consumed once;
+/// `expires_at` is fixed at login so rotation cannot extend the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSession {
+    pub generation: u64,
+    pub expires_at: u64,
+    pub revoked: bool,
+}
+
+impl AdminSession {
+    pub fn active(&self, now_s: u64) -> bool {
+        !self.revoked && self.expires_at > now_s
+    }
+
+    pub fn rotate(&mut self, generation: u64, expires_at: u64, now_s: u64) -> AdminRefreshResult {
+        if !self.active(now_s) {
+            return AdminRefreshResult::Invalid;
+        }
+        if self.generation != generation || self.expires_at != expires_at {
+            self.revoked = true;
+            return AdminRefreshResult::Reused;
+        }
+        let Some(next) = self.generation.checked_add(1) else {
+            self.revoked = true;
+            return AdminRefreshResult::Reused;
+        };
+        self.generation = next;
+        AdminRefreshResult::Rotated(next)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminRefreshResult {
+    Rotated(u64),
+    Reused,
+    Invalid,
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -22,6 +61,29 @@ pub trait AdminHost: MaybeSendSync {
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    /// Create durable state before returning a new owner token pair.
+    async fn create_admin_session(&self, _sid: &str, _session: &AdminSession, _now_s: u64) -> Result<(), HostError> {
+        Err(HostError::Unsupported("durable admin sessions are not available on this server".into()))
+    }
+    /// Owner access tokens are accepted only while their durable session is active.
+    async fn admin_session_active(&self, _sid: &str, _now_s: u64) -> Result<bool, HostError> {
+        Err(HostError::Unsupported("durable admin sessions are not available on this server".into()))
+    }
+    /// Atomically consume `generation`, or revoke the family when an older
+    /// generation is presented again.
+    async fn rotate_admin_session(
+        &self,
+        _sid: &str,
+        _generation: u64,
+        _expires_at: u64,
+        _now_s: u64,
+    ) -> Result<AdminRefreshResult, HostError> {
+        Err(HostError::Unsupported("durable admin sessions are not available on this server".into()))
+    }
+    async fn revoke_admin_session(&self, _sid: &str) -> Result<(), HostError> {
+        Err(HostError::Unsupported("durable admin sessions are not available on this server".into()))
     }
 
     /// Persist key changes (`None` removes). Returns warnings for the user.
@@ -82,5 +144,22 @@ pub struct NoHost;
 impl AdminHost for NoHost {
     fn platform(&self) -> &'static str {
         "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_generation_is_single_use_and_absolute() {
+        let mut session = AdminSession { generation: 0, expires_at: 100, revoked: false };
+        assert_eq!(session.rotate(0, 100, 10), AdminRefreshResult::Rotated(1));
+        assert_eq!(session.generation, 1);
+        assert_eq!(session.rotate(0, 100, 11), AdminRefreshResult::Reused);
+        assert!(!session.active(11));
+
+        let mut expired = AdminSession { generation: 0, expires_at: 100, revoked: false };
+        assert_eq!(expired.rotate(0, 100, 100), AdminRefreshResult::Invalid);
     }
 }

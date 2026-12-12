@@ -1,5 +1,5 @@
 use super::auth::cheap_hash;
-use super::host::{AdminHost, HostError};
+use super::host::{AdminHost, AdminRefreshResult, AdminSession, HostError};
 use super::*;
 use crate::cache::MemoryCache;
 use crate::testutil::*;
@@ -11,6 +11,7 @@ const PW: &str = "correct horse battery";
 #[derive(Default)]
 struct TestHost {
     keys: Mutex<Vec<BTreeMap<String, Option<String>>>>,
+    sessions: Mutex<BTreeMap<String, AdminSession>>,
     fail: bool,
 }
 
@@ -21,6 +22,36 @@ impl AdminHost for TestHost {
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities { set_keys: true, set_limits: true, logs: true, ..Default::default() }
+    }
+    async fn create_admin_session(&self, sid: &str, session: &AdminSession, now_s: u64) -> Result<(), HostError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, s| s.active(now_s));
+        sessions.insert(sid.to_string(), session.clone());
+        Ok(())
+    }
+    async fn admin_session_active(&self, sid: &str, now_s: u64) -> Result<bool, HostError> {
+        Ok(self.sessions.lock().unwrap().get(sid).is_some_and(|s| s.active(now_s)))
+    }
+    async fn rotate_admin_session(
+        &self,
+        sid: &str,
+        generation: u64,
+        expires_at: u64,
+        now_s: u64,
+    ) -> Result<AdminRefreshResult, HostError> {
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(sid)
+            .map(|s| s.rotate(generation, expires_at, now_s))
+            .unwrap_or(AdminRefreshResult::Invalid))
+    }
+    async fn revoke_admin_session(&self, sid: &str) -> Result<(), HostError> {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(sid) {
+            session.revoked = true;
+        }
+        Ok(())
     }
     async fn persist_keys(&self, v: &BTreeMap<String, Option<String>>) -> Result<Vec<String>, HostError> {
         if self.fail {
@@ -205,16 +236,34 @@ fn tokens_gate_everything_expire_and_revoke() {
     );
     assert_eq!(s, 200);
     let p2: TokenPair = serde_json::from_value(v).unwrap();
+    assert_eq!(p2.refresh_expires_in_s, REFRESH_TTL_S - 16 * 60);
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p2.access_token))).0, 200);
     assert_eq!(
         call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.access_token), None)).0,
         401
     );
-    // Logout revokes both access and refresh tokens.
-    assert_eq!(call(&t, req(Method::Post, "/admin/v1/logout", "", Some(&p2.access_token))).0, 200);
-    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p2.access_token))).0, 401);
+    let (s, v, _) = call(
+        &t,
+        req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.refresh_token), None),
+    );
+    assert_eq!(s, 200);
+    let p3: TokenPair = serde_json::from_value(v).unwrap();
+    assert_ne!(p3.refresh_token, p2.refresh_token, "the generation changes even within one second");
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p3.access_token))).0, 200);
+    // Rotation consumes the old refresh generation. Reuse revokes the whole
+    // family, including access and refresh tokens issued by later rotations.
     assert_eq!(
-        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.refresh_token), None)).0,
+        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p.refresh_token), None)).0,
+        401
+    );
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p3.access_token))).0, 401);
+
+    let p4 = login(&t);
+    // Logout revokes both access and refresh tokens.
+    assert_eq!(call(&t, req(Method::Post, "/admin/v1/logout", "", Some(&p4.access_token))).0, 200);
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p4.access_token))).0, 401);
+    assert_eq!(
+        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p4.refresh_token), None)).0,
         401
     );
 }
