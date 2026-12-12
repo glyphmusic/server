@@ -1,0 +1,115 @@
+name: Publish release
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      release_sha: ${{ steps.authorize.outputs.release_sha }}
+      release_tag: ${{ steps.authorize.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: main
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          name: authorization-request
+          path: release-request
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Authorize the release candidate
+        id: authorize
+        env:
+          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t request < release-request/release-request.txt
+          test "${#request[@]}" -eq 2
+          RELEASE_TAG="${request[0]}"
+          RELEASE_SHA="${request[1]}"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$RELEASE_SHA" = "$EXPECTED_SHA"
+          git fetch -f origin \
+            "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/tags/$RELEASE_TAG:refs/tags/release-candidate"
+          TAG_REF_SHA="$(git rev-parse refs/tags/release-candidate)"
+          TAG_COMMIT_SHA="$(git rev-parse 'refs/tags/release-candidate^{commit}')"
+          if test "$RELEASE_SHA" != "$TAG_REF_SHA" && test "$RELEASE_SHA" != "$TAG_COMMIT_SHA"; then
+            exit 1
+          fi
+          git merge-base --is-ancestor "$TAG_COMMIT_SHA" refs/remotes/origin/main
+          printf 'release_sha=%s\n' "$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+          printf 'release_tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: authorize
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: main
+      - name: Recheck the approved release candidate
+        env:
+          RELEASE_SHA: ${{ needs.authorize.outputs.release_sha }}
+          RELEASE_TAG: ${{ needs.authorize.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git fetch -f origin \
+            "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/tags/$RELEASE_TAG:refs/tags/release-candidate"
+          TAG_REF_SHA="$(git rev-parse refs/tags/release-candidate)"
+          TAG_COMMIT_SHA="$(git rev-parse 'refs/tags/release-candidate^{commit}')"
+          if test "$RELEASE_SHA" != "$TAG_REF_SHA" && test "$RELEASE_SHA" != "$TAG_COMMIT_SHA"; then
+            exit 1
+          fi
+          git merge-base --is-ancestor "$TAG_COMMIT_SHA" refs/remotes/origin/main
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: release-assets
+          pattern: release-*
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Verify, sign and publish the complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GLYPH_RELEASE_KEY: ${{ secrets.GLYPH_RELEASE_KEY }}
+          RELEASE_TAG: ${{ needs.authorize.outputs.release_tag }}
+        run: python3 scripts/publish-release.py server "$RELEASE_TAG" "${{ github.repository }}" release-assets
+
+  publish-npm:
+    needs: [authorize, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Trigger npm publish workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.authorize.outputs.release_tag }}
+        run: gh workflow run npm.yml --ref main -f tag="$RELEASE_TAG"
