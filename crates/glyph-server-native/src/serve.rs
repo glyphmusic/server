@@ -77,6 +77,7 @@ pub fn build_server(s: &Settings, logs: Arc<LogBuffer>) -> Server {
         started: Instant::now(),
         update_repo: s.update_repo.clone(),
         bans_path: crate::settings::bans_path(&s.config_path),
+        session_lock: std::sync::Mutex::new(()),
     }))
 }
 

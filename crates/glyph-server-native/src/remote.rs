@@ -593,7 +593,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             let pair: TokenPair = r.json().await.map_err(|e| e.to_string())?;
             store_token(&base, &pair.refresh_token, true)?;
             emit(o, &serde_json::json!({ "server": base, "default": true }), || {
-                println!("Logged in to {base}. The login stays valid for 30 days of inactivity.");
+                println!("Logged in to {base}. The login stays valid for up to 30 days.");
                 println!("Try: glyph remote status");
             });
             Ok(())

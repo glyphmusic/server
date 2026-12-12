@@ -1,4 +1,5 @@
-//! Admin authentication: Argon2id password hashes and stateless HMAC tokens.
+//! Admin authentication: Argon2id password hashes and HMAC tokens backed by
+//! durable owner-session state.
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -71,6 +72,9 @@ pub struct Claims {
     pub sid: String,
     pub iat: u64,
     pub exp: u64,
+    /// Refresh-token generation. Access tokens always use zero.
+    #[serde(default)]
+    pub g: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +106,8 @@ pub fn session_id(key: &[u8], now_ms: u64, who: &str) -> String {
     h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn issue(key: &[u8], kind: char, sid: &str, now_ms: u64, ttl_s: u64) -> String {
-    let claims = Claims { k: kind, sid: sid.to_string(), iat: now_ms / 1000, exp: now_ms / 1000 + ttl_s };
+pub fn issue(key: &[u8], kind: char, sid: &str, generation: u64, now_ms: u64, ttl_s: u64) -> String {
+    let claims = Claims { k: kind, sid: sid.to_string(), iat: now_ms / 1000, exp: now_ms / 1000 + ttl_s, g: generation };
     let payload = B64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
     let mut m = mac(key);
     m.update(payload.as_bytes());
@@ -162,7 +166,7 @@ mod tests {
     #[test]
     fn token_roundtrip_and_expiry() {
         let key = token_key(&cheap_hash("pw pw pw pw pw"));
-        let t = issue(&key, 'a', "sid1", 1_000_000, ACCESS_TTL_S);
+        let t = issue(&key, 'a', "sid1", 0, 1_000_000, ACCESS_TTL_S);
         let c = verify_token(&key, &t, 'a', 1_000_000 + 1000).unwrap();
         assert_eq!((c.sid.as_str(), c.k), ("sid1", 'a'));
         assert!(verify_token(&key, &t, 'a', 1_000_000 + (ACCESS_TTL_S - 1) * 1000).is_ok());
@@ -173,7 +177,7 @@ mod tests {
     fn token_rejects_tampering_wrong_kind_other_keys_and_session_ids() {
         let key = token_key("hash-a");
         let other = token_key("hash-b");
-        let t = issue(&key, 'a', "s", 0, 100);
+        let t = issue(&key, 'a', "s", 0, 0, 100);
         assert_eq!(verify_token(&other, &t, 'a', 0), Err(TokenError::BadSignature));
         assert_eq!(verify_token(&key, &t, 'r', 0), Err(TokenError::WrongKind));
         let mut bad = t.clone().into_bytes();
@@ -181,7 +185,7 @@ mod tests {
         assert_eq!(verify_token(&key, &String::from_utf8(bad).unwrap(), 'a', 0), Err(TokenError::BadSignature));
         assert_eq!(verify_token(&key, "garbage", 'a', 0), Err(TokenError::Malformed));
         assert_eq!(verify_token(&key, "a.b", 'a', 0), Err(TokenError::Malformed));
-        let r = issue(&key, 'r', "s", 0, 100);
+        let r = issue(&key, 'r', "s", 0, 0, 100);
         assert_eq!(verify_token(&key, &r, 'a', 0), Err(TokenError::WrongKind));
 
         let k = token_key("h");
