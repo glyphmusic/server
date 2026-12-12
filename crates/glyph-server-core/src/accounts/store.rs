@@ -308,15 +308,18 @@ pub trait AccountStore: MaybeSendSync {
     async fn put_login(&self, login: &Login) -> StoreResult<()>;
     async fn login(&self, id: &str) -> StoreResult<Option<Login>>;
     async fn login_by_code(&self, user_code: &str) -> StoreResult<Option<Login>>;
+    async fn claim_login(&self, login: &Login) -> StoreResult<bool>;
+    async fn consume_entry(&self, scope: &str, key: &str, expected: &str) -> StoreResult<bool>;
+    async fn reserve_storage(&self, user: &str, owner: &str, now: u64) -> StoreResult<bool>;
     async fn delete_login(&self, id: &str) -> StoreResult<()>;
 
     async fn devices(&self, user_id: &str) -> StoreResult<Vec<Device>>;
     async fn device_by_access(&self, hash: &str) -> StoreResult<Option<Device>>;
     async fn device_by_refresh(&self, hash: &str) -> StoreResult<Option<Device>>;
-    /// Insert or replace by id.
+    /// Update an existing session without resurrecting a revoked one.
     async fn put_device(&self, device: &Device) -> StoreResult<()>;
     /// Insert a new device only while the user has fewer than `limit` devices
-    /// of the same service (atomic, so parallel sign-ins cannot pass the
+    /// across all services (atomic, so parallel sign-ins cannot pass the
     /// limit). `None`: no limit. `false`: full.
     async fn add_device(&self, device: &Device, limit: Option<u8>) -> StoreResult<bool>;
     async fn touch_device(&self, id: &str, last_seen: u64, approximate_location: Option<&str>) -> StoreResult<()>;
@@ -741,6 +744,26 @@ impl AccountStore for MemStore {
     async fn login_by_code(&self, user_code: &str) -> StoreResult<Option<Login>> {
         Ok(self.m.lock().unwrap().logins.values().find(|l| l.user_code == user_code).cloned())
     }
+    async fn claim_login(&self, login: &Login) -> StoreResult<bool> {
+        let mut m = self.m.lock().unwrap();
+        if !m.logins.get(&login.id).is_some_and(|l| l.user_id == login.user_id && l.poll_hash == login.poll_hash) {
+            return Ok(false);
+        }
+        Ok(m.logins.remove(&login.id).is_some())
+    }
+    async fn consume_entry(&self, scope: &str, key: &str, expected: &str) -> StoreResult<bool> {
+        let mut m = self.m.lock().unwrap();
+        let k = (scope.to_owned(), key.to_owned());
+        if !m.mailbox.get(&k).is_some_and(|(v, _)| v == expected) { return Ok(false); }
+        Ok(m.mailbox.remove(&k).is_some())
+    }
+    async fn reserve_storage(&self, user: &str, owner: &str, now: u64) -> StoreResult<bool> {
+        let mut m = self.m.lock().unwrap();
+        let k = ("storage_write".into(), user.to_owned());
+        if m.mailbox.get(&k).is_some_and(|(_, exp)| *exp > now) { return Ok(false); }
+        m.mailbox.insert(k, (owner.into(), now + 600_000));
+        Ok(true)
+    }
     async fn delete_login(&self, id: &str) -> StoreResult<()> {
         self.m.lock().unwrap().logins.remove(id);
         Ok(())
@@ -758,13 +781,13 @@ impl AccountStore for MemStore {
         Ok(self.m.lock().unwrap().devices.values().find(|d| d.refresh_hash == hash).cloned())
     }
     async fn put_device(&self, device: &Device) -> StoreResult<()> {
-        self.m.lock().unwrap().devices.insert(device.id.clone(), device.clone());
+        if let Some(row) = self.m.lock().unwrap().devices.get_mut(&device.id) { *row = device.clone(); }
         Ok(())
     }
     async fn add_device(&self, device: &Device, limit: Option<u8>) -> StoreResult<bool> {
         let mut m = self.m.lock().unwrap();
         if let Some(limit) = limit {
-            if m.devices.values().filter(|d| d.user_id == device.user_id && d.service == device.service).count() >= limit as usize {
+            if m.devices.values().filter(|d| d.user_id == device.user_id).count() >= limit as usize {
                 return Ok(false);
             }
         }
@@ -881,7 +904,9 @@ impl AccountStore for MemStore {
     }
     async fn item_bytes(&self, user_id: &str) -> StoreResult<u64> {
         let m = self.m.lock().unwrap();
-        Ok(m.items.iter().filter(|((u, _, _), i)| u == user_id && !i.deleted).map(|(_, i)| i.value.as_ref().map_or(0, |v| v.len() as u64)).sum())
+        let scope = super::plugins::plugin_blob_scope(user_id);
+        let blobs: u64 = m.mailbox.iter().filter(|((s, _), _)| s == &scope).map(|(_, (v, _))| v.len() as u64).sum();
+        Ok(blobs + m.items.iter().filter(|((u, _, _), i)| u == user_id && !i.deleted).map(|(_, i)| i.value.as_ref().map_or(0, |v| v.len() as u64)).sum::<u64>())
     }
     async fn items_since(&self, user_id: &str, since: u64, limit: u32) -> StoreResult<Vec<Item>> {
         let m = self.m.lock().unwrap();

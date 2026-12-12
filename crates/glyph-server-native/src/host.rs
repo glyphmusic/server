@@ -2,14 +2,14 @@
 //! the log ring buffer and drives self-update.
 
 use crate::logbuf::LogBuffer;
-use crate::settings::{load_file, save};
+use crate::settings::{load_file, save, write_private};
 use crate::update;
 use async_trait::async_trait;
-use glyph_server_core::admin::host::{AdminHost, HostError};
+use glyph_server_core::admin::host::{AdminHost, AdminRefreshResult, AdminSession, HostError};
 use glyph_server_core::admin::types::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub struct NativeHost {
@@ -21,6 +21,33 @@ pub struct NativeHost {
     pub update_repo: String,
     /// `bans.json` (see [`crate::settings::bans_path`]).
     pub bans_path: PathBuf,
+    /// Serializes durable refresh-token generation updates in this process.
+    pub session_lock: Mutex<()>,
+}
+
+impl NativeHost {
+    fn sessions_path(&self) -> PathBuf {
+        self.config_path.with_extension("admin-sessions.json")
+    }
+
+    fn load_sessions(&self) -> Result<BTreeMap<String, AdminSession>, HostError> {
+        let path = self.sessions_path();
+        match std::fs::read_to_string(&path) {
+            Ok(value) => serde_json::from_str(&value)
+                .map_err(|e| HostError::Failed(format!("could not read {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(HostError::Failed(format!("could not read {}: {e}", path.display()))),
+        }
+    }
+
+    fn save_sessions(&self, sessions: &BTreeMap<String, AdminSession>) -> Result<(), HostError> {
+        let path = self.sessions_path();
+        let value = serde_json::to_string(sessions)
+            .map_err(|e| HostError::Failed(format!("could not encode admin sessions: {e}")))?;
+        write_private(&path, &value)
+            .map(|_| ())
+            .map_err(|e| HostError::Failed(format!("could not save {}: {e}", path.display())))
+    }
 }
 
 #[async_trait]
@@ -35,6 +62,48 @@ impl AdminHost for NativeHost {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities { set_keys: true, set_limits: true, cache_clear: true, logs: true, update: true }
+    }
+
+    async fn create_admin_session(&self, sid: &str, session: &AdminSession, now_s: u64) -> Result<(), HostError> {
+        let _guard = self.session_lock.lock().unwrap();
+        let mut sessions = self.load_sessions()?;
+        sessions.retain(|_, state| state.active(now_s));
+        sessions.insert(sid.to_string(), session.clone());
+        self.save_sessions(&sessions)
+    }
+
+    async fn admin_session_active(&self, sid: &str, now_s: u64) -> Result<bool, HostError> {
+        let _guard = self.session_lock.lock().unwrap();
+        Ok(self.load_sessions()?.get(sid).is_some_and(|session| session.active(now_s)))
+    }
+
+    async fn rotate_admin_session(
+        &self,
+        sid: &str,
+        generation: u64,
+        expires_at: u64,
+        now_s: u64,
+    ) -> Result<AdminRefreshResult, HostError> {
+        let _guard = self.session_lock.lock().unwrap();
+        let mut sessions = self.load_sessions()?;
+        let Some(session) = sessions.get_mut(sid) else {
+            return Ok(AdminRefreshResult::Invalid);
+        };
+        let result = session.rotate(generation, expires_at, now_s);
+        if !matches!(result, AdminRefreshResult::Invalid) {
+            self.save_sessions(&sessions)?;
+        }
+        Ok(result)
+    }
+
+    async fn revoke_admin_session(&self, sid: &str) -> Result<(), HostError> {
+        let _guard = self.session_lock.lock().unwrap();
+        let mut sessions = self.load_sessions()?;
+        if let Some(session) = sessions.get_mut(sid) {
+            session.revoked = true;
+            self.save_sessions(&sessions)?;
+        }
+        Ok(())
     }
 
     async fn persist_keys(&self, values: &BTreeMap<String, Option<String>>) -> Result<Vec<String>, HostError> {
@@ -119,6 +188,7 @@ mod tests {
             started: Instant::now(),
             update_repo: "x/y".into(),
             bans_path: dir.path().join("bans.json"),
+            session_lock: Mutex::new(()),
         };
         let mut m = BTreeMap::new();
         m.insert("youtube_api_key".to_string(), Some("AIzaSECRET".to_string()));
@@ -148,5 +218,29 @@ mod tests {
         host.persist_keys(&m).await.unwrap();
         assert!(load_file(&host.config_path, true).unwrap().keys.youtube_api_key.is_none());
         assert!(host.uptime_s().is_some());
+    }
+
+    #[tokio::test]
+    async fn owner_session_revocations_survive_host_reconstruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_host = || NativeHost {
+            config_path: dir.path().join("server.toml"),
+            companion_flag: dir.path().join("companion.off"),
+            logs: LogBuffer::new(),
+            started: Instant::now(),
+            update_repo: "x/y".into(),
+            bans_path: dir.path().join("bans.json"),
+            session_lock: Mutex::new(()),
+        };
+        let session = AdminSession { generation: 0, expires_at: 1000, revoked: false };
+        let host = make_host();
+        host.create_admin_session("a", &session, 100).await.unwrap();
+        host.create_admin_session("b", &session, 100).await.unwrap();
+        host.revoke_admin_session("a").await.unwrap();
+        let restarted = make_host();
+        assert!(!restarted.admin_session_active("a", 999).await.unwrap());
+        assert_eq!(restarted.rotate_admin_session("a", 0, 1000, 999).await.unwrap(), AdminRefreshResult::Invalid);
+        assert!(restarted.admin_session_active("b", 999).await.unwrap());
+        assert!(!restarted.admin_session_active("b", 1000).await.unwrap());
     }
 }

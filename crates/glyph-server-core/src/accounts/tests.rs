@@ -517,12 +517,12 @@ fn pairing_code_pake_and_device_limit() {
         let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
         assert_eq!(v["device_limit_reached"], true);
         assert_eq!(poll(&t, &l), LoginPollResponse::DeviceLimit);
-        // The limit is per service: Glyph Browser has its own 5, the ID page none.
+        // Display names cannot grant additional capacity.
         for name in ["Glyph Browser (Windows)", "Glyph ID (Firefox)"] {
             let b = start(&t, name);
             let (_, v) = call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": b.user_code}), Some(&s1.access_token));
-            assert_eq!(v["device_limit_reached"], false, "{name}");
-            assert!(matches!(poll(&t, &b), LoginPollResponse::Done { .. }), "{name}");
+            assert_eq!(v["device_limit_reached"], true, "{name}");
+            assert_eq!(poll(&t, &b), LoginPollResponse::DeviceLimit, "{name}");
         }
         // The client cannot raise its own limit.
         let (s, v) = call(&t, Method::Patch, "/v1/account", serde_json::json!({"device_limit": 10}), Some(&s1.access_token));

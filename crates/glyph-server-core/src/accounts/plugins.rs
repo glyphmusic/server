@@ -596,25 +596,32 @@ impl Accounts {
     }
 
     pub(super) async fn put_plugin_blob(&self, svc: &Services, user_id: &str, sha256: &str, bytes: Vec<u8>, now: u64) -> Result<(), ApiErr> {
-        if let Some(blobs) = &self.blobs {
-            let key = format!("users/{user_id}/plugins/{sha256}");
-            if blobs.get(&key).await.map_err(store_err)?.is_none()
-                && self.used_bytes(user_id).await? + bytes.len() as u64 > routes::account_limit(svc)
+        self.storage_write(user_id, now, async {
+            if let Some(blobs) = &self.blobs {
+                let key = format!("users/{user_id}/plugins/{sha256}");
+                if blobs.get(&key).await.map_err(store_err)?.is_none()
+                    && self.used_bytes(user_id).await? + bytes.len() as u64 > routes::account_limit(svc)
+                {
+                    return Err(account_full());
+                }
+                blobs.put(&key, bytes, "application/zip").await.map_err(store_err)?;
+                return Ok(());
+            }
+            // Self-hosted fallback without R2: store small blobs in mcp_mailbox.
+            if bytes.len() > MAILBOX_BLOB_CAP {
+                return Err(ApiErr::new(413, "payload_too_large", "plugin blob storage is limited to 512 KB without R2"));
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            if self.store.mcp_get(&plugin_blob_scope(user_id), sha256, 0).await.map_err(store_err)?.is_none()
+                && self.used_bytes(user_id).await? + b64.len() as u64 > routes::account_limit(svc)
             {
                 return Err(account_full());
             }
-            blobs.put(&key, bytes, "application/zip").await.map_err(store_err)?;
-            return Ok(());
-        }
-        // Self-hosted fallback without R2: store small blobs in mcp_mailbox.
-        if bytes.len() > MAILBOX_BLOB_CAP {
-            return Err(ApiErr::new(413, "payload_too_large", "plugin blob storage is limited to 512 KB without R2"));
-        }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        self.store
-            .mcp_put(&plugin_blob_scope(user_id), sha256, &b64, now + PLUGIN_TTL)
-            .await
-            .map_err(store_err)
+            self.store
+                .mcp_put(&plugin_blob_scope(user_id), sha256, &b64, now + PLUGIN_TTL)
+                .await
+                .map_err(store_err)
+        }).await
     }
 
     pub(super) async fn get_plugin_blob(&self, user_id: &str, sha256: &str, now: u64) -> Result<Option<Vec<u8>>, ApiErr> {

@@ -2,7 +2,7 @@
 # Signs a release's SHA256SUMS.txt with the Glyph release key (minisign), so
 # updaters trust its checksums only with a valid signature for this
 # repository and tag. Usage: sign-release.sh <file> <owner/repo> <tag>
-# GLYPH_RELEASE_KEY holds the secret key file's contents (repository secret).
+# GLYPH_RELEASE_KEY holds the key contents from the protected release environment.
 set -eu
 file="$1"; repo="$2"; tag="$3"
 if [ -z "${GLYPH_RELEASE_KEY:-}" ]; then

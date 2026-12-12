@@ -168,6 +168,18 @@ pub fn normalize_handle(raw: &str) -> Result<String, &'static str> {
     Ok(h)
 }
 
+pub(crate) fn check_session_ban(svc: &Services, device: &Device, now: u64) -> Result<(), ApiErr> {
+    use crate::bans::BanKind;
+    if let Some(ban) = svc.config.bans.bans.iter().find(|b| b.live(now) && match b.kind {
+        BanKind::Account => b.value == device.user_id,
+        BanKind::Device => b.value == device.id,
+        _ => false,
+    }) {
+        return Err(crate::server::banned(ban, now));
+    }
+    Ok(())
+}
+
 fn clean_name(raw: &str) -> String {
     let s: String = raw.chars().filter(|c| !c.is_control()).collect();
     let s = s.trim();
@@ -175,23 +187,10 @@ fn clean_name(raw: &str) -> String {
     if s.is_empty() { "Device".into() } else { s }
 }
 
-/// The service a device belongs to, from the name it signs in with: Glyph
-/// Browser, the Glyph ID page, or the music app (desktop, mobile, Glyph Web).
-pub fn device_service(name: &str) -> &'static str {
-    let n = name.trim().to_ascii_lowercase();
-    if n.starts_with("glyph browser") {
-        "browser"
-    } else if n.starts_with("glyph id") {
-        "id"
-    } else {
-        "music"
-    }
-}
-
-/// Device limit for one service: the ID page has none, every other service
-/// gets the account's limit on its own.
-fn service_limit(user: &User, service: &str) -> Option<u8> {
-    (service != "id").then_some(user.device_limit)
+/// A display name is not a trusted service identity. All current login
+/// routes share the same account capacity, including older service labels.
+pub fn device_service(_name: &str) -> &'static str {
+    "music"
 }
 
 fn clean_platform(raw: &str) -> String {
@@ -515,6 +514,7 @@ impl Accounts {
         let token = req.header("authorization").and_then(|h| h.strip_prefix("Bearer ")).ok_or_else(unauthorized)?;
         let now = svc.rt.now_ms();
         let device = self.device_by_access_or_grace(&hash(token.trim()), now).await?.ok_or_else(unauthorized)?;
+        check_session_ban(svc, &device, now)?;
         if device.access_exp <= now {
             return Err(ApiErr::new(401, "token_expired", "refresh the access token"));
         }
@@ -531,7 +531,7 @@ impl Accounts {
         let token = headers.next()?.1.strip_prefix("Bearer ")?.trim();
         if headers.next().is_some() { return None; }
         if token.len() > 128 { return None; }
-        let device = self.store.device_by_access(&hash(token)).await.ok()??;
+        let device = self.device_by_access_or_grace(&hash(token), svc.rt.now_ms()).await.ok()??;
         if device.access_exp <= svc.rt.now_ms() { return None; }
         let user = self.store.user(&device.user_id).await.ok()??;
         Some((user.id, device))
@@ -641,19 +641,14 @@ impl Accounts {
             app_version: None,
             service: device_service(name).into(),
         };
-        if !self.store.add_device(&device, service_limit(user, &device.service)).await.map_err(store_err)? {
+        if !self.store.add_device(&device, Some(user.device_limit)).await.map_err(store_err)? {
             return Err(ApiErr::new(409, "device_limit", "remove a device first"));
         }
         Ok(Session { access_token: access, refresh_token: refresh, access_expires_in_s: ACCESS_TTL / SEC, device_id: device.id, account: account_of(user) })
     }
 
-    /// `true` when a new device named `device_name` would not fit: its
-    /// service already has as many devices as the limit allows.
-    async fn service_full(&self, user: &User, device_name: &str) -> Result<bool, ApiErr> {
-        let service = device_service(device_name);
-        let Some(limit) = service_limit(user, service) else { return Ok(false) };
-        let n = self.store.devices(&user.id).await.map_err(store_err)?.iter().filter(|d| d.service == service).count();
-        Ok(n >= limit as usize)
+    async fn service_full(&self, user: &User, _name: &str) -> Result<bool, ApiErr> {
+        Ok(self.store.devices(&user.id).await.map_err(store_err)?.len() >= user.device_limit as usize)
     }
 
     pub async fn handle(&self, svc: &Arc<Services>, req: Request) -> Response {

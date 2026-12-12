@@ -18,7 +18,7 @@ mod media;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use glyph_server_core::admin::host::{AdminHost, HostError};
+use glyph_server_core::admin::host::{AdminHost, AdminRefreshResult, AdminSession, HostError};
 use glyph_server_core::admin::types::{Capabilities, Limits};
 use glyph_server_core::bans::BanList;
 use glyph_server_core::cache::{MinTtlCache, TieredCache};
@@ -634,6 +634,111 @@ impl AdminHost for WorkerHost {
         Capabilities { set_limits: self.db.is_some(), ..Capabilities::default() }
     }
 
+    async fn create_admin_session(&self, sid: &str, session: &AdminSession, _now_s: u64) -> std::result::Result<(), HostError> {
+        let db = self.db.as_ref().ok_or_else(|| HostError::Unsupported("durable admin sessions need the GLYPH_DB binding".into()))?;
+        let key = format!("admin_session:{sid}");
+        let value = serde_json::to_string(session).map_err(|_| HostError::Failed("could not encode the admin session".into()))?;
+        db.prepare("INSERT INTO server_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            .bind(&[key.into(), value.into()])
+            .map_err(|_| HostError::Failed("could not prepare durable admin session storage".into()))?
+            .run()
+            .await
+            .map_err(|_| HostError::Failed("could not save the admin session".into()))?;
+        Ok(())
+    }
+
+    async fn admin_session_active(&self, sid: &str, now_s: u64) -> std::result::Result<bool, HostError> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            value: String,
+        }
+
+        let db = self.db.as_ref().ok_or_else(|| HostError::Unsupported("durable admin sessions need the GLYPH_DB binding".into()))?;
+        let key = format!("admin_session:{sid}");
+        let row = db
+            .prepare("SELECT value FROM server_settings WHERE key = ?1")
+            .bind(&[key.into()])
+            .map_err(|_| HostError::Failed("could not prepare durable admin session storage".into()))?
+            .first::<Row>(None)
+            .await
+            .map_err(|_| HostError::Failed("could not read the admin session".into()))?;
+        let Some(row) = row else { return Ok(false) };
+        let session: AdminSession = serde_json::from_str(&row.value)
+            .map_err(|_| HostError::Failed("the stored admin session is invalid".into()))?;
+        Ok(session.active(now_s))
+    }
+
+    async fn rotate_admin_session(
+        &self,
+        sid: &str,
+        generation: u64,
+        expires_at: u64,
+        now_s: u64,
+    ) -> std::result::Result<AdminRefreshResult, HostError> {
+        let db = self.db.as_ref().ok_or_else(|| HostError::Unsupported("durable admin sessions need the GLYPH_DB binding".into()))?;
+        let key = format!("admin_session:{sid}");
+        let next_generation = generation.checked_add(1);
+        let changed = if let Some(next) = next_generation {
+            db.prepare(
+                "UPDATE server_settings SET value=json_set(value,'$.generation',CAST(?2 AS INTEGER)) \
+                 WHERE key=?1 AND CAST(json_extract(value,'$.generation') AS INTEGER)=CAST(?3 AS INTEGER) \
+                 AND CAST(json_extract(value,'$.expires_at') AS INTEGER)=CAST(?4 AS INTEGER) \
+                 AND json_extract(value,'$.revoked')=0 AND CAST(json_extract(value,'$.expires_at') AS INTEGER)>CAST(?5 AS INTEGER)",
+            )
+            .bind(&[
+                key.clone().into(),
+                (next as f64).into(),
+                (generation as f64).into(),
+                (expires_at as f64).into(),
+                (now_s as f64).into(),
+            ])
+            .map_err(|_| HostError::Failed("could not prepare admin refresh rotation".into()))?
+            .run()
+            .await
+            .map_err(|_| HostError::Failed("could not rotate the admin refresh token".into()))?
+            .meta()
+            .map_err(|_| HostError::Failed("could not inspect admin refresh rotation".into()))?
+            .and_then(|meta| meta.changes)
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        if let (1, Some(next)) = (changed, next_generation) {
+            return Ok(AdminRefreshResult::Rotated(next));
+        }
+
+        // A failed compare against an otherwise active family is reuse. This
+        // unconditional update also wins races with a concurrent valid rotate.
+        let revoked = db
+            .prepare(
+                "UPDATE server_settings SET value=json_set(value,'$.revoked',json('true')) \
+                 WHERE key=?1 AND json_extract(value,'$.revoked')=0 \
+                 AND CAST(json_extract(value,'$.expires_at') AS INTEGER)>CAST(?2 AS INTEGER)",
+            )
+            .bind(&[key.into(), (now_s as f64).into()])
+            .map_err(|_| HostError::Failed("could not prepare admin session revocation".into()))?
+            .run()
+            .await
+            .map_err(|_| HostError::Failed("could not revoke the reused admin session".into()))?
+            .meta()
+            .map_err(|_| HostError::Failed("could not inspect admin session revocation".into()))?
+            .and_then(|meta| meta.changes)
+            .unwrap_or(0);
+        Ok(if revoked == 1 { AdminRefreshResult::Reused } else { AdminRefreshResult::Invalid })
+    }
+
+    async fn revoke_admin_session(&self, sid: &str) -> std::result::Result<(), HostError> {
+        let db = self.db.as_ref().ok_or_else(|| HostError::Unsupported("durable admin sessions need the GLYPH_DB binding".into()))?;
+        let key = format!("admin_session:{sid}");
+        db.prepare("UPDATE server_settings SET value=json_set(value,'$.revoked',json('true')) WHERE key=?1")
+            .bind(&[key.into()])
+            .map_err(|_| HostError::Failed("could not prepare admin session revocation".into()))?
+            .run()
+            .await
+            .map_err(|_| HostError::Failed("could not revoke the admin session".into()))?;
+        Ok(())
+    }
+
     async fn companion_status(&self) -> std::result::Result<glyph_server_core::admin::types::CompanionStatus,HostError> {
         self.companion_call("/internal/status",false).await
     }
@@ -1003,6 +1108,9 @@ async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worke
         if let Ok(Some(mut hit)) = cache.get(ck.clone(), false).await {
             if let Ok(bytes) = hit.bytes().await {
                 if !bytes.is_empty() {
+                    if let Err(err) = server.admit(&request, false).await {
+                        return core_to_worker(glyph_server_core::Response::error(err));
+                    }
                     let headers = Headers::new();
                     headers.set("content-type", "application/x-ndjson; charset=utf-8")?;
                     headers.set("cache-control", "no-store")?;

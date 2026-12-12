@@ -384,6 +384,7 @@ impl Server {
                         if let Some(ban) = svc.config.bans.find(&who, now) {
                             return Err(banned(ban, now));
                         }
+                        crate::accounts::check_session_ban(&svc, &device, now)?;
                         a.mark(&svc, &device, req).await;
                         let sync_base = svc.config.rate_limit_per_min.max(1).saturating_mul(10);
                         let sync_lim = sync_base.saturating_mul(4);
@@ -406,6 +407,7 @@ impl Server {
                         if let Some(ban) = svc.config.bans.find(&who, now) {
                             return Err(banned(ban, now));
                         }
+                        crate::accounts::check_session_ban(&svc, &device, now)?;
                         a.mark(&svc, &device, req).await;
                         if media {
                             self.check_companion(req, &user).await?;
@@ -629,7 +631,7 @@ impl Server {
 }
 
 /// 403 for a banned client. The operator's reason stays private.
-fn banned(ban: &crate::bans::Ban, now: u64) -> ApiErr {
+pub(crate) fn banned(ban: &crate::bans::Ban, now: u64) -> ApiErr {
     let mut e = ApiErr::new(403, "banned", "this server has blocked access for this device or account");
     e.body.retry_after_s = ban.expires_at.map(|t| t.saturating_sub(now).div_ceil(1000));
     e

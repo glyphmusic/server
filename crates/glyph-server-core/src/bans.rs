@@ -20,6 +20,7 @@ pub const MAX_BANS: usize = 10_000;
 pub enum BanKind {
     /// Account id (sessions of this account are refused).
     Account,
+    Device,
     /// IP address or CIDR range as the operator typed it.
     Ip,
     /// [`ip_hash`] of an address a banned account used.
@@ -147,6 +148,7 @@ impl BanList {
         let hw = who.hardware.and_then(hardware_hash);
         let install = who.install.and_then(install_hash);
         self.bans.iter().filter(|b| b.live(now)).find(|b| match b.kind {
+            BanKind::Device => false, // Checked against the authenticated session.
             BanKind::Account => who.account == Some(b.value.as_str()),
             BanKind::Ip => ip.is_some_and(|ip| net_contains(&b.value, ip)),
             BanKind::IpHash => ip_h.as_deref() == Some(b.value.as_str()),

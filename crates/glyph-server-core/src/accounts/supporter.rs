@@ -590,7 +590,9 @@ impl Accounts {
             .map_err(|_| ApiErr::new(500, "storage_error", "corrupt supporter code"))?;
 
         // Single-use: consume the code immediately.
-        self.store.mcp_delete(CODE_SCOPE, &code_hash).await.map_err(store_err)?;
+        if !self.store.consume_entry(CODE_SCOPE, &code_hash, &raw).await.map_err(store_err)? {
+            return Err(ApiErr::new(404, "invalid_code", "supporter code not found or already used"));
+        }
 
         // Link the transaction to this user so a later refund or cancel can reverse it.
         if let Some(ref k) = claim.tx_key {

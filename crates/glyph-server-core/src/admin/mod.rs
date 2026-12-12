@@ -18,7 +18,7 @@ use crate::server::{parse_body, Request, Response, Server};
 use crate::traits::{Method, RateDecision, Services};
 use auth::{ACCESS_TTL_S, REFRESH_TTL_S};
 use glyph_protocol::{ProviderId, PROTOCOL_VERSION};
-use host::HostError;
+use host::{AdminRefreshResult, AdminSession, HostError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use types::*;
@@ -159,6 +159,13 @@ fn host_err(e: HostError) -> ApiErr {
     }
 }
 
+fn session_err(e: HostError) -> ApiErr {
+    let message = match e {
+        HostError::Unsupported(m) | HostError::Failed(m) => m,
+    };
+    ApiErr::new(503, "admin_session_unavailable", message)
+}
+
 fn limited(code: &str, msg: &str, retry: u64) -> ApiErr {
     ApiErr::with_retry(429, code, msg, retry)
 }
@@ -232,10 +239,26 @@ impl Server {
                 let b: RefreshRequest = parse_body(&req)?;
                 let claims = auth::verify_token(&key, &b.refresh_token, 'r', now)
                     .map_err(|_| ApiErr::new(401, "unauthorized", "refresh token is invalid or expired; log in again"))?;
-                if is_revoked(svc, &claims.sid).await {
-                    return Err(ApiErr::new(401, "unauthorized", "this session was logged out"));
+                match self
+                    .host
+                    .rotate_admin_session(&claims.sid, claims.g, claims.exp, now / 1000)
+                    .await
+                    .map_err(session_err)?
+                {
+                    AdminRefreshResult::Rotated(generation) => {
+                        return Ok(Response::json(200, &pair(&key, &claims.sid, generation, now, claims.exp)));
+                    }
+                    AdminRefreshResult::Reused => {
+                        return Err(ApiErr::new(
+                            401,
+                            "unauthorized",
+                            "this session was revoked because a refresh token was reused; log in again",
+                        ));
+                    }
+                    AdminRefreshResult::Invalid => {
+                        return Err(ApiErr::new(401, "unauthorized", "refresh token is invalid or expired; log in again"));
+                    }
                 }
-                return Ok(Response::json(200, &pair(&key, &claims.sid, now)));
             }
             _ => {}
         }
@@ -248,7 +271,7 @@ impl Server {
             .ok_or_else(|| ApiErr::new(401, "unauthorized", "missing bearer token; log in first"))?;
         let caller = match auth::verify_token(&key, token, 'a', now) {
             Ok(claims) => {
-                if is_revoked(svc, &claims.sid).await {
+                if !self.host.admin_session_active(&claims.sid, now / 1000).await.map_err(session_err)? {
                     return Err(ApiErr::new(401, "unauthorized", "this session was logged out"));
                 }
                 Caller::Owner { sid: claims.sid }
@@ -278,7 +301,7 @@ impl Server {
         match route {
             R::Logout => {
                 if let Caller::Owner { sid } = &caller {
-                    cache::put_json(&*svc.cache, &format!("admin:revoked:{sid}"), &true, REFRESH_TTL_S).await;
+                    self.host.revoke_admin_session(sid).await.map_err(session_err)?;
                 }
                 Ok(Response::json(200, &serde_json::json!({"ok": true})))
             }
@@ -664,7 +687,9 @@ impl Server {
         }
         cache::put_json(&*svc.cache, &fail_key, &0u64, 60).await;
         let sid = auth::session_id(key, now, &who);
-        Ok(Response::json(200, &pair(key, &sid, now)))
+        let session = AdminSession { generation: 0, expires_at: now / 1000 + REFRESH_TTL_S, revoked: false };
+        self.host.create_admin_session(&sid, &session, now / 1000).await.map_err(session_err)?;
+        Ok(Response::json(200, &pair(key, &sid, session.generation, now, session.expires_at)))
     }
 
     /// An admin account may not sign out, limit or ban another admin account;
@@ -729,6 +754,9 @@ impl Server {
                 }
                 for d in chosen {
                     let l = Some(format!("{label} / {}", d.name));
+                    if b.target == BanTarget::Device {
+                        wanted.push((BanKind::Device, d.id.clone(), l.clone(), Some(user.id.clone())));
+                    }
                     if b.ip || b.target == BanTarget::Device {
                         if let Some(h) = &d.ip_hash { wanted.push((BanKind::IpHash, h.clone(), l.clone(), Some(user.id.clone()))); }
                     }
@@ -756,6 +784,12 @@ impl Server {
             list.bans.extend(changed.iter().cloned());
             self.host.persist_bans(&list).await.map_err(host_err)?;
             self.update_config(|c| c.bans = Arc::new(list.clone()));
+        }
+        if !b.dry_run && matches!(b.target, BanTarget::Account | BanTarget::Device) {
+            let device = if b.target == BanTarget::Device { b.device.as_deref() } else { None };
+            if let Some(acc) = &self.accounts {
+                acc.admin_revoke(value, device, &list, now).await?;
+            }
         }
         Ok(Response::json(200, &BansResponse { bans: list.bans, changed, dry_run: b.dry_run }))
     }
@@ -815,12 +849,14 @@ impl Server {
     }
 }
 
-fn pair(key: &[u8], sid: &str, now: u64) -> TokenPair {
+fn pair(key: &[u8], sid: &str, generation: u64, now: u64, session_expires_at: u64) -> TokenPair {
+    let remaining = session_expires_at.saturating_sub(now / 1000);
+    let access_ttl = ACCESS_TTL_S.min(remaining);
     TokenPair {
-        access_token: auth::issue(key, 'a', sid, now, ACCESS_TTL_S),
-        access_expires_in_s: ACCESS_TTL_S,
-        refresh_token: auth::issue(key, 'r', sid, now, REFRESH_TTL_S),
-        refresh_expires_in_s: REFRESH_TTL_S,
+        access_token: auth::issue(key, 'a', sid, 0, now, access_ttl),
+        access_expires_in_s: access_ttl,
+        refresh_token: auth::issue(key, 'r', sid, generation, now, remaining),
+        refresh_expires_in_s: remaining,
     }
 }
 
@@ -937,10 +973,6 @@ fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let from = s.find(start)? + start.len();
     let len = s[from..].find(end)?;
     Some(&s[from..from + len])
-}
-
-async fn is_revoked(svc: &Services, sid: &str) -> bool {
-    cache::get_json::<bool>(&*svc.cache, &format!("admin:revoked:{sid}")).await.unwrap_or(false)
 }
 
 /// After a key change: forget cached OAuth tokens and the 10-minute skip marker.

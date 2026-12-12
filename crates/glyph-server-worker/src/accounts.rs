@@ -453,6 +453,19 @@ impl AccountStore for D1Store {
         self.login_where("user_code", user_code).await
     }
 
+    async fn claim_login(&self, login: &Login) -> StoreResult<bool> {
+        self.run("DELETE FROM logins WHERE id=?1 AND poll_hash=?2 AND user_id=?3",
+            &[s(&login.id), s(&login.poll_hash), opt(&login.user_id)]).await.map(|n| n == 1)
+    }
+    async fn consume_entry(&self, scope: &str, key: &str, expected: &str) -> StoreResult<bool> {
+        self.run("DELETE FROM mcp_mailbox WHERE scope=?1 AND key=?2 AND value=?3",
+            &[s(scope), s(key), s(expected)]).await.map(|n| n == 1)
+    }
+    async fn reserve_storage(&self, user: &str, owner: &str, now: u64) -> StoreResult<bool> {
+        self.run("INSERT INTO mcp_mailbox(scope,key,value,expires) VALUES ('storage_write',?1,?2,?3)
+                  ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value, expires=excluded.expires
+                  WHERE mcp_mailbox.expires <= ?4", &[s(user), s(owner), n(now + 600_000), n(now)]).await.map(|n| n == 1)
+    }
     async fn delete_login(&self, id: &str) -> StoreResult<()> {
         self.run("DELETE FROM logins WHERE id = ?1", &[s(id)]).await.map(|_| ())
     }
@@ -492,7 +505,7 @@ impl AccountStore for D1Store {
 
     async fn put_device(&self, d: &Device) -> StoreResult<()> {
         self.run(
-            &format!("INSERT OR REPLACE INTO devices ({DEVICE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+            &format!("UPDATE devices SET ({DEVICE_COLS}) = (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) WHERE id=?1 AND user_id=?2"),
             &[
                 s(&d.id),
                 s(&d.user_id),
@@ -517,12 +530,12 @@ impl AccountStore for D1Store {
 
     async fn add_device(&self, d: &Device, limit: Option<u8>) -> StoreResult<bool> {
         // One statement: the count and the insert cannot interleave with another sign-in.
-        // Only devices of the same service count; no limit is a limit nobody reaches.
+        // All service labels count; no limit is a limit nobody reaches.
         let limit = limit.map_or(1_000_000, u64::from);
         self.run(
             &format!(
                 "INSERT INTO devices ({DEVICE_COLS}) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
-                 WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ?2 AND service = ?15) < ?16"
+                 WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ?2) < ?16"
             ),
             &[
                 s(&d.id),
@@ -681,7 +694,9 @@ impl AccountStore for D1Store {
         struct B {
             b: Option<f64>,
         }
-        let row = self.first::<B>("SELECT SUM(LENGTH(CAST(value AS BLOB))) AS b FROM sync_items WHERE user_id = ?1 AND deleted = 0", &[s(user_id)]).await?;
+        let row = self.first::<B>("SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) +
+            (SELECT COALESCE(SUM(LENGTH(value)), 0) FROM mcp_mailbox WHERE scope = 'plugin_blob:' || ?1) AS b
+            FROM sync_items WHERE user_id = ?1 AND deleted = 0", &[s(user_id)]).await?;
         Ok(row.and_then(|r| r.b).unwrap_or(0.0) as u64)
     }
 

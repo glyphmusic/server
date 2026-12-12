@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Apply account and device bans to session refreshes and cached searches. Count all sessions against the account limit, regardless of device name.
+- Serialize account storage writes and enforce single use for approved logins, supporter codes and signed Companion commands.
+
+- Persist owner sessions across restarts, revoke them on logout and invalidate the session if a refresh token is reused. Existing admin sessions require a fresh login. Worker admin sessions require the D1 binding.
+- Separate release builds from signing and check the tagged commit against main. Configure the protected release environment as described in [Releasing](docs/RELEASING.md) before publishing.
+
 ## 0.16.0 - 2026-12-12
 
 No database migrations in this release.

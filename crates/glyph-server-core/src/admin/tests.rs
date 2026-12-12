@@ -1,5 +1,5 @@
 use super::auth::cheap_hash;
-use super::host::{AdminHost, HostError};
+use super::host::{AdminHost, AdminRefreshResult, AdminSession, HostError};
 use super::*;
 use crate::cache::MemoryCache;
 use crate::testutil::*;
@@ -11,6 +11,7 @@ const PW: &str = "correct horse battery";
 #[derive(Default)]
 struct TestHost {
     keys: Mutex<Vec<BTreeMap<String, Option<String>>>>,
+    sessions: Mutex<BTreeMap<String, AdminSession>>,
     fail: bool,
 }
 
@@ -21,6 +22,36 @@ impl AdminHost for TestHost {
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities { set_keys: true, set_limits: true, logs: true, ..Default::default() }
+    }
+    async fn create_admin_session(&self, sid: &str, session: &AdminSession, now_s: u64) -> Result<(), HostError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, s| s.active(now_s));
+        sessions.insert(sid.to_string(), session.clone());
+        Ok(())
+    }
+    async fn admin_session_active(&self, sid: &str, now_s: u64) -> Result<bool, HostError> {
+        Ok(self.sessions.lock().unwrap().get(sid).is_some_and(|s| s.active(now_s)))
+    }
+    async fn rotate_admin_session(
+        &self,
+        sid: &str,
+        generation: u64,
+        expires_at: u64,
+        now_s: u64,
+    ) -> Result<AdminRefreshResult, HostError> {
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(sid)
+            .map(|s| s.rotate(generation, expires_at, now_s))
+            .unwrap_or(AdminRefreshResult::Invalid))
+    }
+    async fn revoke_admin_session(&self, sid: &str) -> Result<(), HostError> {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(sid) {
+            session.revoked = true;
+        }
+        Ok(())
     }
     async fn persist_keys(&self, v: &BTreeMap<String, Option<String>>) -> Result<Vec<String>, HostError> {
         if self.fail {
@@ -44,6 +75,9 @@ impl AdminHost for TestHost {
             applied:apply,restart_required:false,message:if rdlp{"r-dlp"}else{"companion"}.into()})
     }
     async fn logs(&self, _: usize, after: Option<u64>) -> Result<LogsResponse, HostError> {
+        if self.fail {
+            return Err(HostError::Unsupported("logs unavailable".into()));
+        }
         Ok(LogsResponse { lines: vec!["line".into()], next: after.unwrap_or(0) + 1 })
     }
 }
@@ -205,16 +239,34 @@ fn tokens_gate_everything_expire_and_revoke() {
     );
     assert_eq!(s, 200);
     let p2: TokenPair = serde_json::from_value(v).unwrap();
+    assert_eq!(p2.refresh_expires_in_s, REFRESH_TTL_S - 16 * 60);
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p2.access_token))).0, 200);
     assert_eq!(
         call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.access_token), None)).0,
         401
     );
-    // Logout revokes both access and refresh tokens.
-    assert_eq!(call(&t, req(Method::Post, "/admin/v1/logout", "", Some(&p2.access_token))).0, 200);
-    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p2.access_token))).0, 401);
+    let (s, v, _) = call(
+        &t,
+        req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.refresh_token), None),
+    );
+    assert_eq!(s, 200);
+    let p3: TokenPair = serde_json::from_value(v).unwrap();
+    assert_ne!(p3.refresh_token, p2.refresh_token, "the generation changes even within one second");
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p3.access_token))).0, 200);
+    // Rotation consumes the old refresh generation. Reuse revokes the whole
+    // family, including access and refresh tokens issued by later rotations.
     assert_eq!(
-        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p2.refresh_token), None)).0,
+        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p.refresh_token), None)).0,
+        401
+    );
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p3.access_token))).0, 401);
+
+    let p4 = login(&t);
+    // Logout revokes both access and refresh tokens.
+    assert_eq!(call(&t, req(Method::Post, "/admin/v1/logout", "", Some(&p4.access_token))).0, 200);
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/status", "", Some(&p4.access_token))).0, 401);
+    assert_eq!(
+        call(&t, req(Method::Post, "/admin/v1/refresh", &format!(r#"{{"refresh_token":"{}"}}"#, p4.refresh_token), None)).0,
         401
     );
 }
@@ -366,7 +418,7 @@ fn accounts_list_and_max_accounts_cap() {
     assert!(block_on(store.create_user(&mk_user("u_1", "alice", 1000), None, 1000)).unwrap());
     assert!(block_on(store.create_user(&mk_user("u_2", "bob_music", 2000), None, 2000)).unwrap());
     assert!(block_on(store.create_user(&mk_user("u_3", "charlie", 3000), None, 3000)).unwrap());
-    block_on(store.put_device(&Device {
+    block_on(store.add_device(&Device {
         approximate_location: None,
         id: "d_1".into(),
         user_id: "u_2".into(),
@@ -382,7 +434,7 @@ fn accounts_list_and_max_accounts_cap() {
         hw_hash: None,
         app_version: None,
         service: "music".into(),
-    }))
+    }, None))
     .unwrap();
     block_on(store.push_items("u_2", &[Item {
         kind: "playlist".into(),
@@ -461,9 +513,10 @@ fn status_logs_routing_and_501() {
         Arc::get_mut(&mut h.svc).unwrap().config.admin_password_hash = Some(cheap_hash(PW));
         T { h: harness(all_secrets()), server: Server::from_arc(h.svc.clone()) }
     };
-    let pd = login(&td);
-    assert_eq!(call(&td, req(Method::Get, "/admin/v1/logs", "", Some(&pd.access_token))).0, 501);
-    assert_eq!(call(&td, req(Method::Post, "/admin/v1/update/check", "", Some(&pd.access_token))).0, 501);
+    let (status, body, _) = call(&td, req(Method::Post, "/admin/v1/login", &format!(r#"{{"password":"{PW}"}}"#), None));
+    assert_eq!((status, body["code"].as_str()), (503, Some("admin_session_unavailable")));
+    assert_eq!(call(&tf, req(Method::Get, "/admin/v1/logs", "", Some(&pf.access_token))).0, 501);
+    assert_eq!(call(&tf, req(Method::Post, "/admin/v1/update/check", "", Some(&pf.access_token))).0, 501);
 }
 
 #[test]
@@ -521,9 +574,9 @@ fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
     for (id, handle) in [("u_1", "alice"), ("u_2", "bob"), ("u_3", "carol")] {
         assert!(block_on(store.create_user(&user(id, handle), None, 1)).unwrap());
     }
-    block_on(store.put_device(&device("d_1", "u_1", "gat_alice"))).unwrap();
-    block_on(store.put_device(&device("d_2", "u_2", "gat_bob"))).unwrap();
-    block_on(store.put_device(&device("d_3", "u_3", "gat_carol"))).unwrap();
+    block_on(store.add_device(&device("d_1", "u_1", "gat_alice"), None)).unwrap();
+    block_on(store.add_device(&device("d_2", "u_2", "gat_bob"), None)).unwrap();
+    block_on(store.add_device(&device("d_3", "u_3", "gat_carol"), None)).unwrap();
     let alice = Some("gat_alice");
 
     // Without the role an app sign-in is no admin sign-in (403, so the app
@@ -564,7 +617,8 @@ fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/accounts/bob/admin", r#"{"admin":false}"#, owner)).0, 200);
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/me", "", Some("gat_bob"))).0, 403);
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/bans", r#"{"target":"account","value":"alice"}"#, owner)).0, 200);
-    assert_eq!(call(&t, req(Method::Get, "/admin/v1/me", "", alice)).0, 403);
+    // The ban removes the session, so its token is now unknown.
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/me", "", alice)).0, 401);
     // A handle named "admin" is still a normal account path.
     assert_eq!(route("accounts/admin", Method::Get).unwrap(), R::AccountGet);
 }
@@ -627,8 +681,8 @@ fn admin_lists_profile_images_and_resets_avatar_and_banner() {
     for (id, h) in [("u_1", "alice"), ("u_2", "bob"), ("u_3", "carol")] {
         assert!(block_on(store.create_user(&mk_user(id, h), None, 1)).unwrap());
     }
-    block_on(store.put_device(&mk_dev("d_1", "u_1", "gat_alice"))).unwrap();
-    block_on(store.put_device(&mk_dev("d_2", "u_2", "gat_bob"))).unwrap();
+    block_on(store.add_device(&mk_dev("d_1", "u_1", "gat_alice"), None)).unwrap();
+    block_on(store.add_device(&mk_dev("d_2", "u_2", "gat_bob"), None)).unwrap();
 
     let av_sha = hex("avatar-bytes");
     let bn_sha = hex("banner-bytes");
@@ -786,7 +840,7 @@ fn admin_jams_lists_active_rooms_and_omits_ended_ones() {
             1
         ))
         .unwrap());
-        block_on(store.put_device(&Device {
+        block_on(store.add_device(&Device {
             approximate_location: None,
             id: format!("d_{id}"),
             user_id: id.into(),
@@ -802,7 +856,7 @@ fn admin_jams_lists_active_rooms_and_omits_ended_ones() {
             hw_hash: None,
             app_version: None,
             service: "music".into(),
-        }))
+        }, None))
         .unwrap();
     }
 

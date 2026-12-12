@@ -443,40 +443,43 @@ impl Accounts {
                 let Some(blobs) = &self.blobs else { return Err(ApiErr::not_found("image storage disabled")) };
                 let banner = path.ends_with("banner");
                 self.limit(svc, &format!("prof-img:{}", a.user.id), 20, 600).await?;
-                let new = if m == Method::Put {
-                    let max = if banner { MAX_BANNER } else { MAX_AVATAR };
-                    if req.body.len() > max {
-                        return Err(ApiErr::new(413, "payload_too_large", format!("image larger than {} KB", max / 1024)));
-                    }
-                    let bytes = normalize_image(&req.body, banner)?;
-                    // The old picture is about to go: only the growth counts toward the limit.
-                    let old_len = match if banner { &p.banner } else { &p.avatar } {
-                        Some(o) => blobs.get(&blob_key(&a.user.id, o)).await.map_err(store_err)?.map_or(0, |(b, _)| b.len() as u64),
-                        None => 0,
+                self.storage_write(&a.user.id, svc.rt.now_ms(), async {
+                    let mut p = self.profile_of(&a.user.id).await?;
+                    let new = if m == Method::Put {
+                        let max = if banner { MAX_BANNER } else { MAX_AVATAR };
+                        if req.body.len() > max {
+                            return Err(ApiErr::new(413, "payload_too_large", format!("image larger than {} KB", max / 1024)));
+                        }
+                        let bytes = normalize_image(&req.body, banner)?;
+                        // The old picture is about to go: only the growth counts toward the limit.
+                        let old_len = match if banner { &p.banner } else { &p.avatar } {
+                            Some(o) if p.avatar != p.banner => blobs.get(&blob_key(&a.user.id, o)).await.map_err(store_err)?.map_or(0, |(b, _)| b.len() as u64),
+                            _ => 0,
+                        };
+                        if (bytes.len() as u64) > old_len
+                            && self.used_bytes(&a.user.id).await?.saturating_sub(old_len) + bytes.len() as u64 > super::routes::account_limit(svc)
+                        {
+                            return Err(super::account_full());
+                        }
+                        let sha = hex(&Sha256::digest(&bytes));
+                        blobs.put(&blob_key(&a.user.id, &sha), bytes, "image/webp").await.map_err(store_err)?;
+                        Some(sha)
+                    } else {
+                        None
                     };
-                    if (bytes.len() as u64) > old_len
-                        && self.used_bytes(&a.user.id).await?.saturating_sub(old_len) + bytes.len() as u64 > super::routes::account_limit(svc)
-                    {
-                        return Err(super::account_full());
+                    let slot = if banner { &mut p.banner } else { &mut p.avatar };
+                    let old = std::mem::replace(slot, new.clone());
+                    // Avatar and banner may be the same picture.
+                    let other = if banner { p.avatar.clone() } else { p.banner.clone() };
+                    if let Some(old) = old.filter(|o| Some(o) != new.as_ref() && Some(o) != other.as_ref()) {
+                        blobs.delete_prefix(&blob_key(&a.user.id, &old)).await.map_err(store_err)?;
                     }
-                    let sha = hex(&Sha256::digest(&bytes));
-                    blobs.put(&blob_key(&a.user.id, &sha), bytes, "image/webp").await.map_err(store_err)?;
-                    Some(sha)
-                } else {
-                    None
-                };
-                let slot = if banner { &mut p.banner } else { &mut p.avatar };
-                let old = std::mem::replace(slot, new.clone());
-                // Avatar and banner may be the same picture.
-                let other = if banner { p.avatar.clone() } else { p.banner.clone() };
-                if let Some(old) = old.filter(|o| Some(o) != new.as_ref() && Some(o) != other.as_ref()) {
-                    blobs.delete_prefix(&blob_key(&a.user.id, &old)).await.map_err(store_err)?;
-                }
-                p.updated_at = now;
-                self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
-                let collab = self.collab_owned(&a.user.id).await?;
-                let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
-                Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
+                    p.updated_at = now;
+                    self.store.put_profile(&a.user.id, &p).await.map_err(store_err)?;
+                    let collab = self.collab_owned(&a.user.id).await?;
+                    let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
+                    Ok(Response::json(200, &settings_of(&p, collab, supporter_tier)))
+                }).await
             }
             ("/v1/profile" | "/v1/profile/recent" | "/v1/profile/top" | "/v1/profile/now" | "/v1/profile/artists" | "/v1/profile/avatar" | "/v1/profile/banner", _) => Err(method()),
             _ => Err(ApiErr::not_found("unknown endpoint")),

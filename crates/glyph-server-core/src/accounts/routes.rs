@@ -1,6 +1,18 @@
 use super::*;
 
 impl Accounts {
+    // All quota checks and writes share a durable per-account lease. A unique
+    // owner prevents a late cleanup from releasing the next writer's lease.
+    pub(super) async fn storage_write<T>(&self, user: &str, now: u64, write: impl std::future::Future<Output = Result<T, ApiErr>>) -> Result<T, ApiErr> {
+        let owner = self.token("write_");
+        if !self.store.reserve_storage(user, &owner, now).await.map_err(store_err)? {
+            return Err(ApiErr::unavailable("account storage busy, retry shortly"));
+        }
+        let result = write.await;
+        self.store.consume_entry("storage_write", user, &owner).await.map_err(store_err)?;
+        result
+    }
+
     pub(super) async fn dispatch(&self, svc: &Arc<Services>, req: &Request) -> Result<Response, ApiErr> {
         let path = req.path.trim_end_matches('/');
         if path.starts_with("/v1/devices/playback/") {
@@ -208,8 +220,10 @@ impl Accounts {
                 if self.service_full(&user, &login.device_name).await? {
                     return Ok(Response::json(200, &LoginPollResponse::DeviceLimit));
                 }
+                if !self.store.claim_login(&login).await.map_err(store_err)? {
+                    return Ok(Response::json(200, &LoginPollResponse::Expired));
+                }
                 let session = self.new_device(&user, &login.device_name, &login.platform, now).await?;
-                self.store.delete_login(&login.id).await.map_err(store_err)?;
                 Ok(Response::json(200, &LoginPollResponse::Done { session }))
             }
             ("/v1/account/login/approve", Method::Post) => {
@@ -547,6 +561,7 @@ impl Accounts {
                     .filter(|d| d.refresh_exp > now)
                     .ok_or_else(unauthorized)?;
                 let user = self.store.user(&d.user_id).await.map_err(store_err)?.ok_or_else(unauthorized)?;
+                check_session_ban(svc, &d, now)?;
                 let prev_access_hash = d.access_hash.clone();
                 let prev_refresh_hash = d.refresh_hash.clone();
                 let access = self.token("ga_");
@@ -701,30 +716,32 @@ impl Accounts {
                         rev: i.rev,
                     });
                 }
-                // The whole account has a size limit (however many playlists): a push that
-                // grows it past the limit is refused, one that shrinks it always goes through.
-                let incoming: u64 = items.iter().map(|i| i.value.as_ref().map_or(0, |v| v.len() as u64)).sum();
-                if incoming > 0 {
-                    let keys: Vec<(String, String)> = items.iter().map(|i| (i.kind.clone(), i.key.clone())).collect();
-                    let replaced: u64 = self.store.items(&a.user.id, &keys).await.map_err(store_err)?
-                        .iter().filter(|i| !i.deleted).map(|i| i.value.as_ref().map_or(0, |v| v.len() as u64)).sum();
-                    if incoming > replaced {
-                        let used = self.used_bytes(&a.user.id).await?;
-                        if used.saturating_sub(replaced) + incoming > account_limit(svc) {
-                            return Err(account_full());
+                self.storage_write(&a.user.id, svc.rt.now_ms(), async {
+                    // The whole account has a size limit (however many playlists): a push that
+                    // grows it past the limit is refused, one that shrinks it always goes through.
+                    let incoming: u64 = items.iter().map(|i| i.value.as_ref().map_or(0, |v| v.len() as u64)).sum();
+                    if incoming > 0 {
+                        let keys: Vec<(String, String)> = items.iter().map(|i| (i.kind.clone(), i.key.clone())).collect();
+                        let replaced: u64 = self.store.items(&a.user.id, &keys).await.map_err(store_err)?
+                            .iter().filter(|i| !i.deleted).map(|i| i.value.as_ref().map_or(0, |v| v.len() as u64)).sum();
+                        if incoming > replaced {
+                            let used = self.used_bytes(&a.user.id).await?;
+                            if used.saturating_sub(replaced) + incoming > account_limit(svc) {
+                                return Err(account_full());
+                            }
                         }
                     }
-                }
-                self.store.purge_tombstones(&a.user.id, now.saturating_sub(TOMBSTONE_TTL)).await.map_err(store_err)?;
-                let (accepted, rev) = self.store.push_items(&a.user.id, &items).await.map_err(store_err)?;
-                // The search shows readable shown playlists; a failure must not fail the push.
-                let _ = self.public_after_push(&a.user.id, &items, &accepted).await;
-                let lost: Vec<(String, String)> = items.iter().zip(&accepted).filter(|(_, ok)| !**ok).map(|(i, _)| (i.kind.clone(), i.key.clone())).collect();
-                let stale = if lost.is_empty() { vec![] } else { self.store.items(&a.user.id, &lost).await.map_err(store_err)? };
-                Ok(Response::json(
-                    200,
-                    &SyncPushResponse { rev, accepted: accepted.iter().filter(|a| **a).count() as u32, stale: stale.into_iter().map(to_wire).collect() },
-                ))
+                    self.store.purge_tombstones(&a.user.id, now.saturating_sub(TOMBSTONE_TTL)).await.map_err(store_err)?;
+                    let (accepted, rev) = self.store.push_items(&a.user.id, &items).await.map_err(store_err)?;
+                    // The search shows readable shown playlists; a failure must not fail the push.
+                    let _ = self.public_after_push(&a.user.id, &items, &accepted).await;
+                    let lost: Vec<(String, String)> = items.iter().zip(&accepted).filter(|(_, ok)| !**ok).map(|(i, _)| (i.kind.clone(), i.key.clone())).collect();
+                    let stale = if lost.is_empty() { vec![] } else { self.store.items(&a.user.id, &lost).await.map_err(store_err)? };
+                    Ok(Response::json(
+                        200,
+                        &SyncPushResponse { rev, accepted: accepted.iter().filter(|a| **a).count() as u32, stale: stale.into_iter().map(to_wire).collect() },
+                    ))
+                }).await
             }
             ("/v1/sync/pull", Method::Get) => {
                 let a = self.auth(svc, req).await?;
@@ -809,13 +826,15 @@ impl Accounts {
                 sniff_image(&req.body).ok_or_else(|| ApiErr::bad_request("JPEG, PNG, WebP or GIF only"))?;
                 // Stored as WebP under the name the app gave it (the hash of what it sent).
                 let webp = to_webp(&req.body, 512, 512, MAX_OWN_COVER)?;
-                if blobs.get(&key).await.map_err(store_err)?.is_none()
-                    && self.used_bytes(&a.user.id).await? + webp.len() as u64 > account_limit(svc)
-                {
-                    return Err(account_full());
-                }
-                blobs.put(&key, webp, "image/webp").await.map_err(store_err)?;
-                Ok(Response::json(200, &serde_json::json!({})))
+                self.storage_write(&a.user.id, svc.rt.now_ms(), async {
+                    if blobs.get(&key).await.map_err(store_err)?.is_none()
+                        && self.used_bytes(&a.user.id).await? + webp.len() as u64 > account_limit(svc)
+                    {
+                        return Err(account_full());
+                    }
+                    blobs.put(&key, webp, "image/webp").await.map_err(store_err)?;
+                    Ok(Response::json(200, &serde_json::json!({})))
+                }).await
             }
             Method::Get => {
                 let (bytes, ct) = blobs.get(&key).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such cover"))?;
@@ -852,13 +871,15 @@ impl Accounts {
                 }
                 let ct = sniff_background(&req.body)
                     .ok_or_else(|| ApiErr::bad_request("PNG, JPEG, WebP, GIF, MP4 or WebM only"))?;
-                if blobs.get(&key).await.map_err(store_err)?.is_none()
-                    && self.used_bytes(&a.user.id).await? + req.body.len() as u64 > account_limit(svc)
-                {
-                    return Err(account_full());
-                }
-                blobs.put(&key, req.body.clone(), ct).await.map_err(store_err)?;
-                Ok(Response::json(200, &serde_json::json!({})))
+                self.storage_write(&a.user.id, svc.rt.now_ms(), async {
+                    if blobs.get(&key).await.map_err(store_err)?.is_none()
+                        && self.used_bytes(&a.user.id).await? + req.body.len() as u64 > account_limit(svc)
+                    {
+                        return Err(account_full());
+                    }
+                    blobs.put(&key, req.body.clone(), ct).await.map_err(store_err)?;
+                    Ok(Response::json(200, &serde_json::json!({})))
+                }).await
             }
             Method::Get => {
                 let (bytes, ct) = blobs

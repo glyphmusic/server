@@ -102,13 +102,13 @@ impl ReplayGuard {
 
     /// `false` if `sig` was already used.
     pub fn first_use(&mut self, sig: &str, now_ms: u64) -> bool {
-        while self.seen.front().is_some_and(|(t, _)| now_ms.saturating_sub(*t) > 2 * MAX_SKEW_MS) || self.seen.len() >= Self::CAP {
+        while self.seen.front().is_some_and(|(t, _)| now_ms.saturating_sub(*t) > 2 * MAX_SKEW_MS) {
             self.seen.pop_front();
         }
-        if self.seen.iter().any(|(_, s)| s == sig) {
+        if self.seen.len() >= Self::CAP || self.seen.iter().any(|(_, s)| s.eq_ignore_ascii_case(sig)) {
             return false;
         }
-        self.seen.push_back((now_ms, sig.to_string()));
+        self.seen.push_back((now_ms, sig.to_ascii_lowercase()));
         true
     }
 }
@@ -145,7 +145,7 @@ mod tests {
     fn signatures_are_single_use() {
         let mut g = ReplayGuard::default();
         assert!(g.first_use("a", 0));
-        assert!(!g.first_use("a", 1_000));
+        assert!(!g.first_use("A", 1_000));
         assert!(g.first_use("b", 1_000));
         // Entries older than twice the window are forgotten (and stale anyway).
         assert!(g.first_use("a", 3 * MAX_SKEW_MS));
