@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Song searches start querying providers while loading ranking data. The first results still include demand and listener feedback.
+
 ## 0.15.10 - 2026-12-12
 
 ### Changed

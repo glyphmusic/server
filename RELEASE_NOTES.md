@@ -1,3 +1,7 @@
+# Glyph server Unreleased
+
+- The server starts searching music catalogs sooner and still uses listener feedback to rank the results.
+
 # Glyph server 0.15.10 - 2026-12-12
 
 ### Changed

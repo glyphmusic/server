@@ -314,15 +314,21 @@ pub fn search_stream_page_with_picks(
             if done {
                 return None;
             }
-            if page == 0 && meta.is_none() {
-                let (d, picks) = futures::join!(
-                    bump_query_demand(&svc, &q),
-                    load_query_picks(accounts.as_deref(), &svc, &q_norm),
-                );
-                meta = Some((d, picks));
-            }
             loop {
-                match futs.next().await {
+                // Start providers while the ranking data is being read. Even the
+                // first batch still gets both demand and feedback adjustments.
+                let next = if page == 0 && meta.is_none() {
+                    let (result, demand, picks) = futures::join!(
+                        futs.next(),
+                        bump_query_demand(&svc, &q),
+                        load_query_picks(accounts.as_deref(), &svc, &q_norm),
+                    );
+                    meta = Some((demand, picks));
+                    result
+                } else {
+                    futs.next().await
+                };
+                match next {
                     // Before the end: fast rating pass (cached ratings for all,
                     // bounded 1 s lookup only for unrated tracks).
                     None if !rated => {
