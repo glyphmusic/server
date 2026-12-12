@@ -7,6 +7,7 @@ use crate::update;
 use async_trait::async_trait;
 use glyph_server_core::admin::host::{AdminHost, HostError};
 use glyph_server_core::admin::types::*;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +22,16 @@ pub struct NativeHost {
     pub update_repo: String,
     /// `bans.json` (see [`crate::settings::bans_path`]).
     pub bans_path: PathBuf,
+    /// Durable owner-session revocations, separate from the content cache.
+    pub admin_sessions_dir: PathBuf,
+}
+
+impl NativeHost {
+    fn admin_session_path(&self, sid: &str) -> PathBuf {
+        let digest = Sha256::digest(sid.as_bytes());
+        let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        self.admin_sessions_dir.join(name)
+    }
 }
 
 #[async_trait]
@@ -35,6 +46,30 @@ impl AdminHost for NativeHost {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities { set_keys: true, set_limits: true, cache_clear: true, logs: true, update: true }
+    }
+
+    async fn revoke_owner_session(&self, sid: &str, expires_at_ms: u64) -> Result<bool, HostError> {
+        crate::settings::write_private(&self.admin_session_path(sid), &expires_at_ms.to_string())
+            .map(|_| true)
+            .map_err(|e| HostError::Failed(format!("could not save the admin session revocation: {e}")))
+    }
+
+    async fn owner_session_revoked(&self, sid: &str, now_ms: u64) -> Result<Option<bool>, HostError> {
+        let path = self.admin_session_path(sid);
+        let expires_at_ms = match std::fs::read_to_string(&path) {
+            Ok(value) => value
+                .parse::<u64>()
+                .map_err(|_| HostError::Failed("the admin session revocation store is invalid".into()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
+            Err(e) => {
+                return Err(HostError::Failed(format!("could not read the admin session revocation store: {e}")));
+            }
+        };
+        if expires_at_ms > now_ms {
+            return Ok(Some(true));
+        }
+        let _ = std::fs::remove_file(path);
+        Ok(Some(false))
     }
 
     async fn persist_keys(&self, values: &BTreeMap<String, Option<String>>) -> Result<Vec<String>, HostError> {
@@ -119,6 +154,7 @@ mod tests {
             started: Instant::now(),
             update_repo: "x/y".into(),
             bans_path: dir.path().join("bans.json"),
+            admin_sessions_dir: dir.path().join("admin-sessions"),
         };
         let mut m = BTreeMap::new();
         m.insert("youtube_api_key".to_string(), Some("AIzaSECRET".to_string()));
@@ -148,5 +184,25 @@ mod tests {
         host.persist_keys(&m).await.unwrap();
         assert!(load_file(&host.config_path, true).unwrap().keys.youtube_api_key.is_none());
         assert!(host.uptime_s().is_some());
+    }
+
+    #[tokio::test]
+    async fn owner_session_revocations_survive_host_reconstruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_host = || NativeHost {
+            config_path: dir.path().join("server.toml"),
+            companion_flag: dir.path().join("companion.off"),
+            logs: LogBuffer::new(),
+            started: Instant::now(),
+            update_repo: "x/y".into(),
+            bans_path: dir.path().join("bans.json"),
+            admin_sessions_dir: dir.path().join("admin-sessions"),
+        };
+        let host = make_host();
+        assert_eq!(host.owner_session_revoked("session-a", 100).await.unwrap(), Some(false));
+        assert!(host.revoke_owner_session("session-a", 1_000).await.unwrap());
+        assert_eq!(make_host().owner_session_revoked("session-a", 999).await.unwrap(), Some(true));
+        assert_eq!(make_host().owner_session_revoked("session-b", 999).await.unwrap(), Some(false));
+        assert_eq!(make_host().owner_session_revoked("session-a", 1_000).await.unwrap(), Some(false));
     }
 }

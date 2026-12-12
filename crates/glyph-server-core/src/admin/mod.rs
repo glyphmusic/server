@@ -232,7 +232,7 @@ impl Server {
                 let b: RefreshRequest = parse_body(&req)?;
                 let claims = auth::verify_token(&key, &b.refresh_token, 'r', now)
                     .map_err(|_| ApiErr::new(401, "unauthorized", "refresh token is invalid or expired; log in again"))?;
-                if is_revoked(svc, &claims.sid).await {
+                if self.is_revoked(svc, &claims.sid, now).await? {
                     return Err(ApiErr::new(401, "unauthorized", "this session was logged out"));
                 }
                 return Ok(Response::json(200, &pair(&key, &claims.sid, now)));
@@ -248,7 +248,7 @@ impl Server {
             .ok_or_else(|| ApiErr::new(401, "unauthorized", "missing bearer token; log in first"))?;
         let caller = match auth::verify_token(&key, token, 'a', now) {
             Ok(claims) => {
-                if is_revoked(svc, &claims.sid).await {
+                if self.is_revoked(svc, &claims.sid, now).await? {
                     return Err(ApiErr::new(401, "unauthorized", "this session was logged out"));
                 }
                 Caller::Owner { sid: claims.sid }
@@ -278,7 +278,10 @@ impl Server {
         match route {
             R::Logout => {
                 if let Caller::Owner { sid } = &caller {
-                    cache::put_json(&*svc.cache, &format!("admin:revoked:{sid}"), &true, REFRESH_TTL_S).await;
+                    let expires_at_ms = now.saturating_add(REFRESH_TTL_S.saturating_mul(1000));
+                    if !self.host.revoke_owner_session(sid, expires_at_ms).await.map_err(host_err)? {
+                        cache::put_json(&*svc.cache, &format!("admin:revoked:{sid}"), &true, REFRESH_TTL_S).await;
+                    }
                 }
                 Ok(Response::json(200, &serde_json::json!({"ok": true})))
             }
@@ -939,8 +942,15 @@ fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     Some(&s[from..from + len])
 }
 
-async fn is_revoked(svc: &Services, sid: &str) -> bool {
-    cache::get_json::<bool>(&*svc.cache, &format!("admin:revoked:{sid}")).await.unwrap_or(false)
+impl Server {
+    async fn is_revoked(&self, svc: &Services, sid: &str, now_ms: u64) -> Result<bool, ApiErr> {
+        if let Some(revoked) = self.host.owner_session_revoked(sid, now_ms).await.map_err(host_err)? {
+            return Ok(revoked);
+        }
+        Ok(cache::get_json::<bool>(&*svc.cache, &format!("admin:revoked:{sid}"))
+            .await
+            .unwrap_or(false))
+    }
 }
 
 /// After a key change: forget cached OAuth tokens and the 10-minute skip marker.
