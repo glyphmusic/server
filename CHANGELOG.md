@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.16.1 - 2026-12-12
+
+No new database migrations. Existing owner sessions need a fresh sign-in.
 
 ### Security
 
