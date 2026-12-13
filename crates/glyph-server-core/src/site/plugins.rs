@@ -2,7 +2,7 @@
 //! out like the app's Settings > Plugins page. The page itself is static:
 //! the visitor's browser loads the catalog straight from GitHub (the index of
 //! glyphmusic/plugins and every repo with the topic `glyph-plugin`), the same
-//! way the app does, so nothing here depends on this server's state.
+//! way the app does. Optional download counts come from the same origin.
 //! "Install in Glyph" opens `glyph://plugin/<id>`.
 //!
 //! `/plugins/check` checks a plugin before it is published: the browser loads
@@ -17,7 +17,7 @@ const HTML: &str = include_str!("plugins.html");
 
 /// Like the site's CSP, plus the two GitHub hosts the page reads. `blob:`
 /// runs the plugin rules (`manifest.mjs`) the check page loads from GitHub.
-const CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline' blob:; connect-src https://api.github.com https://raw.githubusercontent.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP: &str = "default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'unsafe-inline' blob:; connect-src 'self' https://api.github.com https://raw.githubusercontent.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /// Plugin ids as the app checks them (`glyph_core::plugins::valid_id`).
 fn valid_id(id: &str) -> bool {
@@ -108,6 +108,8 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("no_match", "No plugin matches \u{201c}{q}\u{201d}.", "Kein Plugin passt zu \u{201e}{q}\u{201c}."),
     ("none_match", "No matches here.", "Hier passt nichts."),
     ("stars", "GitHub stars", "GitHub-Sterne"),
+    ("downloads", "Downloads", "Downloads"),
+    ("downloads_desc", "Each synced account counts once per plugin, including previous installations. Local and unsynced installs are excluded.", "Jedes synchronisierte Konto zählt einmal pro Plugin, auch nach dem Entfernen. Lokale und nicht synchronisierte Installationen zählen nicht."),
     ("stars_desc", "Stars of the plugin's GitHub repository.", "Sterne des GitHub-Repos des Plugins."),
     ("updated", "Last updated", "Zuletzt aktualisiert"),
     ("more", "More", "Mehr"),

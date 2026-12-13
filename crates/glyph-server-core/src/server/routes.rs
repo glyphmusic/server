@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub(super) enum Route {
     Health,
     PluginCampaigns,
+    PluginDownloads,
     Search,
     SearchPick,
     DeezerPlaylists,
@@ -56,6 +57,7 @@ pub(super) enum Route {
 pub(super) fn route(path: &str) -> Option<(Route, Method)> {
     Some(match path.trim_end_matches('/') {
         "/v1/health" => (Route::Health, Method::Get),
+        "/v1/plugins/downloads" => (Route::PluginDownloads, Method::Get),
         "/v1/plugins/campaigns" => (Route::PluginCampaigns, Method::Get),
         "/v1/search" => (Route::Search, Method::Get),
         "/v1/search/playlists" => (Route::DeezerPlaylists, Method::Get),
@@ -155,6 +157,17 @@ pub(super) async fn dispatch(
     member: bool,
 ) -> Result<Response, ApiErr> {
     match route {
+        Route::PluginDownloads => {
+            let accounts = server.accounts.as_ref().ok_or_else(|| ApiErr::unavailable("plugin counts unavailable"))?;
+            let key = "plugins:downloads:v1";
+            if let Some(hit) = cache::get_json::<std::collections::BTreeMap<String, u64>>(&*svc.cache, key).await {
+                return Ok(Response::json(200, &hit));
+            }
+            let counts = accounts.store.plugin_downloads().await
+                .map_err(|_| ApiErr::unavailable("plugin counts unavailable"))?;
+            cache::put_json(&*svc.cache, key, &counts, 300).await;
+            Ok(Response::json(200, &counts))
+        }
         Route::PluginCampaigns => Ok(Response::json(200, &crate::campaigns::response_json())),
         Route::Health => Ok(Response::json(
             200,

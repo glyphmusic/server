@@ -1065,6 +1065,19 @@ impl AccountStore for D1Store {
             .collect())
     }
 
+    async fn record_plugin_download(&self, user: &str, plugin: &str) -> StoreResult<()> {
+        self.run("INSERT OR IGNORE INTO plugin_downloads (plugin, user_id) VALUES (?1, ?2)", &[s(plugin), s(user)])
+            .await
+            .map(|_| ())
+    }
+
+    async fn plugin_downloads(&self) -> StoreResult<std::collections::BTreeMap<String, u64>> {
+        #[derive(Deserialize)]
+        struct Row { plugin: String, total: u64 }
+        let rows = self.all::<Row>("SELECT plugin, count(*) AS total FROM plugin_downloads GROUP BY plugin", &[]).await?;
+        Ok(rows.into_iter().map(|r| (r.plugin, r.total)).collect())
+    }
+
     async fn mcp_put(&self, scope: &str, key: &str, value: &str, expires: u64) -> StoreResult<()> {
         self.run(
             "INSERT OR REPLACE INTO mcp_mailbox (scope, key, value, expires) VALUES (?1, ?2, ?3, ?4)",

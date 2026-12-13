@@ -439,6 +439,15 @@ pub trait AccountStore: MaybeSendSync {
         Ok(Vec::new())
     }
 
+    /// One confirmed catalog install per account, repository and plugin id.
+    async fn record_plugin_download(&self, _user: &str, _plugin: &str) -> StoreResult<()> {
+        Ok(())
+    }
+
+    async fn plugin_downloads(&self) -> StoreResult<BTreeMap<String, u64>> {
+        Err(StoreError("plugin counts unavailable".into()))
+    }
+
     // ---- MCP relay mailbox: short-lived entries per scope (a user id or an
     // internal namespace). Expired entries read as absent.
 
@@ -598,6 +607,7 @@ struct Mem {
     public_playlists: BTreeMap<(String, String), PublicPlaylist>,
     default_limit: Option<u8>,
     admins: Vec<String>,
+    plugin_downloads: std::collections::BTreeSet<(String, String)>,
     mailbox: BTreeMap<(String, String), (String, u64)>,
     artist_follows: BTreeMap<(String, String), u64>,
     user_blocks: std::collections::BTreeSet<(String, String)>,
@@ -720,6 +730,7 @@ impl AccountStore for MemStore {
         if let Some(u) = m.users.remove(user_id) {
             m.holds.insert(u.handle, hold_until);
         }
+        m.plugin_downloads.retain(|(user, _)| user != user_id);
         m.passkeys.retain(|_, p| p.user_id != user_id);
         m.devices.retain(|_, d| d.user_id != user_id);
         m.items.retain(|(u, _, _), _| u != user_id);
@@ -1080,6 +1091,19 @@ impl AccountStore for MemStore {
             .collect();
         v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.owner_id.cmp(&b.owner_id)).then_with(|| a.playlist_id.cmp(&b.playlist_id)));
         Ok(rank_public(v, query_lc, limit, |r| &r.name))
+    }
+
+    async fn record_plugin_download(&self, user: &str, plugin: &str) -> StoreResult<()> {
+        self.m.lock().unwrap().plugin_downloads.insert((user.into(), plugin.into()));
+        Ok(())
+    }
+
+    async fn plugin_downloads(&self) -> StoreResult<BTreeMap<String, u64>> {
+        let mut counts = BTreeMap::new();
+        for (_, plugin) in &self.m.lock().unwrap().plugin_downloads {
+            *counts.entry(plugin.clone()).or_default() += 1;
+        }
+        Ok(counts)
     }
 
     async fn mcp_put(&self, scope: &str, key: &str, value: &str, expires: u64) -> StoreResult<()> {

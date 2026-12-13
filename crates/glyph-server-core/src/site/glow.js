@@ -1,6 +1,6 @@
 // The app's background, ported from glyph/src/visuals: the "Strahl" glow
 // field (field.rs) on a low-res canvas the browser stretches into soft light,
-// and the ASCII layer plus titlebar dot grid (glow.rs) on a full-res canvas.
+// with blurred ASCII light and a separate full-resolution titlebar dot grid.
 // Same ramp, cell size, 5x7 font, thresholds and alphas as the app.
 // Returns `{ palette(dark, mid, bright) }` to tint the field with other
 // colours (a theme plugin's glow, `0xrrggbb` each).
@@ -60,9 +60,15 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
   // is about listening, so the field looks like it does while music plays.
   const level = 1, density = 0.83, threshold = 0.42, dotLevel = 0.32;
   const gctx = glowEl.getContext("2d"), actx = asciiEl.getContext("2d");
-  // ASCII glyphs go on their own layer so the blur is applied once per frame
-  // instead of once per tiny glyph pixel.
+  // The 16 px blur hides individual pixels. Keep each glyph's share of
+  // light in one cell and blur that grid at the glow canvas's resolution.
+  const coverage = FONT.map(glyph => {
+    let count = 0;
+    for (const bits of glyph) for (let x = 0; x < 5; x++) if (bits & (1 << x)) count++;
+    return count / (CW * CH);
+  });
   const layer = document.createElement("canvas"), lctx = layer.getContext("2d");
+  let ink;
   const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   let W = 0, H = 0, dpr = 1, iw = 0, ih = 0, samples = [], img = null, t0 = performance.now();
 
@@ -70,8 +76,12 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
     W = innerWidth; H = innerHeight; dpr = Math.max(1, Math.round(devicePixelRatio || 1));
     iw = Math.max(2, Math.ceil(W / PITCH)); ih = Math.max(2, Math.ceil(H / PITCH));
     glowEl.width = iw; glowEl.height = ih;
-    asciiEl.width = W * dpr; asciiEl.height = H * dpr;
-    layer.width = asciiEl.width; layer.height = asciiEl.height;
+    // putImageData writes the field directly. Only drawImage uses the filter.
+    gctx.filter = `blur(${16 / PITCH}px)`;
+    asciiEl.width = W * dpr; asciiEl.height = titlebarH * dpr;
+    asciiEl.style.height = titlebarH + "px";
+    layer.width = Math.max(1, Math.ceil(W / CW)); layer.height = Math.max(1, Math.ceil(H / CH));
+    ink = lctx.createImageData(layer.width, layer.height);
     img = gctx.createImageData(iw, ih);
     samples = new Array(iw * ih);
   }
@@ -97,8 +107,8 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
     }
     gctx.putImageData(img, 0, 0);
 
-    lctx.clearRect(0, 0, layer.width, layer.height);
-    const p = dpr, sample = (lx, ly) => samples[Math.min(ih - 1, ly / PITCH | 0) * iw + Math.min(iw - 1, lx / PITCH | 0)];
+    ink.data.fill(0);
+    const sample = (lx, ly) => samples[Math.min(ih - 1, ly / PITCH | 0) * iw + Math.min(iw - 1, lx / PITCH | 0)];
     const cols = W / CW | 0, rows = (H / CH | 0) + 1;
     for (let row = 0; row < rows; row++) {
       const ly = row * CH;
@@ -109,24 +119,15 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
         const dv = b * density;
         if (dv < threshold) continue;
         const idx = Math.min(RAMP_LEN - 1, Math.max(1, Math.round(Math.min(dv, 1) * (RAMP_LEN - 1))));
-        const cc = lighten(c, 0.3);
-        lctx.fillStyle = `rgba(${cc[0] * 255 | 0},${cc[1] * 255 | 0},${cc[2] * 255 | 0},${(0.16 + 0.16 * Math.min(dv, 1)) * level})`;
-        const ox = Math.floor((lx + (CW - 5) / 2) * dpr), oy = Math.floor((ly + (CH - 7) / 2) * dpr);
-        const g = FONT[idx];
-        for (let ry = 0; ry < 7; ry++) {
-          const bits = g[ry];
-          if (!bits) continue;
-          for (let rx = 0; rx < 5; rx++) if (bits & (16 >> rx)) lctx.fillRect(ox + rx * p, oy + ry * p, p, p);
-        }
+        const offset = (row * ink.width + col) * 4;
+        for (let i = 0; i < 3; i++) ink.data[offset + i] = (c[i] * 0.7 + 0.3) * 255;
+        ink.data[offset + 3] = coverage[idx] * (0.16 + 0.16 * Math.min(dv, 1)) * level * 255;
       }
     }
-    // The app's background blur (bg_blur 40 % -> 16 px) on the ASCII layer;
-    // the titlebar dots below stay crisp.
-    actx.clearRect(0, 0, asciiEl.width, asciiEl.height);
-    actx.filter = `blur(${16 * dpr}px)`;
-    actx.drawImage(layer, 0, 0);
+    lctx.putImageData(ink, 0, 0);
+    gctx.drawImage(layer, 0, 0, layer.width * CW / PITCH, layer.height * CH / PITCH);
     // Titlebar dot grid: 2 px dots, 4 px pitch, glow colour along the top.
-    actx.filter = "none";
+    actx.clearRect(0, 0, asciiEl.width, asciiEl.height);
     const floor = hex(0x0c1a6b), dotsY = titlebarH / 4 | 0, d = Math.max(1, Math.round(2 * dpr));
     for (let i = 0; i < W / 4; i++) {
       const lx = i * 4 + 1, [b, c] = sample(lx, 6), tint = lerp(floor, c, smooth(0, 0.6, b));
@@ -141,7 +142,19 @@ function glyphGlow(glowEl, asciiEl, titlebarH) {
   addEventListener("resize", () => { resize(); draw(); });
   const api = { palette(a, b, d) { ramps(hex(a), hex(b), hex(d)); draw(); } };
   if (reduce) return api;
-  // The field runs at 15 fps here (the app: 30, ASCII 15); paused while hidden.
-  setInterval(() => { if (!document.hidden) draw(); }, 1000 / 15);
+  // Skip a refresh only if the next one will still arrive within 1/24 s.
+  const maxFrameMs = Math.floor(1000 / 24);
+  let painted = performance.now(), previous, refresh = 0;
+  function frame(now) {
+    // Budget for missed refreshes immediately. Ease back by 0.5 ms per
+    // tick so alternating short and long intervals cannot lock us to 20 fps.
+    if (previous !== undefined) refresh = Math.max(refresh - 0.5, Math.min(maxFrameMs, now - previous));
+    previous = now;
+    requestAnimationFrame(frame);
+    if (document.hidden || now - painted + refresh <= maxFrameMs) return;
+    painted = now;
+    draw();
+  }
+  requestAnimationFrame(frame);
   return api;
 }

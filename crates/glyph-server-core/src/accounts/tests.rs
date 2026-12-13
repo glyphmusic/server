@@ -12,6 +12,27 @@ const ORIGIN: &str = "https://glyph.example";
 const RP: &str = "glyph.example";
 
 #[test]
+fn plugin_downloads_count_accounts_without_exposing_sync_data() {
+    let t = setup();
+    let (a, _, _) = sign_up(&t, "plugin_one");
+    let (b, _, _) = sign_up(&t, "plugin_two");
+    let put = |token: &str, id: &str, source: &str, deleted: bool| {
+        let body = serde_json::json!({"id": id, "source": source, "repo": "GlyphMusic/plugins", "deleted": deleted});
+        let (status, data) = call(&t, Method::Put, &format!("/v1/plugins/sync/{id}"), body, Some(token));
+        assert_eq!(status, 200, "{data}");
+    };
+    for token in [&a.access_token, &a.access_token, &b.access_token] {
+        put(token, "sakura", "marketplace", false);
+    }
+    put(&a.access_token, "private", "own", false);
+    put(&a.access_token, "removed", "marketplace", true);
+    let empty = serde_json::Value::Null;
+    assert_eq!(call(&t, Method::Delete, "/v1/plugins/sync/sakura", empty.clone(), Some(&a.access_token)).0, 200);
+    let result = call(&t, Method::Get, "/v1/plugins/downloads", empty, None);
+    assert_eq!(result, (200, serde_json::json!({"glyphmusic/plugins/sakura": 2})));
+}
+
+#[test]
 fn account_playback_requires_target_ack_and_uses_push_room() {
     {
         let relay = Arc::new(RecPush::default());

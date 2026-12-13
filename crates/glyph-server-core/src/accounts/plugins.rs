@@ -445,6 +445,23 @@ pub fn parse_and_check_own_plugin(args: &Value) -> Result<CheckedOwnPlugin, Stri
 // ------------------------------------------------------------------ HTTP routes & server-side MCP tools
 
 impl Accounts {
+    // Count only applied marketplace entries. An ACK for a tombstone confirms
+    // removal, and an installation requested by MCP can still be pending.
+    async fn record_plugin_download(&self, user: &str, p: &SyncedPlugin) {
+        if p.deleted || p.source != "marketplace" || p.delivered_devices.is_empty() {
+            return;
+        }
+        let Some(repo) = p.repo.as_deref() else { return };
+        let Some((owner, name)) = repo.split_once('/') else { return };
+        if owner.is_empty() || name.is_empty() || repo.len() > 140 || name.contains('/')
+            || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+            return;
+        }
+        let plugin = format!("{}/{}", repo.to_ascii_lowercase(), p.id);
+        // Statistics must never block sync during a rolling server upgrade.
+        let _ = self.store.record_plugin_download(user, &plugin).await;
+    }
+
     pub(super) async fn plugin_route(&self, svc: &Arc<Services>, req: &Request, path: &str) -> Result<Response, ApiErr> {
         let m = req.method;
         if m == Method::Options {
@@ -521,6 +538,7 @@ impl Accounts {
                             .mcp_put(&scope, &key, &serde_json::to_string(&p).unwrap_or_default(), now + PLUGIN_TTL)
                             .await
                             .map_err(store_err)?;
+                        self.record_plugin_download(&a.user.id, &p).await;
                     }
                 }
                 return Ok(Response::json(200, &json!({})));
@@ -545,6 +563,7 @@ impl Accounts {
                         .mcp_put(&scope, &key, &serde_json::to_string(&p).unwrap_or_default(), now + PLUGIN_TTL)
                         .await
                         .map_err(store_err)?;
+                    self.record_plugin_download(&a.user.id, &p).await;
                     self.signal_plugin_sync(&a.user.id, p.target_devices.as_deref(), Some(&a.device.id), now).await;
                     Ok(Response::json(200, &p))
                 }

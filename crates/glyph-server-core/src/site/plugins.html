@@ -365,9 +365,17 @@ const ICONS = /*ICONS*/;
     const i = el("i"); i.style.background = css(c.accent); p.append(i);
     return p;
   }
-  function meta(m, l) {
+  let counts = Promise.resolve(null);
+  async function downloadCount(m, l) {
+    const downloads = await counts;
+    if (!downloads || typeof downloads !== "object" || Array.isArray(downloads) || !l.repo) return null;
+    const n = downloads[l.repo.toLowerCase() + "/" + m.id] ?? 0;
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  function meta(m, l, count = null) {
     const parts = ["v" + m.version];
     if (m.author && m.author.trim()) parts.push(m.author);
+    if (count != null) parts.push(S.downloads + " " + compact(count));
     if (Number.isInteger(l.stars)) parts.push("★ " + compact(l.stars));
     if (!l.checked) parts.push(S.unchecked);
     if (m.description && m.description.trim()) parts.push(m.description);
@@ -423,7 +431,11 @@ const ICONS = /*ICONS*/;
     const r = el("div", "prow"), open = el("a", "po"), tx = el("div", "tx");
     open.href = "/plugins/" + l.manifest.id;
     open.onclick = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); go(open.getAttribute("href")); };
-    tx.append(el("div", "nm trunc", l.manifest.name), el("div", "st trunc", meta(l.manifest, l)));
+    const status = el("div", "st trunc", meta(l.manifest, l));
+    tx.append(el("div", "nm trunc", l.manifest.name), status);
+    downloadCount(l.manifest, l).then(n => {
+      if (n != null && status.isConnected) status.textContent = meta(l.manifest, l, n);
+    });
     open.append(preview(l.manifest), tx);
     const ctl = el("div", "ctl");
     const gh = el("a", "ib s15"); gh.href = repoUrl(l); gh.target = "_blank"; gh.rel = "noopener"; gh.dataset.tip = S.repo; gh.setAttribute("aria-label", S.repo); gh.append(icon("github"));
@@ -530,6 +542,9 @@ const ICONS = /*ICONS*/;
       srow(S.min_app, null, value(m.min_app || "–")),
       srow(S.source_row, null, value(source, true)),
     );
+    downloadCount(m, l).then(n => {
+      if (n != null && info.isConnected) info.append(srow(S.downloads, null, value(String(n)), S.downloads_desc));
+    });
     if (Number.isInteger(l.stars)) info.append(srow(S.stars, null, value(String(l.stars)), S.stars_desc));
     if (l.updated) info.append(srow(S.updated, null, value(l.updated.slice(0, 10))));
     view.append(section(S.details, S.details_desc), info);
@@ -825,6 +840,7 @@ const ICONS = /*ICONS*/;
     if (loading) return;
     loading = true; error = null;
     if (!onCheck()) render();
+    counts = getJson("/v1/plugins/downloads").catch(() => null);
     try { catalog = await load(force); } catch (e) { error = e.message || String(e); }
     loading = false;
     if (!onCheck()) render();
