@@ -157,13 +157,32 @@ function configHelp() {
     '','Values:',...Object.entries(VARS).map(([k,v])=>`  ${k.padEnd(pad)}  ${v.help}`),
     '','Secrets:',...Object.entries(SECRETS).map(([k,v])=>`  ${k.padEnd(pad)}  ${v}`)].join('\n');
 }
-function configure(file,action,name,value,{run=wrangler,log=console.log}={}) {
+function configure(file,action,name,value,{run=wrangler,log=console.log,json=false,dryRun=false}={}) {
   file=path.resolve(file);
   if(!fs.existsSync(file)) throw new Error(`${file} not found; run glyph setup cloudflare first or pass --config.`);
   if(path.extname(file)!=='.json') throw new Error('Only generated wrangler.json projects can be changed here; edit TOML projects by hand.');
   const config=readConfig(file);config.vars=config.vars||{};
   const key=String(name||'').toUpperCase();
+  const warnings=[];
+  const warn=message=>json?warnings.push(message):log(message);
+  const save=(key,previous)=>{
+    if(!dryRun) writeConfig(file,config);
+    if(json) log(JSON.stringify({path:file,key,previous:previous??null,value:config.vars[key]??null,dry_run:dryRun,warnings}));
+    else if(dryRun) log(`Dry run. Would change ${key} from ${previous??'(default)'} to ${config.vars[key]??'(default)'} in ${file}.`);
+    else log(`${key} ${action==='unset'?'removed':'= '+config.vars[key]} in ${file}. Run glyph deploy --config ${file} to apply.`);
+  };
+  if(action==='get') {
+    if(!VARS[key]) throw new Error('Unknown Worker setting. See glyph cloudflare --help.');
+    log(json?JSON.stringify({key,value:config.vars[key]??null,help:VARS[key].help}):config.vars[key]??'(default)');
+    return;
+  }
   if(action==='list') {
+    if(json) {
+      const settings=Object.entries(VARS).map(([key,v])=>({key,value:config.vars[key]??null,help:v.help}));
+      const domains=(config.routes||[]).filter(r=>r.custom_domain).map(r=>r.pattern);
+      log(JSON.stringify({path:file,settings,domains}));
+      return;
+    }
     for(const [k,v] of Object.entries(VARS)) log(`${k} = ${config.vars[k]??'(default)'}\n    ${v.help}`);
     const custom=Object.keys(config.vars).filter(k=>!VARS[k]);
     if(custom.length) log(`other vars: ${custom.join(', ')}`);
@@ -172,20 +191,25 @@ function configure(file,action,name,value,{run=wrangler,log=console.log}={}) {
     return;
   }
   if(action==='set' || action==='unset') {
+    const previous=config.vars[key];
     if(!VARS[key]) throw new Error(`Unknown value ${name||''}. ${SECRETS[key]?`${key} is a secret: glyph cloudflare secret ${key}`:'See glyph cloudflare --help.'}`);
     if(action==='set') {
       const v=String(value??'').trim().replace(/\/$/,'');
       if(!VARS[key].check(v)) throw new Error(`${key}: invalid value. ${VARS[key].help}`);
-      if(key==='PUBLIC_ORIGIN' && config.vars.PUBLIC_ORIGIN && config.vars.PUBLIC_ORIGIN!==v) log(PASSKEY_WARNING);
+      if(key==='PUBLIC_ORIGIN' && previous && previous!==v) warn(PASSKEY_WARNING);
       config.vars[key]=v;
     } else delete config.vars[key];
-    writeConfig(file,config);
-    log(`${key} ${action==='set'?'= '+config.vars[key]:'removed'} in ${file}. Run glyph deploy --config ${file} to apply.`);
+    save(key,previous);
     return;
   }
   if(action==='secret') {
     if(!SECRETS[key]) throw new Error(`Unknown secret ${name||''}. ${VARS[key]?`${key} is a plain value: glyph cloudflare set ${key} <value>`:'See glyph cloudflare --help.'}`);
-    if(key==='GLYPH_SERVER_BEARER') log(BEARER_WARNING);
+    if(key==='GLYPH_SERVER_BEARER') warn(BEARER_WARNING);
+    if(dryRun) {
+      log(json?JSON.stringify({key,dry_run:true,warnings}):`Dry run. Would store ${key} in Cloudflare.`);
+      return;
+    }
+    if(json) throw new Error('Interactive secret entry requires text mode. Drop --json.');
     run(['secret','put',key,'--config',file]);
     log(`${key} stored in Cloudflare; the Worker uses it right away.`);
     return;
@@ -194,11 +218,11 @@ function configure(file,action,name,value,{run=wrangler,log=console.log}={}) {
     const host=String(name||'').trim().toLowerCase();
     if(!/^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host)) throw new Error('Use a hostname like glyph.example.com (no scheme or path); its zone must be on your Cloudflare account.');
     const origin=`https://${host}`;
-    if(config.vars.PUBLIC_ORIGIN && config.vars.PUBLIC_ORIGIN!==origin) log(PASSKEY_WARNING);
+    const previous=config.vars.PUBLIC_ORIGIN;
+    if(previous && previous!==origin) warn(PASSKEY_WARNING);
     config.routes=[...(config.routes||[]).filter(r=>!r.custom_domain),{pattern:host,custom_domain:true}];
     config.vars.PUBLIC_ORIGIN=origin;
-    writeConfig(file,config);
-    log(`${host} set as custom domain and PUBLIC_ORIGIN. Run glyph deploy --config ${file} to apply.`);
+    save('PUBLIC_ORIGIN',previous);
     return;
   }
   throw new Error('Usage:\n'+configHelp());

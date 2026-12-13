@@ -221,9 +221,18 @@ pub fn default_config_path() -> PathBuf {
     std::env::var_os("GLYPH_CONFIG").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG))
 }
 
+/// TOML diagnostics can include the original source line, including credentials.
+pub fn config_error(path: &Path, text: &str, error: toml::de::Error) -> String {
+    let location = error.span().map(|range| {
+        let line = text.bytes().take(range.start).filter(|b| *b == b'\n').count() + 1;
+        format!(" at line {line}")
+    }).unwrap_or_default();
+    format!("{}: invalid TOML or setting type{location}", path.display())
+}
+
 pub fn load_file(path: &Path, must_exist: bool) -> Result<FileConfig, String> {
     match std::fs::read_to_string(path) {
-        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(s) => toml::from_str(&s).map_err(|e| config_error(path, &s, e)),
         Err(e) if !must_exist && e.kind() == std::io::ErrorKind::NotFound => Ok(FileConfig::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }

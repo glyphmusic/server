@@ -53,6 +53,7 @@ enum R {
     AccountsList,
     AccountGet,
     AccountPut,
+    AccountDelete,
     AccountRevoke,
     AccountProfileReset,
     AccountBadges, AccountCompanion,
@@ -88,6 +89,7 @@ impl R {
                 | R::RdlpCheck
                 | R::RdlpApply
                 | R::AccountRole
+                | R::AccountDelete
         )
     }
 }
@@ -143,6 +145,7 @@ fn route(sub: &str, m: Method) -> Result<R, ApiErr> {
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/admin")) => (R::AccountRole, Post),
         s if s.starts_with("accounts/") && s.ends_with("/revoke") => (R::AccountRevoke, Post),
         s if s.starts_with("accounts/") && m == Put => (R::AccountPut, Put),
+        s if m == Delete && s.strip_prefix("accounts/").is_some_and(|h| !h.is_empty() && !h.contains('/')) => (R::AccountDelete, Delete),
         s if s.starts_with("accounts/") => (R::AccountGet, Get),
         _ => return Err(ApiErr::not_found("unknown admin endpoint")),
     };
@@ -491,7 +494,8 @@ impl Server {
                 &self.host.companion_update(matches!(route,R::RdlpCheck|R::RdlpApply), matches!(route,R::CompanionApply|R::RdlpApply)).await.map_err(host_err)?)),
             R::UpdateCheck => Ok(Response::json(200, &self.host.update_check().await.map_err(host_err)?)),
             R::UpdateApply => Ok(Response::json(200, &self.host.update_apply().await.map_err(host_err)?)),
-            R::AccountDefaultsGet | R::AccountDefaultsPut | R::AccountsList | R::AccountGet | R::AccountPut | R::AccountRevoke | R::AccountProfileReset | R::AccountBadges | R::AccountCompanion | R::AccountRole => {
+            R::AccountDefaultsGet | R::AccountDefaultsPut | R::AccountsList | R::AccountGet | R::AccountPut | R::AccountDelete
+            | R::AccountRevoke | R::AccountProfileReset | R::AccountBadges | R::AccountCompanion | R::AccountRole => {
                 let acc = self.accounts.as_ref().ok_or_else(|| ApiErr::new(501, "not_supported", "accounts are not enabled on this server"))?;
                 let handle = sub.strip_prefix("accounts/").unwrap_or("");
                 let target = handle
@@ -530,6 +534,7 @@ impl Server {
                         Ok(Response::json(200, &acc.admin_list(limit, offset, q, &svc.config.bans, now).await?))
                     }
                     R::AccountGet => Ok(Response::json(200, &acc.admin_account(handle, &svc.config.bans, now).await?)),
+                    R::AccountDelete => Ok(Response::json(200, &acc.admin_delete(handle, parse_body(&req)?, now).await?)),
                     R::AccountRevoke => {
                         let handle = handle.strip_suffix("/revoke").unwrap_or(handle);
                         Ok(Response::json(200, &acc.admin_revoke(handle, parse_body::<RevokeRequest>(&req)?.device.as_deref(), &svc.config.bans, now).await?))

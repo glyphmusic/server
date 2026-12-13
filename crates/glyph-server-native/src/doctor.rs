@@ -3,78 +3,176 @@
 
 use crate::platform::ReqwestClient;
 use crate::settings::{self, Settings};
-use glyph_server_core::admin::{auth, keytest};
+use glyph_server_core::admin::auth;
 use glyph_server_core::Config;
 
+#[derive(serde::Serialize)]
+struct Check {
+    section: &'static str,
+    status: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+}
+
 struct Report {
-    failed: bool,
+    section: &'static str,
+    checks: Vec<Check>,
 }
 
 impl Report {
-    fn ok(&self, msg: impl AsRef<str>) {
-        println!("  [ ok ] {}", msg.as_ref());
+    fn ok(&mut self, message: impl Into<String>) {
+        self.checks.push(Check {
+            section: self.section,
+            status: "ok",
+            message: message.into(),
+            fix: None,
+        });
     }
-    fn warn(&self, msg: impl AsRef<str>, fix: impl AsRef<str>) {
-        println!("  [warn] {}\n         -> {}", msg.as_ref(), fix.as_ref());
+    fn warn(&mut self, message: impl Into<String>, fix: impl Into<String>) {
+        self.checks.push(Check {
+            section: self.section,
+            status: "warning",
+            message: message.into(),
+            fix: Some(fix.into()),
+        });
     }
-    fn fail(&mut self, msg: impl AsRef<str>, fix: impl AsRef<str>) {
-        self.failed = true;
-        println!("  [FAIL] {}\n         -> {}", msg.as_ref(), fix.as_ref());
+    fn fail(&mut self, message: impl Into<String>, fix: impl Into<String>) {
+        self.checks.push(Check {
+            section: self.section,
+            status: "failed",
+            message: message.into(),
+            fix: Some(fix.into()),
+        });
+    }
+
+    fn finish(self, offline: bool, json: bool) -> bool {
+        let failures = self.checks.iter().filter(|c| c.status == "failed").count();
+        let warnings = self.checks.iter().filter(|c| c.status == "warning").count();
+        let ok = failures == 0;
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": ok, "offline": offline, "version": env!("CARGO_PKG_VERSION"),
+                    "failures": failures, "warnings": warnings, "checks": self.checks,
+                })
+            );
+        } else {
+            let mut section = "";
+            for c in self.checks {
+                if c.section != section {
+                    section = c.section;
+                    println!("\n{section}");
+                }
+                println!("  {:7}  {}", c.status, c.message);
+                if let Some(fix) = c.fix {
+                    println!("           {fix}");
+                }
+            }
+            println!("\n{failures} failed, {warnings} warnings.");
+        }
+        ok
     }
 }
 
-async fn health(url: &str) -> Result<glyph_protocol::HealthResponse, String> {
-    let r = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())?
-        .get(format!("{}/v1/health", url.trim_end_matches('/')))
-        .send()
-        .await
-        .map_err(|e| e.without_url().to_string())?;
-    if !r.status().is_success() {
-        return Err(format!("HTTP {}", r.status().as_u16()));
+async fn yt_version(configured: Option<&str>) -> Option<(&str, String)> {
+    let names = configured.into_iter().chain(crate::platform::YTDLP_NAMES);
+    for name in names.filter(|s| !s.trim().is_empty()) {
+        if let Some(version) = crate::diagnostics::tool_version(name, false).await {
+            return Some((name, version));
+        }
     }
-    r.json().await.map_err(|e| e.to_string())
+    None
 }
 
 /// Returns true when nothing failed.
-pub async fn run(s: &Settings) -> bool {
-    let mut r = Report { failed: false };
-    println!("glyph {} doctor\n", env!("CARGO_PKG_VERSION"));
-
-    println!("Config");
+pub async fn run(s: &Settings, offline: bool, json: bool) -> bool {
+    let mut r = Report {
+        section: "Config",
+        checks: Vec::new(),
+    };
+    if !json {
+        println!(
+            "glyph {} doctor{}",
+            env!("CARGO_PKG_VERSION"),
+            if offline { " (offline)" } else { "" }
+        );
+    }
     if s.config_path.exists() {
         r.ok(format!("{} found", s.config_path.display()));
         if settings::is_world_readable(&s.config_path) {
-            r.warn("the config file is readable by other users (it may contain keys)", "run `glyph setup --force` or restrict the file permissions");
+            r.warn(
+                "the config file is readable by other users (it may contain keys)",
+                "run `glyph setup --force` or restrict the file permissions",
+            );
         }
     } else {
-        r.warn(format!("no {} (running with defaults)", s.config_path.display()), "run `glyph setup`");
+        r.warn(
+            format!("no {} (running with defaults)", s.config_path.display()),
+            "run `glyph setup`",
+        );
     }
 
-    println!("\nSources");
+    // Collect independent probes concurrently, render them in a stable order.
+    let port = s.bind.rsplit(':').next().unwrap_or("8787");
+    let local = async {
+        if std::net::TcpListener::bind(&s.bind).is_ok() {
+            return None;
+        }
+        Some(crate::management::health(&format!("http://127.0.0.1:{port}")).await)
+    };
+    let public = async {
+        if offline {
+            return None;
+        }
+        Some(crate::management::health(s.public_url.as_deref()?).await)
+    };
+    let providers = async {
+        if offline {
+            return Vec::new();
+        }
+        let http = ReqwestClient::new();
+        crate::setup::check_keys(&http, &s.secrets).await
+    };
+    let updates = async {
+        if offline {
+            None
+        } else {
+            Some(crate::update::check_info(&s.update_repo).await)
+        }
+    };
+    let (keys, yt, local, public, updates) =
+        tokio::join!(providers, yt_version(s.ytdlp_path.as_deref()), local, public, updates);
+
+    r.section = "Sources";
     let config = Config::new(s.secrets.clone());
     let enabled = config.enabled_providers();
-    r.ok(format!("{} on: {}", enabled.len(), enabled.iter().map(|p| p.display_name()).collect::<Vec<_>>().join(", ")));
-    let http = ReqwestClient::new();
-    for h in crate::setup::PROVIDER_HELP.iter() {
-        if h.fields.iter().all(|(k, _)| s.secrets.get(k).is_some()) {
-            let o = keytest::test_provider(&http, &s.secrets, h.id).await;
-            if o.ok {
-                r.ok(format!("{} key works", h.id.display_name()));
-            } else {
-                r.fail(format!("{} key: {}", h.id.display_name(), o.message), format!("fix it with `glyph remote keys set` or edit {}", s.config_path.display()));
-            }
+    r.ok(format!(
+        "{} on: {}",
+        enabled.len(),
+        enabled.iter().map(|p| p.display_name()).collect::<Vec<_>>().join(", ")
+    ));
+    for (id, o) in keys {
+        if o.ok {
+            r.ok(format!("{} key works", id.display_name()));
+        } else {
+            r.fail(
+                format!("{} key: {}", id.display_name(), o.message),
+                format!(
+                    "fix it with `glyph remote keys set` or edit {}",
+                    s.config_path.display()
+                ),
+            );
         }
     }
 
-    println!("\nyt-dlp (YouTube search and audio)");
-    match crate::platform::resolve_ytdlp(s.ytdlp_path.as_deref()) {
-        Some(bin) => match crate::platform::ytdlp_version(&bin) {
-            Some(v) => r.ok(format!("{bin} {v} ({})", if s.proxy_audio { "search + audio" } else { "search only" })),
-            None => r.warn(format!("found {bin} but it did not answer --version"), "reinstall yt-dlp (https://github.com/yt-dlp/yt-dlp)"),
-        },
+    r.section = "yt-dlp";
+    match yt {
+        Some((bin, v)) => r.ok(format!(
+            "{bin} {v} ({})",
+            if s.proxy_audio { "search + audio" } else { "search only" }
+        )),
         None => r.warn(
             match &s.ytdlp_path {
                 Some(p) => format!("{p} does not work, so YouTube search is off"),
@@ -84,49 +182,77 @@ pub async fn run(s: &Settings) -> bool {
         ),
     }
 
-    println!("\nAudio");
+    r.section = "Audio";
     if s.proxy_audio {
         r.ok("audio is streamed through this server (/v1/audio/...)");
     } else {
-        r.warn("proxy_audio is off: clients fetch provider URLs directly", "set proxy_audio = true in server.toml (needed for YouTube, yt-dlp runs here)");
+        r.warn(
+            "proxy_audio is off: clients fetch provider URLs directly",
+            "set proxy_audio = true in server.toml (needed for YouTube, yt-dlp runs here)",
+        );
     }
 
-    println!("\nAdmin API (remote management)");
+    r.section = "Admin API";
     match &s.admin_password_hash {
-        None => r.warn("off (no admin password)", "run `glyph setup` to set one, then use `glyph remote`"),
+        None => r.warn(
+            "off (no admin password)",
+            "run `glyph setup` to set one, then use `glyph remote`",
+        ),
         Some(h) if auth::is_valid_hash(h) => r.ok("on"),
-        Some(_) => r.fail("admin password hash is invalid, the admin API stays off", "run `glyph hash-password` and paste the result into server.toml"),
+        Some(_) => r.fail(
+            "admin password hash is invalid, the admin API stays off",
+            "run `glyph hash-password` and paste the result into server.toml",
+        ),
     }
 
-    println!("\nNetwork");
-    let port = s.bind.rsplit(':').next().unwrap_or("8787");
-    match std::net::TcpListener::bind(&s.bind) {
-        Ok(_) => r.warn(format!("nothing is listening on {} yet", s.bind), "start it with `glyph-server` or `glyph service install`"),
-        Err(_) => match health(&format!("http://127.0.0.1:{port}")).await {
-            Ok(h) => r.ok(format!("server {} is running on {}", h.server_version, s.bind)),
-            Err(_) if s.tls.is_some() => r.ok(format!("{} is in use (HTTPS server, checked below)", s.bind)),
-            Err(_) => r.fail(format!("{} is used by another program", s.bind), "stop that program or pick another port with --bind"),
-        },
+    r.section = "Network";
+    match local {
+        None => r.warn(
+            format!("nothing is listening on {} yet", s.bind),
+            "start it with `glyph-server` or `glyph service install`",
+        ),
+        Some(Ok(h)) => r.ok(format!("server {} is running on {}", h.server_version, s.bind)),
+        Some(Err(_)) if s.tls.is_some() => r.ok(format!("{} is in use (HTTPS configured)", s.bind)),
+        Some(Err(_)) => r.fail(
+            format!("{} is in use, but the local health check failed", s.bind),
+            "check the listening address or pick another port with --bind",
+        ),
     }
-    match &s.public_url {
-        None => r.warn("no public URL set, so I cannot check reachability from outside", "set public_url in server.toml (e.g. https://glyph.example.com)"),
-        Some(u) => match health(u).await {
-            Ok(h) if h.protocol_version == glyph_protocol::PROTOCOL_VERSION => r.ok(format!("{u} answers (protocol v{})", h.protocol_version)),
+    match (&s.public_url, public) {
+        (None, _) if !offline => r.warn(
+            "no public URL set, so I cannot check reachability from outside",
+            "set public_url in server.toml (e.g. https://glyph.example.com)",
+        ),
+        (Some(u), Some(result)) => match result {
+            Ok(h) if h.protocol_version == glyph_protocol::PROTOCOL_VERSION => {
+                r.ok(format!("{u} answers (protocol v{})", h.protocol_version))
+            }
             Ok(h) => r.fail(
-                format!("{u} speaks protocol v{} but this build speaks v{}", h.protocol_version, glyph_protocol::PROTOCOL_VERSION),
+                format!(
+                    "{u} speaks protocol v{} but this build speaks v{}",
+                    h.protocol_version,
+                    glyph_protocol::PROTOCOL_VERSION
+                ),
                 "update the server: `glyph update`",
             ),
-            Err(e) => r.fail(format!("{u} is not reachable: {e}"), "check DNS, the tunnel / reverse proxy, or port forwarding"),
+            Err(e) => r.fail(
+                format!("{u} is not reachable: {e}"),
+                "check DNS, the tunnel / reverse proxy, or port forwarding",
+            ),
         },
+        _ => {}
     }
 
-    println!("\nUpdates");
-    match crate::update::check_info(&s.update_repo).await {
-        Ok(i) if i.update_available => r.warn(i.message, "run `glyph update`"),
-        Ok(i) => r.ok(i.message),
-        Err(e) => r.warn(format!("could not check for updates: {e}"), "check the internet connection"),
+    if let Some(result) = updates {
+        r.section = "Updates";
+        match result {
+            Ok(i) if i.update_available => r.warn(i.message, "run `glyph update`"),
+            Ok(i) => r.ok(i.message),
+            Err(e) => r.warn(
+                format!("could not check for updates: {e}"),
+                "check the internet connection",
+            ),
+        }
     }
-
-    println!("\n{}", if r.failed { "Some checks failed. Fix the [FAIL] lines above." } else { "All good." });
-    !r.failed
+    r.finish(offline, json)
 }

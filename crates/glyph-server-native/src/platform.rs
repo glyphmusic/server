@@ -250,7 +250,7 @@ impl TokioCommands {
 }
 
 /// Candidate names for yt-dlp, in the order they are tried.
-const YTDLP_NAMES: [&str; 4] = ["yt-dlp", "yt-dlp.exe", "yt_dlp", "youtube-dl"];
+pub(crate) const YTDLP_NAMES: [&str; 4] = ["yt-dlp", "yt-dlp.exe", "yt_dlp", "youtube-dl"];
 
 /// Which yt-dlp to run: the configured path if it works, else the first
 /// candidate that answers `--version`. `None` = not installed.

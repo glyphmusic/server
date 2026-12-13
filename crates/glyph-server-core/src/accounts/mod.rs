@@ -804,6 +804,7 @@ impl Accounts {
         let u = self.store.user_by_handle(&handle).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such account"))?;
         let devices = self.store.devices(&u.id).await.map_err(store_err)?;
         let used_bytes = self.used_bytes(&u.id).await?;
+        let (followers, following, _, _) = self.store.user_follow_stats(&u.id, None).await.map_err(store_err)?;
         let banned = bans.bans.iter().any(|b| b.kind == BanKind::Account && b.value == u.id && b.live(now));
         let admin = self.store.admins().await.map_err(store_err)?.contains(&u.id);
         let prof = self.store.profile(&u.id).await.map_err(store_err)?;
@@ -816,6 +817,8 @@ impl Accounts {
             device_limit_set: (u.device_limit_set > 0).then_some(u.device_limit_set),
             devices: devices.into_iter().map(|d| AdminDevice { id: d.id, name: d.name, platform: d.platform, last_seen: d.last_seen, hardware: d.hw_hash, ip_known: d.ip_hash.is_some(), app_version: d.app_version }).collect(),
             used_bytes,
+            followers: Some(followers),
+            following: Some(following),
             banned,
             admin,
             companion_blocked,
@@ -823,6 +826,35 @@ impl Accounts {
             badges: prof.as_ref().map(|p| p.badges.clone()).unwrap_or_default(),
             banner: prof.and_then(|p| p.banner),
         })
+    }
+
+    pub(crate) async fn admin_delete(
+        &self,
+        handle: &str,
+        request: crate::admin::types::AccountDeleteRequest,
+        now: u64,
+    ) -> Result<crate::admin::types::AccountDeleteResponse, ApiErr> {
+        let handle = normalize_handle(handle).map_err(|_| ApiErr::not_found("no such account"))?;
+        if normalize_handle(&request.confirm_handle).as_ref() != Ok(&handle) {
+            return Err(ApiErr::bad_request("confirm_handle does not match"));
+        }
+        let user = self.store.user_by_handle(&handle).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such account"))?;
+        if request.expected_id.as_ref().is_some_and(|id| id != &user.id) {
+            return Err(ApiErr::new(409, "account_changed", "this handle belongs to a different account"));
+        }
+        self.delete_account(&user.id, now).await?;
+        Ok(crate::admin::types::AccountDeleteResponse { id: user.id, handle, deleted: true })
+    }
+
+    /// Serialize with uploads and sync. If object removal fails the account
+    /// stays addressable so the caller can retry the same deletion.
+    async fn delete_account(&self, id: &str, now: u64) -> Result<(), ApiErr> {
+        self.storage_write(id, now, async {
+            if let Some(blobs) = &self.blobs {
+                blobs.delete_prefix(&format!("users/{id}/")).await.map_err(store_err)?;
+            }
+            self.store.delete_user(id, now + HANDLE_HOLD).await.map_err(store_err)
+        }).await
     }
 
     pub(crate) async fn companion_blocked(&self, user: &str, now: u64) -> Result<bool, ApiErr> {

@@ -432,18 +432,11 @@ impl Accounts {
             ("/v1/account/link/delete", Method::Post) => {
                 self.limit(svc, &format!("acct-link-del:{ip}"), 10, 600).await?;
                 let r: LinkDeleteReq = json_body(req, 1024)?;
-                let (login, user) = self.link_login(svc, &r.login_id).await?;
+                let (_, user) = self.link_login(svc, &r.login_id).await?;
                 if r.confirm_handle.trim().trim_start_matches('@').to_ascii_lowercase() != user.handle {
                     return Err(ApiErr::new(400, "handle_mismatch", "confirm_handle does not match"));
                 }
-                if let Some(b) = &self.blobs {
-                    b.delete_prefix(&format!("users/{}/", user.id)).await.map_err(store_err)?;
-                }
-                self.store.delete_user(&user.id, now + HANDLE_HOLD).await.map_err(store_err)?;
-                let vh = crate::artist::account_voter_hash(&user.id);
-                let _ = self.store.delete_artist_follows_for_voter(&vh).await;
-                let _ = self.store.delete_community_for_voter(&vh).await;
-                self.store.delete_login(&login.id).await.map_err(store_err)?;
+                self.delete_account(&user.id, now).await?;
                 Ok(Response::json(200, &serde_json::json!({ "handle": user.handle, "deleted": true })))
             }
             ("/v1/account/passkey/link", Method::Post) => {
@@ -623,13 +616,7 @@ impl Accounts {
                 if r.confirm_handle.trim().trim_start_matches('@').to_ascii_lowercase() != a.user.handle {
                     return Err(ApiErr::bad_request("confirm_handle does not match"));
                 }
-                if let Some(b) = &self.blobs {
-                    b.delete_prefix(&format!("users/{}/", a.user.id)).await.map_err(store_err)?;
-                }
-                self.store.delete_user(&a.user.id, now + HANDLE_HOLD).await.map_err(store_err)?;
-                let vh = crate::artist::account_voter_hash(&a.user.id);
-                let _ = self.store.delete_artist_follows_for_voter(&vh).await;
-                let _ = self.store.delete_community_for_voter(&vh).await;
+                self.delete_account(&a.user.id, now).await?;
                 Ok(Response::json(200, &serde_json::json!({})))
             }
             ("/v1/account/data", Method::Delete) => {

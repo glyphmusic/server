@@ -10,7 +10,7 @@
 //!   listener can spam a song to the top.
 //! - Deleting a Glyph account removes all rows for that account's `voter_hash`.
 
-use crate::accounts::Accounts;
+use crate::accounts::{store::Voter, Accounts};
 use crate::artist::follow_voter_hash;
 use crate::availability::song_key_for_track;
 use crate::cache;
@@ -121,7 +121,8 @@ pub async fn set_like(
     let Some((song_key, track_json)) = sanitize_track(req.track) else {
         return Ok(());
     };
-    let vh = follow_voter_hash(voter_identity);
+    let voter = Voter::new(voter_identity);
+    let vh = &voter.hash;
     if let RateDecision::Limited { retry_after_s } =
         svc.limiter.check(&format!("community-like:{vh}"), LIKE_TOGGLES_PER_MIN, 60).await
     {
@@ -130,7 +131,7 @@ pub async fn set_like(
     if let Some(acc) = accounts {
         let _ = acc
             .store
-            .set_community_like(&song_key, &track_json, &vh, req.on, svc.rt.now_ms())
+            .set_community_like(&song_key, &track_json, &voter, req.on, svc.rt.now_ms())
             .await;
     }
     Ok(())
@@ -143,7 +144,8 @@ pub async fn sync_likes(
     voter_identity: &str,
     req: CommunityLikesSyncRequest,
 ) -> Result<CommunityLikesSyncResponse, ApiErr> {
-    let vh = follow_voter_hash(voter_identity);
+    let voter = Voter::new(voter_identity);
+    let vh = &voter.hash;
     if let RateDecision::Limited { retry_after_s } =
         svc.limiter.check(&format!("community-likes-sync:{vh}"), LIKES_SYNCS_PER_HOUR, 3600).await
     {
@@ -163,7 +165,7 @@ pub async fn sync_likes(
     }
     let count = entries.len();
     if let Some(acc) = accounts {
-        let _ = acc.store.sync_community_likes(&vh, &entries, svc.rt.now_ms()).await;
+        let _ = acc.store.sync_community_likes(&voter, &entries, svc.rt.now_ms()).await;
     }
     Ok(CommunityLikesSyncResponse { count })
 }
@@ -178,7 +180,8 @@ pub async fn record_play(
     let Some((song_key, track_json)) = sanitize_track(req.track) else {
         return Ok(());
     };
-    let vh = follow_voter_hash(voter_identity);
+    let voter = Voter::new(voter_identity);
+    let vh = &voter.hash;
     if let RateDecision::Limited { retry_after_s } =
         svc.limiter.check(&format!("community-play:{vh}"), PLAYS_PER_HOUR, 3600).await
     {
@@ -191,7 +194,7 @@ pub async fn record_play(
             .record_community_play(
                 &song_key,
                 &track_json,
-                &vh,
+                &voter,
                 day_bucket(now),
                 MAX_PLAYS_PER_SONG_PER_DAY,
                 now,
@@ -324,6 +327,7 @@ mod tests {
         let t1 = sample_track("1", "Starlight", "Muse");
         let t2 = sample_track("2", "Midnight City", "M83");
 
+        block_on(acc.store.create_user(&crate::testutil::test_user("u1", "alice"), None, 1)).unwrap();
         // User 1 (account) + Guest 1 (anonymous install id) like t1; duplicate from User 1 stays 1.
         block_on(set_like(&h.svc, Some(&acc), "acc:u1", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
         block_on(set_like(&h.svc, Some(&acc), "acc:u1", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
@@ -399,6 +403,9 @@ mod tests {
         let h = harness(Secrets::default());
         let acc = test_accounts();
         let t1 = sample_track("1", "Fade Out", "Radiohead");
+        for id in ["u42", "u99"] {
+            block_on(acc.store.create_user(&crate::testutil::test_user(id, id), None, 1)).unwrap();
+        }
 
         block_on(set_like(&h.svc, Some(&acc), "acc:u42", CommunityLikeRequest { track: t1.clone(), on: true })).unwrap();
         block_on(record_play(&h.svc, Some(&acc), "acc:u42", CommunityPlayRequest { track: t1.clone() })).unwrap();

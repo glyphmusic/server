@@ -2,16 +2,18 @@
 
 ```sh
 npm install --global glyph-server
-glyph help
 glyph version
+glyph commands accounts
+glyph doctor --offline
 ```
 
 Node.js 22+ is required. Installation downloads the exact matching native release,
 checks its SHA-256 and version, and supports Windows x64, macOS x64/arm64 and glibc
 Linux x64/arm64. Rust is not required. `glyph-server` remains a compatibility alias.
 
-Every command and flag: https://docs.glyph.my/self-hosting/cli (Markdown for AI
-agents: https://docs.glyph.my/self-hosting/cli.md).
+Use `glyph help` for the main commands and `glyph help accounts list` for
+search and paging options. The [CLI reference](https://docs.glyph.my/self-hosting/cli)
+is also available [as Markdown](https://docs.glyph.my/self-hosting/cli.md).
 
 ## Your own server
 
@@ -31,8 +33,9 @@ repository is required.
 The setup uses the documented [D1 creation/migration commands](https://developers.cloudflare.com/d1/wrangler-commands/)
 and optional [R2 bucket commands](https://developers.cloudflare.com/workers/wrangler/commands/r2/).
 For YouTube, deploy your own [companion](https://github.com/glyphmusic/companion)
-and set `YTDLP_SERVICE_URL` / `YTDLP_SERVICE_TOKEN` with Wrangler's secret commands
-against your generated config. Without a companion the key-free sources still work.
+and use `glyph cloudflare set YTDLP_SERVICE_URL https://companion.example.com`
+and `glyph cloudflare secret YTDLP_SERVICE_TOKEN`. Run `glyph deploy` to apply
+the URL. Without a companion the key-free sources still work.
 
 To host a native server instead: `glyph setup`, then `glyph serve` or
 `glyph service install`. Install yt-dlp and FFmpeg for YouTube/encoded audio;
@@ -42,22 +45,56 @@ use D1; the native server currently has no account storage backend.
 ## Manage and inspect
 
 ```sh
-glyph remote login https://your-server.example
+glyph login https://your-server.example
+glyph servers
+glyph status --quick
+glyph stats
 glyph version all
-glyph version server
-glyph version companion
-glyph version r-dlp
 glyph check companion
-glyph check r-dlp
-glyph check all
-glyph remote limits --require-account true
 ```
 
-The remembered server is used automatically; pass `--server <url>` to select
-another server, or `--local` to inspect this machine's companion and tools.
+`glyph status --quick` skips usage statistics. Run `glyph status` for the full
+overview. Pass `--server <url>` to select another server for one command or
+use `glyph remote use <url>` to change the default. `glyph logout` forgets
+the selected login. On a native server, `glyph logs -n 50 -f` follows logs.
+
+Use `glyph check companion --local` to inspect this machine's tools.
 Companion checks include the running Glyph version, enabled/ready state and the
 installed r-dlp, yt-dlp and FFmpeg versions. Installed tool versions are distinct
 from an image tag or an already-loaded persistent worker.
+
+## Accounts
+
+On a Worker with accounts enabled, search by part of a handle or inspect one
+account. The existing `glyph remote accounts` commands still work.
+
+```sh
+glyph accounts list -q ali --all --json
+glyph accounts show alice
+glyph accounts delete alice --server https://your-server.example --dry-run
+```
+
+The last command only previews deletion. Review the server, account ID, device
+count, storage and follows. Only the server owner can [permanently delete an
+account](https://docs.glyph.my/self-hosting/accounts#delete-an-account).
+Scripts and JSON mode require `--yes` for deletion.
+
+## Scripts and AI agents
+
+```sh
+glyph commands device limit --json
+glyph doctor --offline --json
+glyph config set rate_limit_per_min 120 --dry-run --json
+glyph config get rate_limit_per_min --json
+```
+
+`commands --json` returns the installed command tree as a list with usage,
+arguments and options. Check the [exit code](https://docs.glyph.my/self-hosting/cli#exit-codes)
+alongside stdout. Most live changes skip prompts with `--json`. Use
+`--dry-run` to preview them. Log streaming emits one JSON object per line.
+
+To keep credentials out of shell history, use `glyph login <url> --password-stdin`
+or pipe one line to `glyph config set keys.lastfm_api_key --stdin`.
 
 ## Change options
 
@@ -71,9 +108,10 @@ glyph cloudflare secret LASTFM_API_KEY     # applies at once
 glyph cloudflare domain glyph.example.com
 ```
 
-`glyph config` validates values and shows where each one comes from (file,
-environment variable or default). `glyph cloudflare` only edits generated
-`wrangler.json` projects; live limits still change with `glyph remote`.
+`glyph config` uses the local file by default, even after login. Restart the
+native server to pick up file changes. Use `--server <url>` to edit live limits
+or `--worker-config <path-to-wrangler.json>` for a generated Worker project.
+`glyph cloudflare secret` stores a secret directly in Cloudflare.
 
 ## Updates
 

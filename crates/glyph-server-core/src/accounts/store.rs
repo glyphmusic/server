@@ -50,6 +50,22 @@ pub fn rank_public<T>(rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// Persist only the hash. Check the account in the same statement as a
+/// follow, like or play so a delayed request cannot undo account deletion.
+pub struct Voter {
+    pub hash: String,
+    pub account_id: Option<String>,
+}
+
+impl Voter {
+    pub fn new(identity: &str) -> Self {
+        Self {
+            hash: crate::artist::follow_voter_hash(identity),
+            account_id: identity.strip_prefix("acc:").map(str::to_owned),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
     pub id: String,
@@ -308,7 +324,8 @@ pub trait AccountStore: MaybeSendSync {
         Err(StoreError("admin roles are not supported by this store".into()))
     }
     async fn set_recovery(&self, user_id: &str, hash: &str) -> StoreResult<()>;
-    /// Removes the user and everything it owns; holds the handle until `hold_until`.
+    /// Atomically remove the user, relationships, credentials and hashed
+    /// artist and community votes. Hold the handle until `hold_until`.
     async fn delete_user(&self, user_id: &str, hold_until: u64) -> StoreResult<()>;
 
     async fn passkey(&self, cred_id: &str) -> StoreResult<Option<Passkey>>;
@@ -473,11 +490,11 @@ pub trait AccountStore: MaybeSendSync {
 
     /// Records or removes a Glyph follow for `artist_key` by `voter_hash` and
     /// returns the updated Glyph follower count for `artist_key`.
-    async fn set_artist_follow(&self, _artist_key: &str, _voter_hash: &str, _on: bool, _now: u64) -> StoreResult<u64> {
+    async fn set_artist_follow(&self, _artist_key: &str, _voter: &Voter, _on: bool, _now: u64) -> StoreResult<u64> {
         Ok(0)
     }
     /// Replaces `voter_hash`'s followed artists with `artist_keys`.
-    async fn sync_artist_follows(&self, _voter_hash: &str, _artist_keys: &[String], _now: u64) -> StoreResult<()> {
+    async fn sync_artist_follows(&self, _voter: &Voter, _artist_keys: &[String], _now: u64) -> StoreResult<()> {
         Ok(())
     }
     /// Number of distinct Glyph followers for `artist_key`.
@@ -491,9 +508,6 @@ pub trait AccountStore: MaybeSendSync {
     /// Follower and following counts, then whether the viewer follows this user and vice versa.
     async fn user_follow_stats(&self, _user_id: &str, _viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {
         Ok((0, 0, false, false))
-    }
-    async fn delete_artist_follows_for_voter(&self, _voter_hash: &str) -> StoreResult<()> {
-        Ok(())
     }
 
     // ---- Shared unavailable-track registry (visible to all clients).
@@ -537,7 +551,7 @@ pub trait AccountStore: MaybeSendSync {
         &self,
         _song_key: &str,
         _track_json: &str,
-        _voter_hash: &str,
+        _voter: &Voter,
         _on: bool,
         _now: u64,
     ) -> StoreResult<()> {
@@ -546,7 +560,7 @@ pub trait AccountStore: MaybeSendSync {
     /// Replaces `voter_hash`'s liked songs with `tracks` (`(song_key, track_json)`).
     async fn sync_community_likes(
         &self,
-        _voter_hash: &str,
+        _voter: &Voter,
         _tracks: &[(String, String)],
         _now: u64,
     ) -> StoreResult<()> {
@@ -557,7 +571,7 @@ pub trait AccountStore: MaybeSendSync {
         &self,
         _song_key: &str,
         _track_json: &str,
-        _voter_hash: &str,
+        _voter: &Voter,
         _day_bucket: u64,
         _max_per_day: u32,
         _now: u64,
@@ -624,6 +638,52 @@ struct Mem {
 impl Mem {
     fn blocked(&self, me: &str, other: &str) -> bool {
         self.user_blocks.contains(&(me.into(), other.into())) || self.user_blocks.contains(&(other.into(), me.into()))
+    }
+
+    fn can_vote(&self, voter: &Voter) -> bool {
+        voter.account_id.as_ref().is_none_or(|id| self.users.contains_key(id))
+    }
+
+    fn delete_mailbox(&mut self, user: &User) {
+        let id = user.id.as_str();
+        let scopes = [super::mcp::session_scope(id), super::plugins::plugin_scope(id),
+            super::plugins::plugin_blob_scope(id), format!("playback:{id}")];
+        let field_matches = |raw: &str, field: &str, expected: &str| {
+            serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v[field] == expected)
+        };
+        let hosted: Vec<_> = self.mailbox.iter()
+            .filter(|((scope, key), (value, _))| scope.starts_with("_jam:") && key == "meta" && field_matches(value, "host_id", id))
+            .map(|((scope, _), _)| scope.clone()).collect();
+        self.mailbox.retain(|(scope, key), (value, _)| {
+            if scope == id || scopes.contains(scope) || hosted.contains(scope) {
+                return false;
+            }
+            match scope.as_str() {
+                super::profile::NOW_SCOPE | super::COMPANION_BLOCKED | "_mcp_access" | "_supporter_total" | "_jam_host" => key != id,
+                super::REMEMBER_SCOPE => value != id,
+                super::PREV_ACCESS_SCOPE | super::PREV_REFRESH_SCOPE | "_ws_ticket" => {
+                    !value.split_once(':').is_some_and(|(owner, _)| owner == id)
+                }
+                "_mcp_auth" | "_mcp_code" | "_mcp_token" | "_mcp_refresh" => value != id && !field_matches(value, "user_id", id),
+                "_supporter_tx" => {
+                    // Keep the transaction for duplicate and refund checks.
+                    if let Ok(mut tx) = serde_json::from_str::<serde_json::Value>(value) {
+                        if tx["redeemed_by"] == id {
+                            tx["redeemed_by"] = serde_json::Value::Null;
+                            *value = tx.to_string();
+                        }
+                    }
+                    true
+                }
+                s if s.starts_with("_jam:") => match key.split_once(':') {
+                    Some(("member" | "knock", _)) => !field_matches(value, "id", id),
+                    Some(("ban" | "deny", owner)) => owner != id,
+                    Some(("op", _)) => !field_matches(value, "from", &user.handle),
+                    _ => true,
+                },
+                _ => true,
+            }
+        });
     }
 }
 
@@ -716,7 +776,8 @@ impl AccountStore for MemStore {
         Ok(self.m.lock().unwrap().admins.clone())
     }
     async fn set_admins(&self, ids: &[String]) -> StoreResult<()> {
-        self.m.lock().unwrap().admins = ids.to_vec();
+        let mut m = self.m.lock().unwrap();
+        m.admins = ids.iter().filter(|id| m.users.contains_key(*id)).cloned().collect();
         Ok(())
     }
     async fn set_recovery(&self, user_id: &str, hash: &str) -> StoreResult<()> {
@@ -728,13 +789,22 @@ impl AccountStore for MemStore {
     async fn delete_user(&self, user_id: &str, hold_until: u64) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
         if let Some(u) = m.users.remove(user_id) {
+            m.delete_mailbox(&u);
             m.holds.insert(u.handle, hold_until);
         }
+        m.admins.retain(|id| id != user_id);
         m.plugin_downloads.retain(|(user, _)| user != user_id);
         m.passkeys.retain(|_, p| p.user_id != user_id);
         m.devices.retain(|_, d| d.user_id != user_id);
         m.items.retain(|(u, _, _), _| u != user_id);
-        m.logins.retain(|_, l| l.user_id.as_deref() != Some(user_id));
+        let Mem { logins, mailbox, .. } = &mut *m;
+        logins.retain(|key, l| {
+            let remove = l.user_id.as_deref() == Some(user_id) || l.pending_user_id.as_deref() == Some(user_id);
+            if remove {
+                mailbox.remove(&(super::PAIR_SCOPE.into(), key.clone()));
+            }
+            !remove
+        });
         m.shares.retain(|_, s| s.owner_id != user_id);
         m.profiles.remove(user_id);
         m.members.retain(|(o, _, mem), _| o != user_id && mem != user_id);
@@ -742,26 +812,20 @@ impl AccountStore for MemStore {
         m.public_playlists.retain(|(o, _), _| o != user_id);
         m.user_blocks.retain(|(a, b)| a != user_id && b != user_id);
         m.user_follows.retain(|(a, b), _| a != user_id && b != user_id);
-        m.mailbox.remove(&(super::profile::NOW_SCOPE.to_string(), user_id.to_string()));
-        let sess_scope = format!("mcp_sess:{user_id}");
-        let plugin_scope = format!("plugins:{user_id}");
-        let blob_scope = format!("plugin_blob:{user_id}");
-        let playback_scope = format!("playback:{user_id}");
-        m.mailbox.retain(|(sc, k), _| {
-            sc != user_id
-                && sc != &sess_scope
-                && sc != &plugin_scope
-                && sc != &blob_scope
-                && sc != &playback_scope
-                && !(sc == "_mcp_access" && k == user_id)
-        });
+        let voter = crate::artist::account_voter_hash(user_id);
+        m.artist_follows.retain(|(_, v), _| v != &voter);
+        m.community_likes.retain(|(_, v), _| v != &voter);
+        m.community_plays.retain(|(_, v, _), _| v != &voter);
         Ok(())
     }
     async fn passkey(&self, cred_id: &str) -> StoreResult<Option<Passkey>> {
         Ok(self.m.lock().unwrap().passkeys.get(cred_id).cloned())
     }
     async fn add_passkey(&self, passkey: &Passkey) -> StoreResult<()> {
-        self.m.lock().unwrap().passkeys.insert(passkey.cred_id.clone(), passkey.clone());
+        let mut m = self.m.lock().unwrap();
+        if m.users.contains_key(&passkey.user_id) {
+            m.passkeys.insert(passkey.cred_id.clone(), passkey.clone());
+        }
         Ok(())
     }
     async fn set_sign_count(&self, cred_id: &str, count: u32) -> StoreResult<()> {
@@ -771,7 +835,12 @@ impl AccountStore for MemStore {
         Ok(())
     }
     async fn put_login(&self, login: &Login) -> StoreResult<()> {
-        self.m.lock().unwrap().logins.insert(login.id.clone(), login.clone());
+        let mut m = self.m.lock().unwrap();
+        if login.user_id.as_ref().is_none_or(|id| m.users.contains_key(id))
+            && (!login.link || login.pending_user_id.as_ref().is_some_and(|id| m.users.contains_key(id)))
+        {
+            m.logins.insert(login.id.clone(), login.clone());
+        }
         Ok(())
     }
     async fn login(&self, id: &str) -> StoreResult<Option<Login>> {
@@ -796,7 +865,7 @@ impl AccountStore for MemStore {
     async fn reserve_storage(&self, user: &str, owner: &str, now: u64) -> StoreResult<bool> {
         let mut m = self.m.lock().unwrap();
         let k = ("storage_write".into(), user.to_owned());
-        if m.mailbox.get(&k).is_some_and(|(_, exp)| *exp > now) { return Ok(false); }
+        if !m.users.contains_key(user) || m.mailbox.get(&k).is_some_and(|(_, exp)| *exp > now) { return Ok(false); }
         m.mailbox.insert(k, (owner.into(), now + 600_000));
         Ok(true)
     }
@@ -822,6 +891,7 @@ impl AccountStore for MemStore {
     }
     async fn add_device(&self, device: &Device, limit: Option<u8>) -> StoreResult<bool> {
         let mut m = self.m.lock().unwrap();
+        if !m.users.contains_key(&device.user_id) { return Ok(false); }
         if let Some(limit) = limit {
             if m.devices.values().filter(|d| d.user_id == device.user_id).count() >= limit as usize {
                 return Ok(false);
@@ -967,7 +1037,10 @@ impl AccountStore for MemStore {
         Ok(())
     }
     async fn put_share(&self, share: &Share) -> StoreResult<()> {
-        self.m.lock().unwrap().shares.insert(share.id.clone(), share.clone());
+        let mut m = self.m.lock().unwrap();
+        if m.users.contains_key(&share.owner_id) {
+            m.shares.insert(share.id.clone(), share.clone());
+        }
         Ok(())
     }
     async fn share(&self, id: &str) -> StoreResult<Option<Share>> {
@@ -1027,7 +1100,9 @@ impl AccountStore for MemStore {
     }
     async fn put_invite(&self, invite: &Invite) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
-        if !invite.invitee_id.as_ref().is_some_and(|to| m.blocked(&invite.owner_id, to)) {
+        if m.users.contains_key(&invite.owner_id)
+            && invite.invitee_id.as_ref().is_none_or(|to| m.users.contains_key(to) && !m.blocked(&invite.owner_id, to))
+        {
             m.invites.insert(invite.code.clone(), invite.clone());
         }
         Ok(())
@@ -1140,10 +1215,10 @@ impl AccountStore for MemStore {
         Ok(())
     }
 
-    async fn set_artist_follow(&self, artist_key: &str, voter_hash: &str, on: bool, now: u64) -> StoreResult<u64> {
+    async fn set_artist_follow(&self, artist_key: &str, voter: &Voter, on: bool, now: u64) -> StoreResult<u64> {
         let mut m = self.m.lock().unwrap();
-        let k = (artist_key.to_string(), voter_hash.to_string());
-        if on {
+        let k = (artist_key.to_string(), voter.hash.clone());
+        if on && m.can_vote(voter) {
             m.artist_follows.insert(k, now);
         } else {
             m.artist_follows.remove(&k);
@@ -1151,11 +1226,12 @@ impl AccountStore for MemStore {
         Ok(m.artist_follows.keys().filter(|(a, _)| a == artist_key).count() as u64)
     }
 
-    async fn sync_artist_follows(&self, voter_hash: &str, artist_keys: &[String], now: u64) -> StoreResult<()> {
+    async fn sync_artist_follows(&self, voter: &Voter, artist_keys: &[String], now: u64) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
-        m.artist_follows.retain(|(_, v), _| v != voter_hash);
+        if !m.can_vote(voter) { return Ok(()); }
+        m.artist_follows.retain(|(_, v), _| v != &voter.hash);
         for key in artist_keys {
-            m.artist_follows.insert((key.clone(), voter_hash.to_string()), now);
+            m.artist_follows.insert((key.clone(), voter.hash.clone()), now);
         }
         Ok(())
     }
@@ -1194,7 +1270,7 @@ impl AccountStore for MemStore {
     async fn set_user_follow(&self, follower: &str, followee: &str, on: bool, now: u64) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
         let k = (follower.to_string(), followee.to_string());
-        if on && !m.blocked(follower, followee) {
+        if on && m.users.contains_key(follower) && m.users.contains_key(followee) && !m.blocked(follower, followee) {
             m.user_follows.entry(k).or_insert(now);
         } else {
             m.user_follows.remove(&k);
@@ -1214,11 +1290,6 @@ impl AccountStore for MemStore {
     async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {
         let m = self.m.lock().unwrap();
         Ok(m.artist_follows.keys().filter(|(a, _)| a == artist_key).count() as u64)
-    }
-
-    async fn delete_artist_follows_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
-        self.m.lock().unwrap().artist_follows.retain(|(_, v), _| v != voter_hash);
-        Ok(())
     }
 
     async fn unavailable_tracks_lookup(&self, song_keys: &[String]) -> StoreResult<Vec<String>> {
@@ -1287,31 +1358,33 @@ impl AccountStore for MemStore {
         &self,
         song_key: &str,
         track_json: &str,
-        voter_hash: &str,
+        voter: &Voter,
         on: bool,
         now: u64,
     ) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
+        if !m.can_vote(voter) { return Ok(()); }
         if on {
             m.community_tracks.insert(song_key.to_string(), (track_json.to_string(), now));
-            m.community_likes.insert((song_key.to_string(), voter_hash.to_string()), now);
+            m.community_likes.insert((song_key.to_string(), voter.hash.clone()), now);
         } else {
-            m.community_likes.remove(&(song_key.to_string(), voter_hash.to_string()));
+            m.community_likes.remove(&(song_key.to_string(), voter.hash.clone()));
         }
         Ok(())
     }
 
     async fn sync_community_likes(
         &self,
-        voter_hash: &str,
+        voter: &Voter,
         tracks: &[(String, String)],
         now: u64,
     ) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
-        m.community_likes.retain(|(_, v), _| v != voter_hash);
+        if !m.can_vote(voter) { return Ok(()); }
+        m.community_likes.retain(|(_, v), _| v != &voter.hash);
         for (song_key, track_json) in tracks {
             m.community_tracks.insert(song_key.clone(), (track_json.clone(), now));
-            m.community_likes.insert((song_key.clone(), voter_hash.to_string()), now);
+            m.community_likes.insert((song_key.clone(), voter.hash.clone()), now);
         }
         Ok(())
     }
@@ -1320,16 +1393,17 @@ impl AccountStore for MemStore {
         &self,
         song_key: &str,
         track_json: &str,
-        voter_hash: &str,
+        voter: &Voter,
         day_bucket: u64,
         max_per_day: u32,
         now: u64,
     ) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
+        if !m.can_vote(voter) { return Ok(()); }
         m.community_tracks.insert(song_key.to_string(), (track_json.to_string(), now));
         let entry = m
             .community_plays
-            .entry((song_key.to_string(), voter_hash.to_string(), day_bucket))
+            .entry((song_key.to_string(), voter.hash.clone(), day_bucket))
             .or_insert((0, now));
         entry.0 = entry.0.saturating_add(1).min(max_per_day);
         entry.1 = now;

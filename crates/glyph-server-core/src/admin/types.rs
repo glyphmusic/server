@@ -214,6 +214,21 @@ pub struct AccountLimitRequest {
     pub device_limit: Option<u8>,
 }
 
+/// DELETE /admin/v1/accounts/{handle}. The CLI pins the id it previewed.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountDeleteRequest {
+    pub confirm_handle: String,
+    pub expected_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccountDeleteResponse {
+    pub id: String,
+    pub handle: String,
+    pub deleted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminDevice {
     #[serde(default)]
@@ -246,6 +261,11 @@ pub struct AdminAccount {
     /// Space used by this account (synced data and pictures), in bytes.
     #[serde(default)]
     pub used_bytes: u64,
+    /// Older servers omit both counts.
+    #[serde(default)]
+    pub followers: Option<u64>,
+    #[serde(default)]
+    pub following: Option<u64>,
     /// Whether this account currently has a live account ban.
     #[serde(default)]
     pub banned: bool,

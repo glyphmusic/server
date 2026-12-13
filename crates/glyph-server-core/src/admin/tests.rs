@@ -519,9 +519,8 @@ fn status_logs_routing_and_501() {
     assert_eq!(call(&tf, req(Method::Post, "/admin/v1/update/check", "", Some(&pf.access_token))).0, 501);
 }
 
-#[test]
-fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
-    use crate::accounts::store::{AccountStore, Device, MemStore, User};
+fn dashboard_accounts() -> (T, Arc<crate::accounts::store::MemStore>) {
+    use crate::accounts::store::{AccountStore, Device, MemStore};
     use sha2::{Digest, Sha256};
     let mut t = setup(true, TestHost::default());
     let store = Arc::new(MemStore::default());
@@ -540,19 +539,6 @@ fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
         push: None,
     });
     t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![] }));
-    let user = |id: &str, handle: &str| User {
-        id: id.into(),
-        handle: handle.into(),
-        created_at: 1,
-        device_limit: 5,
-        device_limit_set: 0,
-        rev: 0,
-        purged_rev: 0,
-        recovery_hash: "r".into(),
-        handle_changed_at: 0,
-        pw_salt: None,
-        pw_hash: None,
-    };
     let hex = |s: &str| Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
     let device = |id: &str, user_id: &str, token: &str| Device {
         approximate_location: None,
@@ -572,11 +558,78 @@ fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
         service: "music".into(),
     };
     for (id, handle) in [("u_1", "alice"), ("u_2", "bob"), ("u_3", "carol")] {
-        assert!(block_on(store.create_user(&user(id, handle), None, 1)).unwrap());
+        assert!(block_on(store.create_user(&test_user(id, handle), None, 1)).unwrap());
     }
     block_on(store.add_device(&device("d_1", "u_1", "gat_alice"), None)).unwrap();
     block_on(store.add_device(&device("d_2", "u_2", "gat_bob"), None)).unwrap();
     block_on(store.add_device(&device("d_3", "u_3", "gat_carol"), None)).unwrap();
+    (t, store)
+}
+
+#[test]
+fn owner_deletes_only_the_confirmed_account_and_its_relationships() {
+    use crate::accounts::store::{AccountStore, Login, Voter};
+    let (t, store) = dashboard_accounts();
+    let pair = login(&t);
+    let owner = Some(pair.access_token.as_str());
+    let target = "/admin/v1/accounts/bob";
+    let body = r#"{"confirm_handle":"@Bob","expected_id":"u_2"}"#;
+    let voter = Voter::new("acc:u_2");
+    block_on(async {
+        store.set_admins(&["u_1".into(), "u_2".into()]).await.unwrap();
+        for (a, b) in [("u_1", "u_2"), ("u_2", "u_1"), ("u_1", "u_3")] {
+            store.set_user_follow(a, b, true, 1).await.unwrap();
+        }
+        store.set_user_block("u_3", "u_2", true).await.unwrap();
+        store.set_artist_follow("test", &voter, true, 1).await.unwrap();
+        store.set_artist_follow("test", &Voter::new("id:guest"), true, 1).await.unwrap();
+        store.set_community_like("song", "{}", &voter, true, 1).await.unwrap();
+        store.record_community_play("song", "{}", &voter, 1, 1, 1).await.unwrap();
+        store.collab_add_member("u_1", "playlist", "u_2", 1).await.unwrap();
+        store.record_plugin_download("u_2", "example").await.unwrap();
+        store.put_login(&Login { id: "link".into(), pending_user_id: Some("u_2".into()), link: true, ..Default::default() }).await.unwrap();
+        store.mcp_put("_mcp_refresh", "bob", r#"{"user_id":"u_2"}"#, u64::MAX).await.unwrap();
+        store.mcp_put("_remember", "alice", "u_1", u64::MAX).await.unwrap();
+        store.mcp_put("_remember", "bob", "u_2", u64::MAX).await.unwrap();
+    });
+
+    assert_eq!(call(&t, req(Method::Delete, target, body, None)).0, 401);
+    assert_eq!(call(&t, req(Method::Delete, target, body, Some("gat_alice"))).1["code"], "owner_only");
+    assert_eq!(call(&t, req(Method::Delete, target, "{}", owner)).0, 400);
+    assert_eq!(call(&t, req(Method::Delete, target, r#"{"confirm_handle":"alice"}"#, owner)).0, 400);
+    assert_eq!(call(&t, req(Method::Delete, target, r#"{"confirm_handle":"bob","expected_id":"u_1"}"#, owner)).0, 409);
+    assert_eq!(call(&t, req(Method::Delete, "/admin/v1/accounts/bob/revoke", body, owner)).0, 405);
+    let (_, preview, _) = call(&t, req(Method::Get, target, "", owner));
+    assert_eq!((preview["followers"].as_u64(), preview["following"].as_u64()), (Some(1), Some(1)));
+    let (status, data, _) = call(&t, req(Method::Delete, target, body, owner));
+    assert_eq!(status, 200, "{data}");
+    assert_eq!(data, serde_json::json!({"deleted":true,"handle":"bob","id":"u_2"}));
+    assert_eq!(call(&t, req(Method::Delete, target, body, owner)).0, 404);
+    assert_eq!(call(&t, req(Method::Get, "/admin/v1/me", "", Some("gat_bob"))).0, 401);
+    block_on(async {
+        assert_eq!(store.admins().await.unwrap(), ["u_1"]);
+        // An in-flight follow cannot recreate a link to the deleted account.
+        store.set_user_follow("u_1", "u_2", true, 2).await.unwrap();
+        assert_eq!(store.user_follow_stats("u_1", Some("u_3")).await.unwrap(), (0, 1, false, true));
+        assert!(!store.has_blocks("u_3").await.unwrap());
+        store.sync_artist_follows(&voter, &["test".into()], 2).await.unwrap();
+        store.set_community_like("song", "{}", &voter, true, 2).await.unwrap();
+        store.record_community_play("song", "{}", &voter, 1, 1, 2).await.unwrap();
+        assert_eq!(store.artist_follow_count("test").await.unwrap(), 1);
+        assert!(store.community_most_liked(10).await.unwrap().is_empty());
+        assert!(store.community_most_played(0, 10).await.unwrap().is_empty());
+        assert!(store.collab_members("u_1", "playlist").await.unwrap().is_empty());
+        assert!(store.plugin_downloads().await.unwrap().is_empty());
+        assert!(store.login("link").await.unwrap().is_none());
+        assert!(store.mcp_get("_mcp_refresh", "bob", 1).await.unwrap().is_none());
+        assert!(store.mcp_get("_remember", "bob", 1).await.unwrap().is_none());
+        assert_eq!(store.mcp_get("_remember", "alice", 1).await.unwrap().as_deref(), Some("u_1"));
+    });
+}
+
+#[test]
+fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
+    let (t, _) = dashboard_accounts();
     let alice = Some("gat_alice");
 
     // Without the role an app sign-in is no admin sign-in (403, so the app

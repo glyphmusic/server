@@ -84,10 +84,17 @@ pub async fn check_info(repo: &str) -> Result<UpdateInfo, String> {
 }
 
 pub async fn check_component(repo: &str, installed: &str) -> Result<UpdateInfo, String> {
+    compare_version(repo, installed, &release_version(repo).await?)
+}
+
+pub async fn release_version(repo: &str) -> Result<Version, String> {
     let rel = latest(repo).await?;
-    let remote = parse_version(&rel.tag_name).ok_or_else(|| format!("unparsable tag `{}`", rel.tag_name))?;
+    parse_version(&rel.tag_name).ok_or_else(|| format!("unparsable tag `{}`", rel.tag_name))
+}
+
+pub fn compare_version(repo: &str, installed: &str, remote: &Version) -> Result<UpdateInfo, String> {
     let current = Version::parse(installed).map_err(|_| "installed component has no semantic version")?;
-    let available = remote > current;
+    let available = remote > &current;
     Ok(UpdateInfo {
         current: current.to_string(),
         latest: Some(remote.to_string()),
@@ -95,7 +102,7 @@ pub async fn check_component(repo: &str, installed: &str) -> Result<UpdateInfo, 
         message: if available {
             format!("update available: {current} -> {remote} ({repo})")
         } else {
-            if remote < current {format!("installed {current} is newer than published {remote} ({repo})")}
+            if remote < &current {format!("installed {current} is newer than published {remote} ({repo})")}
             else {format!("{} {current} is up to date",repo.rsplit('/').next().unwrap_or("component"))}
         },
     })

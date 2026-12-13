@@ -13,7 +13,7 @@
 //!   server performs a lightweight 1-request album-list check and incrementally
 //!   fetches tracks only for newly added releases.
 
-use crate::accounts::Accounts;
+use crate::accounts::{store::Voter, Accounts};
 use crate::cache::{self, DAY};
 use crate::merge::{normalize_title, plain_words};
 use crate::providers::{self, build_url, fetch_json};
@@ -363,14 +363,15 @@ pub async fn set_follow(
     let Some(artist_key) = normalize_follow_artist(&req.name) else {
         return Err(crate::ApiErr::bad_request("invalid artist name"));
     };
-    let vh = follow_voter_hash(voter_identity);
+    let voter = Voter::new(voter_identity);
+    let vh = &voter.hash;
     if let RateDecision::Limited { retry_after_s } = svc.limiter.check(&format!("artist-follow:{vh}"), FOLLOW_TOGGLES_PER_MIN, 60).await {
         return Err(crate::ApiErr::rate_limited(retry_after_s));
     }
     let glyph_fans = match accounts {
         Some(acc) => acc
             .store
-            .set_artist_follow(&artist_key, &vh, req.on, svc.rt.now_ms())
+            .set_artist_follow(&artist_key, &voter, req.on, svc.rt.now_ms())
             .await
             .unwrap_or(0),
         None => 0,
@@ -385,7 +386,8 @@ pub async fn sync_follows(
     voter_identity: &str,
     req: ArtistFollowsSyncRequest,
 ) -> Result<ArtistFollowsSyncResponse, crate::ApiErr> {
-    let vh = follow_voter_hash(voter_identity);
+    let voter = Voter::new(voter_identity);
+    let vh = &voter.hash;
     if let RateDecision::Limited { retry_after_s } = svc.limiter.check(&format!("artist-follows-sync:{vh}"), FOLLOW_SYNCS_PER_HOUR, 3600).await {
         return Err(crate::ApiErr::rate_limited(retry_after_s));
     }
@@ -399,7 +401,7 @@ pub async fn sync_follows(
         .collect();
     let count = keys.len();
     if let Some(acc) = accounts {
-        let _ = acc.store.sync_artist_follows(&vh, &keys, svc.rt.now_ms()).await;
+        let _ = acc.store.sync_artist_follows(&voter, &keys, svc.rt.now_ms()).await;
     }
     Ok(ArtistFollowsSyncResponse { count })
 }
@@ -1836,6 +1838,7 @@ mod tests {
         assert_eq!(r1.fans, Some(2_540));
         assert_eq!(r1.glyph_fans, None);
 
+        block_on(acc.store.create_user(&crate::testutil::test_user("u1", "alice"), None, 1)).unwrap();
         // Two distinct Glyph users follow Small Star (duplicate from user 1 stays 1).
         let f1 = block_on(set_follow(&h.svc, Some(&acc), "acc:u1", ArtistFollowRequest { name: "Small Star".into(), on: true })).unwrap();
         assert_eq!(f1.glyph_fans, 1);

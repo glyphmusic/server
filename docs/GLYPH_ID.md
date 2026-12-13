@@ -49,6 +49,17 @@ The page shows:
 All page actions use the normal bearer token. There is no new cookie and no
 CSRF token: the API is not ambient-cookie authenticated.
 
+## Account deletion
+
+The signed-in user confirms their handle when deleting their own account.
+For `@alice`, `DELETE /v1/account` takes `{"confirm_handle":"alice"}`
+and returns HTTP 200 with `{}` on success. A server owner can also
+[delete an account through the admin API](SELF_HOSTING.md#delete-an-account).
+Dashboard access alone does not grant that permission.
+
+Both paths remove synced data, uploads, shares, linked sessions and follow
+connections in both directions. The handle remains reserved for 30 days.
+
 ## Scopes
 
 `crates/glyph-server-core/src/accounts/services.rs` defines the scopes. A scope

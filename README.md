@@ -23,16 +23,21 @@ device limit and every server-side limit.
 
 ```sh
 npm install --global glyph-server
-glyph help
-glyph version all
-glyph check companion
+glyph version
+glyph commands accounts
+glyph doctor --offline
 ```
 
 Node.js 22+; no Rust toolchain is required. `glyph-server` remains an alias.
 Use `glyph setup cloudflare` to create **your own** deployment with the bundled
 Worker, migrations and your Cloudflare account. R2 storage is optional. To host a
 native server instead, use `glyph setup` and `glyph serve`. See
-[npm/README.md](npm/README.md) for all version, check, Docker and update commands.
+[npm/README.md](npm/README.md) for versions, diagnostics and updates.
+
+To manage a running server, use `glyph login https://api.example.com` and
+`glyph status --quick`. The [CLI reference](https://docs.glyph.my/self-hosting/cli)
+covers JSON output, configuration previews and account management. See the
+[operator guide](docs/SELF_HOSTING.md#delete-an-account) before deleting an account.
 
 ## API (v1)
 
@@ -153,7 +158,7 @@ the free Cache API, which is per data center. Rate limits are therefore approxim
 4. Set the Worker's secrets with `wrangler secret put YTDLP_SERVICE_URL` and
    `wrangler secret put YTDLP_SERVICE_TOKEN`. Use the HTTPS base URL of the
    companion and the same secret. Deploy the Worker after configuring both.
-5. For `glyph remote companion status|update`, generate a second, different
+5. For `glyph check companion` and `glyph update companion`, generate a second, different
    secret and set it as `COMPANION_ADMIN_TOKEN` on the companion host and the
    Worker. Without it, management is off and the service secret cannot
    install anything.

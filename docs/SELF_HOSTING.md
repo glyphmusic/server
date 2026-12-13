@@ -193,23 +193,34 @@ D1; a native server has no account backend and the page cannot sign in.
 
 ## 6. Admin CLI and the device limit
 
-The admin API (`/admin/v1/*`) is off until you set an admin password hash:
+The guided `glyph setup cloudflare` flow already sets an admin password hash.
+For a manual deployment, run the following in your own Worker project directory
+to enable the admin API (`/admin/v1/*`).
 
 ```
 glyph hash-password                 # asks for a password, prints a hash
 npx wrangler secret put ADMIN_PASSWORD_HASH  # paste the hash
 ```
 
-The password itself is stored nowhere. Then, from any machine:
+Sign in from any machine with the [Glyph CLI](../npm/README.md).
 
 ```
-glyph remote login https://api.example.com
-glyph remote status
+glyph login https://api.example.com
+glyph servers
+glyph status --quick
+glyph accounts list -q ali --all
+glyph accounts show alice --json
 ```
 
-The login keeps only a refresh token in the OS keychain. Admin logins are rate
-limited and locked for 15 minutes after 5 wrong passwords; the admin API only
-answers over HTTPS.
+The CLI stores a refresh token in the OS keychain. If the keychain is
+unavailable, it warns you and uses a private profile file. It never saves
+your password. Remote logins require HTTPS and lock for 15 minutes after
+five wrong passwords.
+
+The last login selects the default server. Use `--server <url>` to override
+it for one command. `glyph accounts` accepts the same subcommands as
+`glyph remote accounts`. Search with `glyph commands accounts --json` for
+the options supported by your installed CLI.
 
 Note: the admin login verifies the Argon2id hash on the Worker. That is heavier
 than the 10 ms CPU of the Workers free plan allows per request; if the login
@@ -219,12 +230,13 @@ fails with a CPU error there, it needs the Workers Paid plan.
 
 | Command | Effect |
 | --- | --- |
-| `glyph remote accounts default-limit` | show the default |
-| `glyph remote accounts default-limit 5` | set the default for every account without its own limit (1-100) |
-| `glyph remote accounts limit alice 10` | give `@alice` her own limit |
-| `glyph remote accounts limit alice default` | back to the default |
-| `glyph remote accounts show alice` | limit in force, whether it is her own, her devices |
-| `glyph remote accounts admin alice` | `@alice` gets the Server dashboard in the app (`--off` takes it away; stored in D1 `settings`, key `admins`) |
+| `glyph accounts default-limit` | show the default |
+| `glyph accounts default-limit 5` | set the default for every account without its own limit (1 to 100) |
+| `glyph accounts limit alice 10` | give `@alice` a separate limit |
+| `glyph accounts limit alice default` | back to the default |
+| `glyph accounts show alice` | current limit, devices, storage, follows and badges |
+| `glyph accounts revoke alice <device-id>` | sign out one device. Omit the ID to sign out all devices. |
+| `glyph accounts admin alice` | grant dashboard access to `@alice`. Add `--off` to revoke it. |
 
 Until you set one, the default is 5. It is stored in the D1 table `settings`,
 per-account limits in `users.device_limit` (0 = default), so changes apply at
@@ -232,10 +244,34 @@ once without a deploy. Lowering a limit keeps existing devices signed in; no new
 device can sign in until the account is below it. At the limit the login page
 and the pairing flow let the user remove a device first.
 
+### Delete an account
+
+Only the server owner can permanently delete someone else's account.
+Preview the target before proceeding.
+
+```sh
+glyph accounts delete alice --server https://api.example.com --dry-run --json
+```
+
+Check the server, ID, handle, storage, devices and follow counts. To proceed
+interactively, remove both `--dry-run` and `--json` and confirm the handle.
+Without a terminal or with `--json`, deletion requires `--yes`. A dry run
+always stops after the lookup.
+
+Deletion removes the account, admin role, sessions, synced data, uploads,
+shares, playlist memberships and invitations, incoming and outgoing follows,
+artist follows, account blocks and community chart contributions. The handle
+stays reserved for 30 days. Operator bans and local libraries remain.
+
+For automation, `DELETE /admin/v1/accounts/{handle}` requires `confirm_handle`.
+Use `expected_id` to pin the ID verified earlier. See the
+[request and response examples](https://docs.glyph.my/self-hosting/api#confirm-the-account-id).
+
 ### Other limits
 
-`glyph remote limits` shows and changes the general limits, e.g.
-`glyph remote limits --rate 120 --import-pages 3`.
+`glyph remote limits` shows the general limits. Use
+`glyph remote limits --rate 120 --import-pages 3 --dry-run --json` to
+review the proposed changes before applying them without `--dry-run`.
 `glyph companion off|on --server <url>` switches the yt-dlp companion
 (YouTube); while off, YouTube search is empty and YouTube audio answers 403.
 On the Worker, `--audio-days 15 --audio-max-gb 10` set how long and how much

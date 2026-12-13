@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
     AccountStats, AccountStore, BlobStore, Device, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_public, Share, StoreError,
-    StoreResult, TasteMatch, User, UserSummary,
+    StoreResult, TasteMatch, User, UserSummary, Voter,
 };
 use glyph_server_core::accounts::Entropy;
 use serde::de::DeserializeOwned;
@@ -361,7 +361,9 @@ impl AccountStore for D1Store {
     async fn set_admins(&self, ids: &[String]) -> StoreResult<()> {
         let value = serde_json::to_string(ids).map_err(|e| StoreError(e.to_string()))?;
         self.run(
-            "INSERT INTO settings (key, value) VALUES ('admins', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            "INSERT INTO settings (key, value) VALUES ('admins',
+             (SELECT json_group_array(value) FROM json_each(?1) WHERE value IN (SELECT id FROM users)))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             &[s(&value)],
         )
         .await
@@ -374,26 +376,51 @@ impl AccountStore for D1Store {
 
     async fn delete_user(&self, user_id: &str, hold_until: u64) -> StoreResult<()> {
         let id = s(user_id);
-        let sess_scope = s(&format!("mcp_sess:{user_id}"));
-        let plugin_scope = s(&format!("plugins:{user_id}"));
-        let plugin_blob_scope = s(&format!("plugin_blob:{user_id}"));
-        let playback_scope = s(&format!("playback:{user_id}"));
+        let voter = s(&glyph_server_core::artist::account_voter_hash(user_id));
+        let by_id = |sql| self.stmt(sql, std::slice::from_ref(&id));
+        let by_voter = |sql| self.stmt(sql, std::slice::from_ref(&voter));
         self.batch(vec![
             self.stmt("INSERT OR REPLACE INTO handle_holds (handle, until) SELECT handle, ?2 FROM users WHERE id = ?1", &[id.clone(), n(hold_until)])?,
-            self.stmt("DELETE FROM passkeys WHERE user_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM devices WHERE user_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM sync_items WHERE user_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM logins WHERE user_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM shares WHERE owner_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM profiles WHERE user_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM playlist_members WHERE owner_id = ?1 OR member_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM playlist_invites WHERE owner_id = ?1 OR invitee_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM public_playlists WHERE owner_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM user_follows WHERE follower_id = ?1 OR followee_id = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM mcp_mailbox WHERE scope = 'profile_now' AND key = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM mcp_mailbox WHERE scope IN (?1, ?2, ?3, ?4, ?5)", &[id.clone(), sess_scope, plugin_scope, plugin_blob_scope, playback_scope])?,
-            self.stmt("DELETE FROM mcp_mailbox WHERE scope = '_mcp_access' AND key = ?1", &[id.clone()])?,
-            self.stmt("DELETE FROM users WHERE id = ?1", &[id])?,
+            by_id("DELETE FROM passkeys WHERE user_id = ?1")?,
+            by_id("DELETE FROM devices WHERE user_id = ?1")?,
+            by_id("DELETE FROM sync_items WHERE user_id = ?1")?,
+            by_id("DELETE FROM mcp_mailbox WHERE scope = '_pair' AND key IN
+                   (SELECT id FROM logins WHERE user_id = ?1 OR pending_user_id = ?1)")?,
+            by_id("DELETE FROM logins WHERE user_id = ?1 OR pending_user_id = ?1")?,
+            by_id("DELETE FROM shares WHERE owner_id = ?1")?,
+            by_id("DELETE FROM profiles WHERE user_id = ?1")?,
+            by_id("DELETE FROM playlist_members WHERE owner_id = ?1 OR member_id = ?1")?,
+            by_id("DELETE FROM playlist_invites WHERE owner_id = ?1 OR invitee_id = ?1")?,
+            by_id("DELETE FROM public_playlists WHERE owner_id = ?1")?,
+            by_id("DELETE FROM user_follows WHERE follower_id = ?1 OR followee_id = ?1")?,
+            by_voter("DELETE FROM artist_follows WHERE voter_hash = ?1")?,
+            by_voter("DELETE FROM community_likes WHERE voter_hash = ?1")?,
+            by_voter("DELETE FROM community_plays WHERE voter_hash = ?1")?,
+            by_id("UPDATE settings SET value = (SELECT json_group_array(j.value)
+                   FROM json_each(settings.value) AS j WHERE j.value <> ?1) WHERE key = 'admins'")?,
+            by_id("DELETE FROM mcp_mailbox WHERE scope IN (?1, 'mcp_sess:' || ?1, 'plugins:' || ?1,
+                   'plugin_blob:' || ?1, 'playback:' || ?1)")?,
+            by_id("DELETE FROM mcp_mailbox WHERE key = ?1 AND scope IN
+                   ('profile_now', '_mcp_access', '_companion_block', '_supporter_total', '_jam_host')")?,
+            by_id("DELETE FROM mcp_mailbox WHERE scope = '_remember' AND value = ?1")?,
+            by_id("DELETE FROM mcp_mailbox WHERE scope IN ('_prev_access', '_prev_refresh', '_ws_ticket')
+                   AND instr(value, ?1 || ':') = 1")?,
+            // Legacy MCP tokens store a bare id instead of JSON.
+            by_id("DELETE FROM mcp_mailbox WHERE scope IN ('_mcp_auth', '_mcp_code', '_mcp_token', '_mcp_refresh')
+                   AND CASE WHEN json_valid(value) THEN json_extract(value, '$.user_id') ELSE value END = ?1")?,
+            by_id("UPDATE mcp_mailbox SET value = json_remove(value, '$.redeemed_by') WHERE scope = '_supporter_tx'
+                   AND CASE WHEN json_valid(value) THEN json_extract(value, '$.redeemed_by') END = ?1")?,
+            by_id("DELETE FROM mcp_mailbox WHERE scope IN (SELECT scope FROM mcp_mailbox
+                   WHERE scope GLOB '_jam:*' AND key = 'meta'
+                   AND CASE WHEN json_valid(value) THEN json_extract(value, '$.host_id') END = ?1)")?,
+            by_id("DELETE FROM mcp_mailbox WHERE scope GLOB '_jam:*' AND (
+                   key IN ('ban:' || ?1, 'deny:' || ?1)
+                   OR ((key GLOB 'member:*' OR key GLOB 'knock:*')
+                       AND CASE WHEN json_valid(value) THEN json_extract(value, '$.id') END = ?1)
+                   OR (key GLOB 'op:*' AND CASE WHEN json_valid(value) THEN json_extract(value, '$.from') END
+                       = (SELECT handle FROM users WHERE id = ?1)))")?,
+            // Foreign keys cascade to user_blocks and plugin_downloads.
+            by_id("DELETE FROM users WHERE id = ?1")?,
         ])
         .await
         .map(|_| ())
@@ -408,7 +435,8 @@ impl AccountStore for D1Store {
 
     async fn add_passkey(&self, p: &Passkey) -> StoreResult<()> {
         self.run(
-            "INSERT INTO passkeys (cred_id, user_id, alg, public_key, sign_count, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO passkeys (cred_id, user_id, alg, public_key, sign_count, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2)",
             &[s(&p.cred_id), s(&p.user_id), JsValue::from_f64(p.alg as f64), s(&p.public_key), n(p.sign_count as u64), n(p.created_at)],
         )
         .await
@@ -425,7 +453,9 @@ impl AccountStore for D1Store {
             self.stmt("DELETE FROM logins WHERE expires < ?1", &[n(l.expires.saturating_sub(glyph_server_core::accounts::LOGIN_TTL))])?,
             self.stmt(
                 "INSERT OR REPLACE INTO logins (id, poll_hash, user_code, device_name, platform, challenge, pending_handle, pending_user_id, user_id, page_hash, expires, link)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+                 WHERE (?9 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?9))
+                 AND (?12 = 0 OR EXISTS (SELECT 1 FROM users WHERE id = ?8))",
                 &[
                     s(&l.id),
                     s(&l.poll_hash),
@@ -463,7 +493,8 @@ impl AccountStore for D1Store {
             &[s(scope), s(key), s(expected)]).await.map(|n| n == 1)
     }
     async fn reserve_storage(&self, user: &str, owner: &str, now: u64) -> StoreResult<bool> {
-        self.run("INSERT INTO mcp_mailbox(scope,key,value,expires) VALUES ('storage_write',?1,?2,?3)
+        self.run("INSERT INTO mcp_mailbox(scope,key,value,expires)
+                  SELECT 'storage_write',?1,?2,?3 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)
                   ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value, expires=excluded.expires
                   WHERE mcp_mailbox.expires <= ?4", &[s(user), s(owner), n(now + 600_000), n(now)]).await.map(|n| n == 1)
     }
@@ -536,7 +567,8 @@ impl AccountStore for D1Store {
         self.run(
             &format!(
                 "INSERT INTO devices ({DEVICE_COLS}) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
-                 WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ?2) < ?16"
+                 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2)
+                 AND (SELECT COUNT(*) FROM devices WHERE user_id = ?2) < ?16"
             ),
             &[
                 s(&d.id),
@@ -795,7 +827,8 @@ impl AccountStore for D1Store {
 
     async fn put_share(&self, sh: &Share) -> StoreResult<()> {
         self.run(
-            "INSERT OR REPLACE INTO shares (id, owner_id, code, name, songs, kind, created_at, cover, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR REPLACE INTO shares (id, owner_id, code, name, songs, kind, created_at, cover, color)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2)",
             &[s(&sh.id), s(&sh.owner_id), s(&sh.code), s(&sh.name), n(sh.songs as u64), s(&sh.kind), n(sh.created_at), opt(&sh.cover), opt(&sh.color)],
         )
         .await
@@ -966,7 +999,9 @@ impl AccountStore for D1Store {
     async fn put_invite(&self, i: &Invite) -> StoreResult<()> {
         self.run(
             "INSERT OR REPLACE INTO playlist_invites (code, owner_id, playlist_id, invitee_id, name, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?2 AND other = ?4)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2)
+             AND (?4 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?4))
+             AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?2 AND other = ?4)",
             &[s(&i.code), s(&i.owner_id), s(&i.playlist_id), opt(&i.invitee_id), s(&i.name), n(i.created_at)],
         )
         .await
@@ -1155,32 +1190,34 @@ impl AccountStore for D1Store {
         self.run("DELETE FROM mcp_mailbox WHERE scope = ?1 AND key = ?2", &[s(scope), s(key)]).await.map(|_| ())
     }
 
-    async fn set_artist_follow(&self, artist_key: &str, voter_hash: &str, on: bool, now: u64) -> StoreResult<u64> {
+    async fn set_artist_follow(&self, artist_key: &str, voter: &Voter, on: bool, now: u64) -> StoreResult<u64> {
         if on {
             self.run(
-                "INSERT INTO artist_follows (artist_key, voter_hash, updated_at) VALUES (?1, ?2, ?3)
+                "INSERT INTO artist_follows (artist_key, voter_hash, updated_at)
+                 SELECT ?1, ?2, ?3 WHERE ?4 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?4)
                  ON CONFLICT(artist_key, voter_hash) DO UPDATE SET updated_at = excluded.updated_at",
-                &[s(artist_key), s(voter_hash), n(now)],
+                &[s(artist_key), s(&voter.hash), n(now), opt(&voter.account_id)],
             )
             .await?;
         } else {
             self.run(
                 "DELETE FROM artist_follows WHERE artist_key = ?1 AND voter_hash = ?2",
-                &[s(artist_key), s(voter_hash)],
+                &[s(artist_key), s(&voter.hash)],
             )
             .await?;
         }
         self.artist_follow_count(artist_key).await
     }
 
-    async fn sync_artist_follows(&self, voter_hash: &str, artist_keys: &[String], now: u64) -> StoreResult<()> {
-        let mut stmts = vec![self.stmt("DELETE FROM artist_follows WHERE voter_hash = ?1", &[s(voter_hash)])?];
+    async fn sync_artist_follows(&self, voter: &Voter, artist_keys: &[String], now: u64) -> StoreResult<()> {
+        let mut stmts = vec![self.stmt("DELETE FROM artist_follows WHERE voter_hash = ?1", &[s(&voter.hash)])?];
         if !artist_keys.is_empty() {
             let payload = serde_json::to_string(artist_keys).map_err(|_| StoreError("encode failed".into()))?;
             stmts.push(self.stmt(
                 "INSERT OR REPLACE INTO artist_follows (artist_key, voter_hash, updated_at)
-                 SELECT value, ?2, ?3 FROM json_each(?1) WHERE value IS NOT NULL AND value != ''",
-                &[s(&payload), s(voter_hash), n(now)],
+                 SELECT value, ?2, ?3 FROM json_each(?1) WHERE value IS NOT NULL AND value != ''
+                   AND (?4 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?4))",
+                &[s(&payload), s(&voter.hash), n(now), opt(&voter.account_id)],
             )?);
         }
         self.batch(stmts).await.map(|_| ())
@@ -1230,7 +1267,9 @@ impl AccountStore for D1Store {
         if on {
             self.run(
                 "INSERT OR IGNORE INTO user_follows (follower_id, followee_id, created_at)
-                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = ?2)",
+                 SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)
+                 AND EXISTS (SELECT 1 FROM users WHERE id = ?2)
+                 AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = ?2)",
                 &[s(follower), s(followee), n(now)],
             )
             .await?;
@@ -1269,10 +1308,6 @@ impl AccountStore for D1Store {
             .first::<C>("SELECT COUNT(*) AS c FROM artist_follows WHERE artist_key = ?1", &[s(artist_key)])
             .await?
             .map_or(0, |r| r.c))
-    }
-
-    async fn delete_artist_follows_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
-        self.run("DELETE FROM artist_follows WHERE voter_hash = ?1", &[s(voter_hash)]).await.map(|_| ())
     }
 
     async fn unavailable_tracks_lookup(&self, song_keys: &[String]) -> StoreResult<Vec<String>> {
@@ -1388,7 +1423,7 @@ impl AccountStore for D1Store {
         &self,
         song_key: &str,
         track_json: &str,
-        voter_hash: &str,
+        voter: &Voter,
         on: bool,
         now: u64,
     ) -> StoreResult<()> {
@@ -1400,16 +1435,17 @@ impl AccountStore for D1Store {
                     &[s(song_key), s(track_json), n(now)],
                 )?,
                 self.stmt(
-                    "INSERT INTO community_likes (song_key, voter_hash, updated_at) VALUES (?1, ?2, ?3)
+                    "INSERT INTO community_likes (song_key, voter_hash, updated_at)
+                     SELECT ?1, ?2, ?3 WHERE ?4 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?4)
                      ON CONFLICT(song_key, voter_hash) DO UPDATE SET updated_at = excluded.updated_at",
-                    &[s(song_key), s(voter_hash), n(now)],
+                    &[s(song_key), s(&voter.hash), n(now), opt(&voter.account_id)],
                 )?,
             ];
             self.batch(stmts).await.map(|_| ())
         } else {
             self.run(
                 "DELETE FROM community_likes WHERE song_key = ?1 AND voter_hash = ?2",
-                &[s(song_key), s(voter_hash)],
+                &[s(song_key), s(&voter.hash)],
             )
             .await
             .map(|_| ())
@@ -1418,7 +1454,7 @@ impl AccountStore for D1Store {
 
     async fn sync_community_likes(
         &self,
-        voter_hash: &str,
+        voter: &Voter,
         tracks: &[(String, String)],
         now: u64,
     ) -> StoreResult<()> {
@@ -1427,7 +1463,7 @@ impl AccountStore for D1Store {
             k: &'a str,
             t: &'a str,
         }
-        let mut stmts = vec![self.stmt("DELETE FROM community_likes WHERE voter_hash = ?1", &[s(voter_hash)])?];
+        let mut stmts = vec![self.stmt("DELETE FROM community_likes WHERE voter_hash = ?1", &[s(&voter.hash)])?];
         if !tracks.is_empty() {
             let items: Vec<Entry<'_>> = tracks.iter().map(|(k, t)| Entry { k, t }).collect();
             let payload = serde_json::to_string(&items).map_err(|_| StoreError("encode failed".into()))?;
@@ -1443,8 +1479,9 @@ impl AccountStore for D1Store {
                 "INSERT OR REPLACE INTO community_likes (song_key, voter_hash, updated_at)
                  SELECT json_extract(value, '$.k'), ?2, ?3
                  FROM json_each(?1)
-                 WHERE json_extract(value, '$.k') IS NOT NULL",
-                &[s(&payload), s(voter_hash), n(now)],
+                 WHERE json_extract(value, '$.k') IS NOT NULL
+                   AND (?4 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?4))",
+                &[s(&payload), s(&voter.hash), n(now), opt(&voter.account_id)],
             )?);
         }
         self.batch(stmts).await.map(|_| ())
@@ -1454,7 +1491,7 @@ impl AccountStore for D1Store {
         &self,
         song_key: &str,
         track_json: &str,
-        voter_hash: &str,
+        voter: &Voter,
         day_bucket: u64,
         max_per_day: u32,
         now: u64,
@@ -1467,11 +1504,11 @@ impl AccountStore for D1Store {
             )?,
             self.stmt(
                 "INSERT INTO community_plays (song_key, voter_hash, day_bucket, play_count, updated_at)
-                 VALUES (?1, ?2, ?3, 1, ?4)
+                 SELECT ?1, ?2, ?3, 1, ?4 WHERE ?6 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?6)
                  ON CONFLICT(song_key, voter_hash, day_bucket) DO UPDATE SET
                    play_count = MIN(community_plays.play_count + 1, ?5),
                    updated_at = excluded.updated_at",
-                &[s(song_key), s(voter_hash), n(day_bucket), n(now), n(u64::from(max_per_day))],
+                &[s(song_key), s(&voter.hash), n(day_bucket), n(now), n(u64::from(max_per_day)), opt(&voter.account_id)],
             )?,
         ];
         self.batch(stmts).await.map(|_| ())

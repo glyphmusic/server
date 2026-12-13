@@ -216,3 +216,19 @@ pub fn track(id: &str, source: glyph_protocol::ProviderId, title: &str, artist: 
         popularity: None,
     }
 }
+
+pub fn test_user(id: &str, handle: &str) -> crate::accounts::store::User {
+    crate::accounts::store::User {
+        id: id.into(),
+        handle: handle.into(),
+        created_at: 1,
+        device_limit: 5,
+        device_limit_set: 0,
+        rev: 0,
+        purged_rev: 0,
+        recovery_hash: "r".into(),
+        handle_changed_at: 0,
+        pw_salt: None,
+        pw_hash: None,
+    }
+}

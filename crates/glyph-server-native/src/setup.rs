@@ -137,6 +137,9 @@ pub fn validate_public_url(u: &str) -> Result<String, String> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err("the URL must start with http:// or https://".into());
     }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err("use a public URL without embedded credentials, query or fragment".into());
+    }
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
@@ -292,7 +295,13 @@ pub fn ask_admin_password() -> Result<Option<String>, String> {
     }
 }
 
-pub async fn run(config_path: PathBuf, args: SetupArgs, http: &dyn HttpClient) -> Result<(), String> {
+/// Run configured provider checks concurrently and preserve the order of the setup wizard.
+pub async fn check_keys(http: &dyn HttpClient, secrets: &Secrets) -> Vec<(ProviderId, keytest::Outcome)> {
+    let configured = PROVIDER_HELP.iter().filter(|h| h.fields.iter().all(|(k, _)| secrets.get(k).is_some()));
+    futures::future::join_all(configured.map(|h| async { (h.id, keytest::test_provider(http, secrets, h.id).await) })).await
+}
+
+pub async fn run(config_path: PathBuf, args: SetupArgs, http: &dyn HttpClient, json: bool) -> Result<(), String> {
     if config_path.exists() && !args.force {
         if args.non_interactive || !std::io::stdin().is_terminal() {
             return Err(format!("{} already exists; use --force to overwrite it", config_path.display()));
@@ -307,13 +316,15 @@ pub async fn run(config_path: PathBuf, args: SetupArgs, http: &dyn HttpClient) -
         }
     }
 
+    let mut checks = Vec::new();
     let answers = if args.non_interactive {
         let a = answers_from_env(&args, &|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))?;
         if !args.skip_tests {
-            for h in PROVIDER_HELP.iter() {
-                if h.fields.iter().all(|(k, _)| a.secrets.get(k).is_some()) {
-                    let o = keytest::test_provider(http, &a.secrets, h.id).await;
-                    println!("{}: {} {}", h.id.display_name(), if o.ok { "OK" } else { "FAILED" }, o.message);
+            for (id, o) in check_keys(http, &a.secrets).await {
+                if json {
+                    checks.push(serde_json::json!({"provider":id, "ok":o.ok, "message":o.message}));
+                } else {
+                    println!("{}: {} {}", id.display_name(), if o.ok { "OK" } else { "FAILED" }, o.message);
                 }
             }
         }
@@ -327,12 +338,14 @@ pub async fn run(config_path: PathBuf, args: SetupArgs, http: &dyn HttpClient) -
 
     let cfg = build_config(&answers);
     let warnings = settings::save(&config_path, &cfg)?;
-    for w in warnings {
-        println!("warning: {w}");
-    }
     let abs = std::fs::canonicalize(&config_path).unwrap_or(config_path.clone());
     // Windows canonical paths carry a verbatim prefix, which confuses people and shells.
     let abs = PathBuf::from(abs.display().to_string().trim_start_matches(r"\\?\").to_string());
+    if json {
+        println!("{}", serde_json::json!({"path":abs, "admin":cfg.admin.password_hash.is_some(), "checks":checks, "warnings":warnings}));
+        return Ok(());
+    }
+    for w in warnings { println!("warning: {w}"); }
     println!("\nSaved {} (readable only by you).", abs.display());
     println!("\nNext steps:");
     println!("  1. Start the server:        glyph-server --config {}", abs.display());

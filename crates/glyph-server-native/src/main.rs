@@ -3,6 +3,7 @@
 //! (start at boot), `remote` (manage a running server with the admin
 //! password) and self-update.
 
+mod commands;
 mod config_cmd;
 mod doctor;
 mod diagnostics;
@@ -30,8 +31,9 @@ const DOCS: &str = concat!("Docs: ", docs_url!(), "\nMarkdown (for AI agents): "
 
 const EXAMPLES: &str = concat!("\
 Getting started:
-  glyph status                    CLI, selected server, users and limits at a glance
-  glyph doctor                    find problems on this machine (config, keys, ports)
+  glyph commands accounts         search commands and options (also accepts --json)
+  glyph status --quick            check the selected server without loading usage stats
+  glyph doctor --offline          check this machine without contacting external services
   glyph version all               CLI/server/companion versions
   glyph check companion           probe companion, r-dlp, yt-dlp and FFmpeg
   glyph update                    update the CLI
@@ -49,18 +51,19 @@ Cloudflare (npm package):
   glyph cloudflare list|set|unset|secret|domain
 
 A running server, here or anywhere (log in once with the admin password):
-  glyph remote login https://glyph.example.com
+  glyph login https://glyph.example.com
   glyph config set rate_limit_per_min 120 --server https://glyph.example.com
   glyph companion off --server https://glyph.example.com   server stops using YouTube
-  glyph remote stats
-  glyph remote accounts list               all accounts, devices, storage and ban state
+  glyph stats
+  glyph accounts list -q alex --all       find every matching account
   glyph remote accounts max-accounts 100   cap total accounts on this server (0 = no limit)
   glyph remote accounts storage-limit 50   storage per account in MB
   glyph remote ban account somehandle      account, its addresses and hardware
   glyph remote ban ip 203.0.113.0/24
   glyph remote unban somehandle
   glyph remote accounts revoke somehandle  sign out its devices
-  glyph remote logs --follow
+  glyph accounts delete somehandle --dry-run   preview permanent deletion
+  glyph logs -f
 
 The companion machine itself:
   glyph companion off             answer every Worker request with 403
@@ -77,15 +80,30 @@ fn with_docs(mut cmd: clap::Command) -> clap::Command {
     if cmd.get_after_help().is_none() {
         cmd = cmd.after_help(DOCS);
     }
-    let names: Vec<String> = cmd.get_subcommands().map(|c| c.get_name().to_string()).collect();
-    for name in names {
-        cmd = cmd.mut_subcommand(name, with_docs);
-    }
-    cmd
+    cmd.mut_subcommands(with_docs)
 }
 
 fn parse_cli() -> Cli {
-    let matches = with_docs(Cli::command()).get_matches();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let json = args.iter().any(|arg| arg == "--json");
+    // Clap treats everything after its built-in help command as a subcommand name.
+    if json && args.get(1).is_some_and(|arg| arg == "help") {
+        args.retain(|arg| arg != "--json");
+    }
+    let matches = with_docs(Cli::command()).try_get_matches_from(args).unwrap_or_else(|e| {
+        if json {
+            if e.use_stderr() {
+                exit::fail(exit::CliError::new(exit::USAGE, e.to_string().trim()), true);
+            }
+            if e.kind() == clap::error::ErrorKind::DisplayVersion {
+                management::print_version(remote::Opts { json: true, ..Default::default() });
+            } else {
+                println!("{}", serde_json::json!({"help":e.to_string()}));
+            }
+            std::process::exit(0);
+        }
+        e.exit()
+    });
     Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
 }
 
@@ -104,7 +122,7 @@ struct Cli {
     /// Print machine-readable JSON (errors too, with their exit code)
     #[arg(long, global = true)]
     json: bool,
-    /// Do not ask before changes that affect every user of a server
+    /// Skip confirmation prompts, including permanent account deletion
     #[arg(long, short = 'y', global = true)]
     yes: bool,
     /// Show what a change would do, change nothing
@@ -116,10 +134,43 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Search commands and their options. Use --json for arguments and allowed values
+    Commands {
+        /// Match all these words in a command, description or option
+        query: Vec<String>,
+    },
     /// The CLI, the selected server, its users and limits at a glance
     Status {
         /// Server to show (default: the one from `glyph remote use` / the last login)
         #[arg(long)] server: Option<String>,
+        /// Skip account, usage and cache statistics
+        #[arg(long)] quick: bool,
+    },
+    /// Log in once to manage a running server
+    Login(remote::LoginArgs),
+    /// Sign out and forget the stored login
+    Logout {
+        /// Server to sign out of (default: the selected server)
+        #[arg(long)] server: Option<String>,
+    },
+    /// List saved servers and the current default
+    Servers,
+    /// Show account, usage and cache statistics
+    Stats {
+        /// Server to query (default: the selected server)
+        #[arg(long)] server: Option<String>,
+    },
+    /// Show recent server log lines or follow new ones
+    Logs {
+        /// Server to query (default: the selected server)
+        #[arg(long)] server: Option<String>,
+        #[command(flatten)] args: remote::LogArgs,
+    },
+    /// Search, inspect and manage accounts on the selected server
+    Accounts {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: Option<remote::AccountsCmd>,
     },
     /// Show installed or running component versions (default: CLI)
     Version {
@@ -145,7 +196,10 @@ enum Cmd {
     /// Set the server up step by step (or --non-interactive for scripts/Docker)
     Setup(setup::SetupArgs),
     /// Check config, API keys, ports and whether the server is reachable
-    Doctor,
+    Doctor {
+        /// Skip provider key tests, public reachability and release checks
+        #[arg(long)] offline: bool,
+    },
     /// Show or change options: server.toml here, or a running server's live settings with --server
     Config {
         #[command(subcommand)]
@@ -178,12 +232,12 @@ enum Cmd {
     Completions { shell: clap_complete::Shell },
     /// Manual page (roff) on standard output: glyph man > glyph.1
     Man,
-    /// [npm package] Deploy the Cloudflare Worker again
+    /// Deploy the Cloudflare Worker again (npm package)
     Deploy {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         args: Vec<String>,
     },
-    /// [npm package] Cloudflare options: list, set, unset, secret, domain
+    /// Manage Cloudflare options and secrets (npm package)
     Cloudflare {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         args: Vec<String>,
@@ -223,45 +277,41 @@ impl From<CompanionCmd> for remote::SwitchCmd {
 /// every request, so no restart is needed.
 fn companion_cmd(cmd: CompanionCmd, s: &settings::Settings, o: remote::Opts) {
     let flag = serve::companion_off_flag(s);
-    if o.dry_run && !matches!(cmd, CompanionCmd::Status) {
-        println!("dry run: would switch the companion on this machine {}. Nothing changed.", if matches!(cmd, CompanionCmd::On) { "on" } else { "off" });
+    let enabled = matches!(cmd, CompanionCmd::On);
+    if !matches!(cmd, CompanionCmd::Status) {
+        if !o.dry_run {
+            if enabled {
+                match std::fs::remove_file(&flag) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => fail(format!("cannot remove {}: {e}", flag.display())),
+                }
+            } else {
+                if let Some(dir) = flag.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(format!("cannot create {}: {e}", dir.display())));
+                }
+                std::fs::write(&flag, b"off\n").unwrap_or_else(|e| fail(format!("cannot write {}: {e}", flag.display())));
+            }
+        }
+        remote::emit(o, &serde_json::json!({"enabled":enabled, "dry_run":o.dry_run, "switch":flag}), || {
+            let state = if enabled { "on" } else { "off (requests get 403 Forbidden, YouTube pauses)" };
+            if o.dry_run { println!("Dry run. Would switch the local companion {state}."); }
+            else { println!("companion: {state}"); }
+        });
         return;
     }
-    match cmd {
-        CompanionCmd::Off => {
-            if let Some(dir) = flag.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(format!("cannot create {}: {e}", dir.display())));
-            }
-            std::fs::write(&flag, b"off
-").unwrap_or_else(|e| fail(format!("cannot write {}: {e}", flag.display())));
-            println!("companion: off (requests get 403 Forbidden, YouTube pauses)");
-        }
-        CompanionCmd::On => {
-            match std::fs::remove_file(&flag) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => fail(format!("cannot remove {}: {e}", flag.display())),
-            }
-            println!("companion: on");
-        }
-        CompanionCmd::Status if o.json => {
-            let token = std::env::var("YTDLP_SERVICE_TOKEN").ok().is_some_and(|t| t.len() >= 32);
-            println!("{}", serde_json::json!({ "enabled": !flag.exists(), "token": token, "ytdlp_path": s.ytdlp_path, "switch": flag }));
-        }
-        CompanionCmd::Status => {
-            let token = std::env::var("YTDLP_SERVICE_TOKEN").ok().is_some_and(|t| t.len() >= 32);
-            println!("companion: {}", if flag.exists() { "off (403)" } else { "on" });
-            println!("token:     {}", if token { "set" } else { "missing (YTDLP_SERVICE_TOKEN, companion routes answer 404)" });
-            println!("yt-dlp:    {}", s.ytdlp_path.as_deref().unwrap_or("from PATH"));
-            println!("switch:    {}", flag.display());
-            println!("\nThis is the companion machine. Whether a server uses it: glyph companion status --server <url>");
-        }
-    }
+    let token = std::env::var("YTDLP_SERVICE_TOKEN").ok().is_some_and(|t| t.len() >= 32);
+    remote::emit(o, &serde_json::json!({ "enabled": !flag.exists(), "token": token, "ytdlp_path": s.ytdlp_path, "switch": flag }), || {
+        println!("companion: {}", if flag.exists() { "off (403)" } else { "on" });
+        println!("token:     {}", if token { "set" } else { "missing (YTDLP_SERVICE_TOKEN, companion routes answer 404)" });
+        println!("yt-dlp:    {}", s.ytdlp_path.as_deref().unwrap_or("from PATH"));
+        println!("switch:    {}", flag.display());
+        println!("\nThis is the companion machine. Whether a server uses it: glyph companion status --server <url>");
+    });
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
-    eprintln!("error: {msg}");
-    std::process::exit(1);
+    exit::fail(exit::CliError::new(exit::GENERAL, msg.to_string()), std::env::args_os().any(|a| a == "--json"))
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -287,6 +337,11 @@ fn load_settings(cli: &Cli) -> settings::Settings {
 }
 
 fn main() {
+    // The npm installer runs this exact probe before launching a cached native binary.
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("glyph {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Ok(v) = std::env::var("GLYPH_SERVICE_DOMAIN") {
         if !v.trim().is_empty() {
             glyph_server_core::site::set_service_domain(&v);
@@ -295,6 +350,9 @@ fn main() {
     let cli = parse_cli();
     let opts = remote::Opts { json: cli.json, yes: cli.yes, dry_run: cli.dry_run };
     let done = |r: Result<(), exit::CliError>| if let Err(e) = r { exit::fail(e, opts.json) };
+    if !cli.check_update && matches!(cli.command, Some(Cmd::Version { target: management::Component::Cli, .. })) {
+        return management::print_version(opts);
+    }
     let logs = logbuf::LogBuffer::new();
     let serving = matches!(cli.command, None | Some(Cmd::Serve) | Some(Cmd::ServiceRun)) && !cli.check_update;
     init_logs(&logs, !serving);
@@ -308,15 +366,55 @@ fn main() {
         return;
     }
 
+    let remote = |server, cmd| done(runtime().block_on(remote::run(remote::RemoteArgs { server, cmd }, opts)));
+    if opts.dry_run {
+        let action = match &cli.command {
+            Some(Cmd::Setup(_)) => Some(format!("set up {}", config_path.display())),
+            Some(Cmd::Access { disable }) => Some(format!("{} the bearer requirement in {}", if *disable { "disable" } else { "enable" }, config_path.display())),
+            Some(Cmd::Service { cmd: service::ServiceCmd::Install(_) }) => Some(format!("install and start the service using {}", config_path.display())),
+            Some(Cmd::Service { cmd: service::ServiceCmd::Uninstall(_) }) => Some("stop and uninstall the service".into()),
+            Some(Cmd::SelfUpdate) => Some("update the CLI".into()),
+            Some(Cmd::Update { target, check: false, server, local }) if *target != management::Component::All => {
+                use clap::ValueEnum;
+                let name = target.to_possible_value().unwrap();
+                let selected = match target {
+                    management::Component::Cli => None,
+                    management::Component::Companion | management::Component::Rdlp if *local => None,
+                    _ => remote::selected_server(server.clone()).unwrap_or_else(|e| fail(e)),
+                };
+                let location = match selected {
+                    Some(url) => url,
+                    None if *target == management::Component::Server => "the selected server (none selected)".into(),
+                    None => "this machine".into(),
+                };
+                Some(format!("update {} on {location}", name.get_name()))
+            }
+            None | Some(Cmd::Serve) => Some(format!("start the server using {}", config_path.display())),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return remote::preview(opts, &action);
+        }
+    }
     match cli.command {
+        Some(Cmd::Commands { query }) => commands::print(&query, opts),
+        Some(Cmd::Login(args)) => remote(None, remote::RemoteCmd::Login(args)),
+        Some(Cmd::Logout { server }) => remote(server, remote::RemoteCmd::Logout),
+        Some(Cmd::Servers) => remote(None, remote::RemoteCmd::List),
+        Some(Cmd::Stats { server }) => remote(server, remote::RemoteCmd::Stats),
+        Some(Cmd::Logs { server, args }) => remote(server, remote::RemoteCmd::Logs(args)),
+        Some(Cmd::Accounts { server, cmd }) => remote(server, remote::RemoteCmd::Accounts { cmd }),
         Some(Cmd::Version {target,ref server,local}) | Some(Cmd::Check {target,ref server,local}) => {
             let check=matches!(cli.command,Some(Cmd::Check{..}));
-            if let Err(error)=runtime().block_on(management::inspect(&load_settings(&cli),target,server.clone(),local,check)){fail(error);}
+            done(runtime().block_on(management::inspect(&load_settings(&cli),target,server.clone(),local,check,opts)));
         },
         Some(Cmd::Update {target,check,ref server,local}) => {
-            if let Err(error)=runtime().block_on(management::upgrade(&load_settings(&cli),target,server.clone(),local,check)){fail(error);}
+            done(runtime().block_on(management::upgrade(&load_settings(&cli),target,server.clone(),local,check,opts)));
         },
         Some(Cmd::Access { disable }) => {
+            if opts.json && !disable {
+                exit::fail(exit::CliError::new(exit::USAGE, "setting the server bearer requires an interactive prompt").hint("Run `glyph access` without --json."), true);
+            }
             let mut file = settings::load_file(&config_path, false).unwrap_or_else(|e| fail(e));
             file.server_bearer_hash = if disable { None } else {
                 let token = dialoguer::Password::new().with_prompt("Server bearer (32-256 characters)").with_confirmation("Confirm bearer", "Bearers differ").interact().unwrap_or_else(|e| fail(e));
@@ -324,7 +422,9 @@ fn main() {
                 Some(glyph_server_core::access::token_hash(&token))
             };
             for warning in settings::save(&config_path, &file).unwrap_or_else(|e| fail(e)) { eprintln!("{warning}"); }
-            println!("Server access updated. A running server applies it within a few seconds (GLYPH_SERVER_BEARER in its environment still wins).");
+            remote::emit(opts, &serde_json::json!({"bearer_required": !disable, "path":config_path}), || {
+                println!("Server access updated. A running server applies it within a few seconds (GLYPH_SERVER_BEARER in its environment still wins).");
+            });
         }
         None | Some(Cmd::Serve) => {
             let s = load_settings(&cli);
@@ -369,18 +469,17 @@ fn main() {
             }
         }
         Some(Cmd::Setup(args)) => {
+            if opts.json && !args.non_interactive {
+                exit::fail(exit::CliError::new(exit::USAGE, "use --non-interactive with setup --json"), true);
+            }
             let http = platform::ReqwestClient::new();
-            if let Err(e) = runtime().block_on(setup::run(config_path, args, &http)) {
+            if let Err(e) = runtime().block_on(setup::run(config_path, args, &http, opts.json)) {
                 fail(e);
             }
         }
         Some(Cmd::Config { cmd, server: Some(server) }) => done(runtime().block_on(remote::config(Some(server), cmd, opts))),
-        Some(Cmd::Config { cmd, server: None }) => {
-            if let Err(e) = config_cmd::run(cmd, &config_path) {
-                fail(e);
-            }
-        }
-        Some(Cmd::Status { server }) => done(runtime().block_on(remote::overview(server, opts))),
+        Some(Cmd::Config { cmd, server: None }) => done(config_cmd::run(cmd, &config_path, opts)),
+        Some(Cmd::Status { server, quick }) => done(runtime().block_on(remote::overview(server, quick, opts))),
         Some(Cmd::Completions { shell }) => {
             let mut cmd = with_docs(Cli::command());
             clap_complete::generate(shell, &mut cmd, "glyph", &mut std::io::stdout());
@@ -395,9 +494,9 @@ fn main() {
                 .hint("npm install --global glyph-server, then run it again"),
             opts.json,
         ),
-        Some(Cmd::Doctor) => {
+        Some(Cmd::Doctor { offline }) => {
             let s = load_settings(&cli);
-            let ok = runtime().block_on(doctor::run(&s));
+            let ok = runtime().block_on(doctor::run(&s, offline, opts.json));
             std::process::exit(if ok { 0 } else { 1 });
         }
         Some(Cmd::Service { cmd }) => {
@@ -405,7 +504,7 @@ fn main() {
                 fail(e);
             }
         }
-        Some(Cmd::Remote(args)) => done(runtime().block_on(remote::run(args, opts))),
+        Some(Cmd::Remote(args)) => remote(args.server, args.cmd),
         Some(Cmd::HashPassword) => match setup::hash_password_cli(std::env::var("GLYPH_ADMIN_PASSWORD").ok()) {
             Ok(h) => println!("{h}"),
             Err(e) => fail(e),
@@ -448,9 +547,12 @@ mod cli_tests {
         assert!(matches!(Cli::try_parse_from(["glyph", "config", "set", "rate_limit_per_min", "30", "--server", "x.example"]).unwrap().command, Some(Cmd::Config { server: Some(_), .. })));
         assert!(matches!(Cli::try_parse_from(["glyph", "completions", "powershell"]).unwrap().command, Some(Cmd::Completions { .. })));
         assert!(matches!(Cli::try_parse_from(["glyph", "cloudflare", "set", "X", "1"]).unwrap().command, Some(Cmd::Cloudflare { .. })));
-        assert!(matches!(Cli::try_parse_from(["glyph", "status"]).unwrap().command, Some(Cmd::Status { server: None })));
+        assert!(matches!(Cli::try_parse_from(["glyph", "status"]).unwrap().command, Some(Cmd::Status { server: None, quick: false })));
+        let shortcut = Cli::try_parse_from(["glyph","accounts","delete","@Kasto","--server","x.example","--json","--dry-run"]).unwrap();
+        assert!(shortcut.json && shortcut.dry_run && !shortcut.yes);
+        assert!(matches!(shortcut.command, Some(Cmd::Accounts { server: Some(_), cmd: Some(remote::AccountsCmd::Delete { handle }) }) if handle == "kasto"));
         let rendered = with_docs(Cli::command()).render_help().to_string();
         assert!(!rendered.contains("self-update") && !rendered.contains("hash-password"), "legacy commands stay hidden");
-        assert!(rendered.contains("[npm package]"));
+        assert!(rendered.contains("(npm package)"));
     }
 }

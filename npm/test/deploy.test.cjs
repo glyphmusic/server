@@ -33,6 +33,15 @@ test('cloudflare options edit wrangler.json vars, domains and secrets without le
   const file=path.join(dir,'wrangler.json');fs.writeFileSync(file,JSON.stringify(template('my-glyph')));
   const logs=[],calls=[];const log=line=>logs.push(line);const run=args=>{calls.push(args);return '';};
   try {
+    const before=fs.readFileSync(file,'utf8');
+    const preview={run,log,json:true,dryRun:true};
+    configure(file,'set','RATE_LIMIT_PER_MIN','50',preview);
+    configure(file,'domain','example.com',undefined,preview);
+    configure(file,'unset','REQUIRE_ACCOUNT',undefined,preview);
+    configure(file,'secret','LASTFM_API_KEY',undefined,preview);
+    assert.ok(logs.every(line=>JSON.parse(line).dry_run));
+    assert.equal(fs.readFileSync(file,'utf8'),before);
+    assert.equal(calls.length,0);
     configure(file,'set','rate_limit_per_min','120',{run,log});
     configure(file,'set','REQUIRE_ACCOUNT','true',{run,log});
     configure(file,'set','ACCOUNT_MAX_MB','100',{run,log});

@@ -2,7 +2,7 @@
 //! Every option is listed with its default and the environment variable that
 //! overrides it; API keys are never printed, only whether they are set.
 
-use crate::settings::{self, FileConfig};
+use crate::{exit::{self, CliError}, remote::{emit, Opts}, settings::{self, FileConfig}};
 use clap::Subcommand;
 use std::path::Path;
 
@@ -12,12 +12,28 @@ pub enum ConfigCmd {
     List,
     /// Print one option (`keys.*` only shows whether it is set)
     Get { key: String },
-    /// Change an option; `keys.*` without a value is asked for without echo
-    Set { key: String, value: Option<String> },
+    /// Change an option. Omit a secret to enter it without echo, or pipe it with --stdin
+    Set {
+        key: String,
+        value: Option<String>,
+        /// Read one line from standard input, keeping secrets out of shell history
+        #[arg(long, conflicts_with = "value")]
+        stdin: bool,
+    },
     /// Remove an option so its default applies again
     Unset { key: String },
     /// Print the path of the config file
     Path,
+}
+
+pub fn read_value(value: Option<String>, stdin: bool) -> Result<Option<String>, CliError> {
+    if !stdin { return Ok(value); }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    if line.trim().is_empty() {
+        return Err(CliError::new(exit::USAGE, "expected a non-empty value on standard input"));
+    }
+    Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -92,14 +108,27 @@ fn parse(opt: &Opt, raw: &str) -> Result<toml::Value, String> {
             "false" | "off" | "no" | "0" => Ok(false.into()),
             _ => Err(format!("{}: use true or false", opt.key)),
         },
-        Kind::Int => raw.parse::<u32>().map(|n| toml::Value::Integer(n.into())).map_err(|_| format!("{}: use a whole number", opt.key)),
+        Kind::Int => {
+            let n = raw.parse::<u32>().map_err(|_| format!("{}: use a whole number", opt.key))?;
+            let range = match opt.key {
+                "playlist_max_tracks" => 1..=50_000,
+                "account_max_mb" => 1..=10_000,
+                "max_accounts" => 0..=1_000_000,
+                "youtube_per_day" => 0..=100_000,
+                _ => 0..=u32::MAX,
+            };
+            if !range.contains(&n) {
+                return Err(format!("{}: use a number from {} to {}", opt.key, range.start(), range.end()));
+            }
+            Ok(toml::Value::Integer(n.into()))
+        }
         Kind::Text | Kind::Secret => {
             if raw.is_empty() {
                 return Err(format!("{}: empty value; use `glyph config unset {}`", opt.key, opt.key));
             }
             match opt.key {
                 "bind" if raw.parse::<std::net::SocketAddr>().is_err() => Err("bind: use address:port, e.g. 0.0.0.0:8787".into()),
-                "public_url" if !(raw.starts_with("https://") || raw.starts_with("http://")) => Err("public_url: start with https://".into()),
+                "public_url" => crate::setup::validate_public_url(raw).map(toml::Value::String),
                 "service_domain" => {
                     let s = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")).unwrap_or(raw).trim_end_matches('/').to_ascii_lowercase();
                     let ok = !s.is_empty()
@@ -114,7 +143,7 @@ fn parse(opt: &Opt, raw: &str) -> Result<toml::Value, String> {
                 }
                 "tls.email" if !raw.contains('@') => Err("tls.email: not an e-mail address".into()),
                 "update_repo" if raw.split('/').count() != 2 => Err("update_repo: use owner/name".into()),
-                _ => Ok(raw.trim_end_matches('/').to_string().into()),
+                _ => Ok(raw.to_string().into()),
             }
         }
     }
@@ -122,7 +151,7 @@ fn parse(opt: &Opt, raw: &str) -> Result<toml::Value, String> {
 
 fn load(path: &Path) -> Result<toml::Table, String> {
     match std::fs::read_to_string(path) {
-        Ok(s) => s.parse::<toml::Table>().map_err(|e| format!("{}: {e}", path.display())),
+        Ok(s) => s.parse::<toml::Table>().map_err(|e| settings::config_error(path, &s, e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -163,17 +192,6 @@ fn store(table: &mut toml::Table, key: &str, value: Option<toml::Value>) {
     }
 }
 
-/// Validates the edited table against the real config type, then writes it
-/// owner-only like `setup` does.
-fn save(path: &Path, table: &toml::Table) -> Result<(), String> {
-    let text = toml::to_string(table).map_err(|e| e.to_string())?;
-    let cfg: FileConfig = toml::from_str(&text).map_err(|e| format!("invalid config: {e}"))?;
-    for warning in settings::save(path, &cfg)? {
-        eprintln!("warning: {warning}");
-    }
-    Ok(())
-}
-
 fn shown(opt: &Opt, v: &toml::Value) -> String {
     match (opt.kind, v) {
         (Kind::Secret, _) => "set".into(),
@@ -187,72 +205,113 @@ fn env_value(opt: &Opt) -> Option<(&'static str, String)> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty()).map(|v| (name, v))
 }
 
-/// Applies `set` / `unset` to the file and returns what to print.
-fn change(path: &Path, key: &str, value: Option<&str>) -> Result<String, String> {
-    let opt = find(key)?;
+#[derive(serde::Serialize)]
+struct Setting {
+    key: &'static str,
+    value: String,
+    source: &'static str,
+    default: &'static str,
+    env: Option<&'static str>,
+    secret: bool,
+    help: &'static str,
+}
+
+fn setting(table: &toml::Table, opt: &Opt) -> Setting {
+    let secret = opt.kind == Kind::Secret;
+    let default = if secret { "not set" } else { opt.default };
+    let (value, source) = match (env_value(opt), lookup(table, opt.key)) {
+        (Some((name, v)), _) => (if secret { "set".into() } else { v }, name),
+        (None, Some(v)) => (shown(opt, v), "server.toml"),
+        _ => (default.into(), "default"),
+    };
+    Setting { key: opt.key, value, source, default, env: opt.env, secret, help: opt.help }
+}
+
+#[derive(serde::Serialize)]
+struct Change<'a> {
+    path: &'a Path,
+    key: &'static str,
+    previous: Option<String>,
+    value: Option<String>,
+    overridden_by: Option<&'static str>,
+    dry_run: bool,
+}
+
+fn usage(msg: String) -> CliError {
+    CliError::new(exit::USAGE, msg)
+}
+
+/// Validate the same document for previews and real writes. Only display masked values.
+fn change<'a>(path: &'a Path, key: &str, value: Option<&str>, dry_run: bool) -> Result<Change<'a>, CliError> {
+    let opt = find(key).map_err(usage)?;
     let mut table = load(path)?;
-    let value = value.map(|v| parse(opt, v)).transpose()?;
-    let line = match &value {
-        Some(v) => format!("{} = {}", opt.key, shown(opt, v)),
-        None => format!("{} unset (default: {})", opt.key, opt.default),
+    let value = value.map(|v| parse(opt, v)).transpose().map_err(usage)?;
+    let result = Change {
+        path, key: opt.key, dry_run,
+        previous: lookup(&table, opt.key).map(|v| shown(opt, v)),
+        value: value.as_ref().map(|v| shown(opt, v)),
+        overridden_by: env_value(opt).map(|(name, _)| name),
     };
     store(&mut table, opt.key, value);
-    save(path, &table)?;
-    let mut out = format!("{line}\nsaved to {}. Restart the server to apply.", path.display());
-    if let Some((name, _)) = env_value(opt) {
-        out.push_str(&format!("\nnote: the environment variable {name} is set and overrides this."));
+    let cfg: FileConfig = toml::Value::Table(table).try_into()
+        .map_err(|_: toml::de::Error| "invalid configuration, check the setting types in server.toml")?;
+    if !dry_run {
+        for warning in settings::save(path, &cfg)? {
+            eprintln!("warning: {warning}");
+        }
     }
-    Ok(out)
+    Ok(result)
 }
 
-fn list(path: &Path) -> Result<String, String> {
-    let table = load(path)?;
-    let width = OPTS.iter().map(|o| o.key.len()).max().unwrap_or(0);
-    let mut out = format!("{}\n\n", path.display());
-    for o in OPTS {
-        let (value, source) = match (env_value(o), lookup(&table, o.key)) {
-            (Some((name, v)), _) => (if o.kind == Kind::Secret { "set".into() } else { v }, format!("env {name}")),
-            (None, Some(v)) => (shown(o, v), "server.toml".into()),
-            (None, None) => (if o.kind == Kind::Secret { "not set".into() } else { o.default.into() }, "default".into()),
-        };
-        out.push_str(&format!("{:width$}  {value}  [{source}]\n{:width$}  {}\n", o.key, "", o.help));
-    }
-    out.push_str("\nChange with `glyph config set <option> <value>`, reset with `glyph config unset <option>`.");
-    Ok(out)
-}
-
-fn get(path: &Path, key: &str) -> Result<String, String> {
-    let opt = find(key)?;
-    if let Some((name, v)) = env_value(opt) {
-        return Ok(if opt.kind == Kind::Secret { format!("set (env {name})") } else { v });
-    }
-    Ok(match lookup(&load(path)?, opt.key) {
-        Some(v) => shown(opt, v),
-        None if opt.kind == Kind::Secret => "not set".into(),
-        None => opt.default.into(),
-    })
-}
-
-pub fn run(cmd: ConfigCmd, path: &Path) -> Result<(), String> {
-    let out = match cmd {
-        ConfigCmd::Path => path.display().to_string(),
-        ConfigCmd::List => list(path)?,
-        ConfigCmd::Get { key } => get(path, &key)?,
-        ConfigCmd::Unset { key } => change(path, &key, None)?,
-        ConfigCmd::Set { key, value } => {
-            let opt = find(&key)?;
-            let value = match value {
+pub fn run(cmd: ConfigCmd, path: &Path, o: Opts) -> Result<(), CliError> {
+    let edit = match cmd {
+        ConfigCmd::Path => {
+            emit(o, &serde_json::json!({"path":path}), || println!("{}", path.display()));
+            return Ok(());
+        }
+        ConfigCmd::List => {
+            let table = load(path)?;
+            let settings: Vec<_> = OPTS.iter().map(|opt| setting(&table, opt)).collect();
+            if o.json {
+                println!("{}", serde_json::json!({"path":path, "settings":settings}));
+            } else {
+                let width = settings.iter().map(|s| s.key.len()).max().unwrap_or_default();
+                println!("{}\n", path.display());
+                for s in settings {
+                    println!("{:width$}  {}  ({})\n{:width$}  {}", s.key, s.value, s.source, "", s.help);
+                }
+                println!("\nChange with `glyph config set <option> <value>`, reset with `glyph config unset <option>`.");
+            }
+            return Ok(());
+        }
+        ConfigCmd::Get { key } => {
+            let opt = find(&key).map_err(usage)?;
+            let s = setting(&load(path)?, opt);
+            emit(o, &s, || {
+                if s.secret && Some(s.source) == s.env { println!("set (env {})", s.source); }
+                else { println!("{}", s.value); }
+            });
+            return Ok(());
+        }
+        ConfigCmd::Unset { key } => change(path, &key, None, o.dry_run)?,
+        ConfigCmd::Set { key, value, stdin } => {
+            let opt = find(&key).map_err(usage)?;
+            let value = match read_value(value, stdin)? {
                 Some(v) => v,
-                None if opt.kind == Kind::Secret => dialoguer::Password::new()
-                    .with_prompt(opt.key)
-                    .interact()
-                    .map_err(|e| e.to_string())?,
-                None => return Err(format!("usage: glyph config set {} <value>", opt.key)),
+                None if opt.kind == Kind::Secret && o.dry_run => "preview".to_owned(),
+                None if opt.kind == Kind::Secret && !o.json => dialoguer::Password::new()
+                    .with_prompt(opt.key).interact().map_err(|e| e.to_string())?,
+                None => return Err(usage(format!("provide a value or pipe it to `glyph config set {} --stdin`", opt.key))),
             };
-            change(path, &key, Some(&value))?
+            change(path, &key, Some(&value), o.dry_run)?
         }
     };
-    println!("{out}");
+    emit(o, &edit, || {
+        println!("{}: {} -> {}", edit.key, edit.previous.as_deref().unwrap_or("unset"), edit.value.as_deref().unwrap_or("unset"));
+        if o.dry_run { println!("Dry run for {}. Nothing changed.", path.display()); }
+        else { println!("Saved to {}. Restart the server to apply.", path.display()); }
+        if let Some(name) = edit.overridden_by { println!("Note that {name} overrides this setting."); }
+    });
     Ok(())
 }
 
@@ -264,33 +323,39 @@ mod tests {
     fn set_get_unset_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
-        change(&path, "rate-limit-per-min", Some("120")).unwrap();
-        change(&path, "tls.domain", Some("glyph.example.com")).unwrap();
-        change(&path, "lastfm_api_key", Some("SECRETKEY")).unwrap();
-        change(&path, "require_account", Some("on")).unwrap();
+        change(&path, "rate-limit-per-min", Some("120"), false).unwrap();
+        change(&path, "tls.domain", Some("glyph.example.com"), false).unwrap();
+        change(&path, "lastfm_api_key", Some("SECRETKEY"), false).unwrap();
+        change(&path, "require_account", Some("on"), false).unwrap();
         let cfg = settings::load_file(&path, true).unwrap();
         assert_eq!(cfg.rate_limit_per_min, Some(120));
         assert_eq!(cfg.tls.domain.as_deref(), Some("glyph.example.com"));
         assert_eq!(cfg.keys.lastfm_api_key.as_deref(), Some("SECRETKEY"));
         assert_eq!(cfg.require_account, Some(true));
-        assert_eq!(get(&path, "tls.domain").unwrap(), "glyph.example.com");
-        assert!(!list(&path).unwrap().contains("SECRETKEY"));
-        assert!(!get(&path, "keys.lastfm_api_key").unwrap().contains("SECRET"));
-        change(&path, "tls.domain", None).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let table = load(&path).unwrap();
+        let settings: Vec<_> = OPTS.iter().map(|opt| setting(&table, opt)).collect();
+        assert!(!serde_json::to_string(&settings).unwrap().contains("SECRETKEY"));
+        let preview = change(&path, "lastfm_api_key", Some("NEWSECRET"), true).unwrap();
+        assert!(!serde_json::to_string(&preview).unwrap().contains("SECRET"));
+        change(&path, "tls.domain", None, true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        change(&path, "tls.domain", None, false).unwrap();
         let cfg = settings::load_file(&path, true).unwrap();
         assert!(cfg.tls.domain.is_none());
         assert_eq!(cfg.rate_limit_per_min, Some(120));
 
         let bad_path = dir.path().join("bad.toml");
-        assert!(change(&bad_path, "nope", Some("1")).is_err());
-        assert!(change(&bad_path, "trust_proxy", Some("maybe")).is_err());
-        assert!(change(&bad_path, "cache_entries", Some("-3")).is_err());
-        assert!(change(&bad_path, "bind", Some("localhost")).is_err());
-        assert!(change(&bad_path, "public_url", Some("glyph.example.com")).is_err());
-        assert!(change(&bad_path, "service_domain", Some("evil.com/path")).is_err());
+        assert!(change(&bad_path, "nope", Some("1"), false).is_err());
+        assert!(change(&bad_path, "trust_proxy", Some("maybe"), false).is_err());
+        assert!(change(&bad_path, "cache_entries", Some("-3"), false).is_err());
+        assert!(change(&bad_path, "bind", Some("localhost"), false).is_err());
+        assert!(change(&bad_path, "public_url", Some("glyph.example.com"), false).is_err());
+        assert!(change(&bad_path, "service_domain", Some("evil.com/path"), false).is_err());
+        change(&bad_path, "trust_proxy", Some("true"), true).unwrap();
         assert!(!bad_path.exists(), "nothing is written for invalid input");
-        change(&bad_path, "service_domain", Some("https://Music.Example.org/")).unwrap();
-        assert_eq!(get(&bad_path, "service_domain").unwrap(), "music.example.org");
+        change(&bad_path, "service_domain", Some("https://Music.Example.org/"), false).unwrap();
+        assert_eq!(settings::load_file(&bad_path, true).unwrap().service_domain.as_deref(), Some("music.example.org"));
     }
 
     #[test]
@@ -307,7 +372,7 @@ mod tests {
                 _ if o.key == "update_repo" => "a/b",
                 _ => "value",
             };
-            change(&path, o.key, Some(v)).unwrap_or_else(|e| panic!("{}: {e}", o.key));
+            change(&path, o.key, Some(v), false).unwrap_or_else(|e| panic!("{}: {e}", o.key));
             let text = std::fs::read_to_string(&path).unwrap();
             let leaf = o.key.rsplit('.').next().unwrap();
             assert!(text.contains(leaf), "{} was dropped by FileConfig", o.key);

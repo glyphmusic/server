@@ -45,13 +45,7 @@ pub struct Opts {
 #[derive(Debug, Subcommand)]
 pub enum RemoteCmd {
     /// Log in with the admin password (asked for, or --password-stdin)
-    Login {
-        /// Server URL, e.g. https://glyph.example.com or http://127.0.0.1:8787
-        url: String,
-        /// Read the password from standard input (scripts)
-        #[arg(long)]
-        password_stdin: bool,
-    },
+    Login(LoginArgs),
     /// Forget the stored login for this server
     Logout,
     /// Servers you are logged in to (* = default)
@@ -131,7 +125,7 @@ pub enum RemoteCmd {
         #[command(subcommand)]
         cmd: Option<SwitchCmd>,
     },
-    /// Accounts: list users, limits and sign-outs (no subcommand lists accounts)
+    /// List, inspect and manage accounts, including permanent deletion
     Accounts {
         #[command(subcommand)]
         cmd: Option<AccountsCmd>,
@@ -144,20 +138,32 @@ pub enum RemoteCmd {
     /// Lift bans: a ban id, @handle (its account and everything banned with it), IP/CIDR or hash
     Unban { target: String },
     /// Recent server log lines
-    Logs {
-        /// Number of lines
-        #[arg(short = 'n', long, default_value_t = 100)]
-        lines: usize,
-        /// Keep printing new lines
-        #[arg(short, long)]
-        follow: bool,
-    },
+    Logs(LogArgs),
     /// Check for or install a server update
     Update {
         /// Install it (the server restarts itself if it can)
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// Server address, e.g. glyph.example.com or http://127.0.0.1:8787
+    url: String,
+    /// Read the password from standard input (scripts)
+    #[arg(long)]
+    password_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LogArgs {
+    /// Number of lines (1-1000)
+    #[arg(short = 'n', long, default_value_t = 100)]
+    lines: usize,
+    /// Keep printing new lines
+    #[arg(short, long)]
+    follow: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -183,12 +189,15 @@ pub enum AccountsCmd {
         /// Only show handles containing this text
         #[arg(long, short = 'q')]
         search: Option<String>,
-        /// Maximum accounts to show (1-500)
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
+        /// Accounts per page (1-500, default 100 or 500 with --all)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
         /// Skip this many accounts (for paging)
         #[arg(long, default_value_t = 0)]
         offset: u32,
+        /// Fetch all matching pages, starting at the requested offset
+        #[arg(long)]
+        all: bool,
     },
     /// Show or change the device limit for accounts without their own
     DefaultLimit {
@@ -205,22 +214,37 @@ pub enum AccountsCmd {
         /// New storage limit per account in MB (1-10000)
         mb: Option<u32>,
     },
-    /// Show an account: limit, storage, devices, their ids and hardware hashes
-    Show { handle: String },
+    /// Show storage, followers, badges, device limits and signed-in devices
+    Show {
+        #[arg(value_parser = parse_handle)]
+        handle: String,
+    },
+    /// Permanently delete an account and its data (server owner only)
+    ///
+    /// Start with --dry-run to check the server, account, devices and follows.
+    /// Type the handle to confirm. Scripts and --json require --yes to delete.
+    Delete {
+        /// Exact account handle, with or without @
+        #[arg(value_parser = parse_handle)]
+        handle: String,
+    },
     /// Give one account its own device limit, or `default` to drop it
     Limit {
+        #[arg(value_parser = parse_handle)]
         handle: String,
         /// Number (1-100) or `default`
         limit: String,
     },
     /// Sign out one device of an account (its id from `accounts show`), or all of them
     Revoke {
+        #[arg(value_parser = parse_handle)]
         handle: String,
         /// Device id; leave out to sign out every device
         device: Option<String>,
     },
     /// Let an account use the admin dashboard in the app (`--off` takes it away)
     Admin {
+        #[arg(value_parser = parse_handle)]
         handle: String,
         /// Take the admin role away instead
         #[arg(long)]
@@ -228,6 +252,7 @@ pub enum AccountsCmd {
     },
     /// Remove an account's profile picture and/or banner (default: both)
     ResetProfile {
+        #[arg(value_parser = parse_handle)]
         handle: String,
         /// Only reset the profile picture
         #[arg(long)]
@@ -238,6 +263,7 @@ pub enum AccountsCmd {
     },
     /// Set the badges shown on an account's profile (team, plugin, supporter; none = remove all)
     Badges {
+        #[arg(value_parser = parse_handle)]
         handle: String,
         badges: Vec<String>,
     },
@@ -259,6 +285,7 @@ pub enum BanCmd {
     List,
     /// An account, plus the last IP and the hardware of each of its devices
     Account {
+        #[arg(value_parser = parse_handle)]
         handle: String,
         /// Do not ban the addresses its devices used
         #[arg(long)]
@@ -271,6 +298,7 @@ pub enum BanCmd {
     },
     /// One device of an account: its hardware and last IP (id from `accounts show`)
     Device {
+        #[arg(value_parser = parse_handle)]
         handle: String,
         device: String,
         #[command(flatten)]
@@ -351,24 +379,27 @@ fn save_profile(p: &Profile) -> Result<(), String> {
 /// a token rotated while using another server does not move it.
 fn store_token(url: &str, token: &str, make_default: bool) -> Result<(), String> {
     let mut p = load_profile();
-    match keyring::Entry::new(KEYRING_SERVICE, url).and_then(|e| e.set_password(token)) {
-        Ok(()) => {
-            p.fallback_tokens.remove(url);
-        }
+    let mut changed = match keyring::Entry::new(KEYRING_SERVICE, url).and_then(|e| e.set_password(token)) {
+        Ok(()) => p.fallback_tokens.remove(url).is_some(),
         Err(e) => {
             if !p.fallback_tokens.contains_key(url) {
                 eprintln!("note: no system keychain available ({e}); keeping the login in {}", profile_path().display());
             }
             p.fallback_tokens.insert(url.to_string(), token.to_string());
+            true
         }
-    }
+    };
     if !p.servers.iter().any(|s| s == url) {
         p.servers.push(url.to_string());
+        changed = true;
     }
-    if make_default || p.default.is_none() {
+    if p.default.is_none() || (make_default && p.default.as_deref() != Some(url)) {
         p.default = Some(url.to_string());
+        changed = true;
     }
-    save_profile(&p)
+    // A keychain rotation alone needs neither a file rewrite nor another Windows ACL change.
+    if changed { save_profile(&p)?; }
+    Ok(())
 }
 
 fn read_token(url: &str) -> Option<String> {
@@ -517,12 +548,22 @@ fn uptime(s: u64) -> String {
 }
 
 /// Prints `value` as JSON with `--json`, otherwise runs `text`.
-fn emit<T: Serialize>(o: Opts, value: &T, text: impl FnOnce()) {
+pub fn emit<T: Serialize>(o: Opts, value: &T, text: impl FnOnce()) {
     if o.json {
         println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
     } else {
         text();
     }
+}
+
+pub fn preview(o: Opts, what: &str) {
+    emit(o, &serde_json::json!({"dry_run":true, "action":what}), || {
+        println!("Dry run. Would {what}. Nothing changed.");
+    });
+}
+
+fn interactive(o: Opts) -> bool {
+    !o.dry_run && !o.yes && !o.json && std::io::stdin().is_terminal()
 }
 
 /// How many people a change reaches, for the confirmation question.
@@ -537,12 +578,10 @@ async fn reach(c: &Client) -> String {
 /// terminal (scripts, agents) the change goes ahead; pass `--dry-run` to look first.
 fn confirm(o: Opts, what: &str, reach: &str) -> Result<bool, CliError> {
     if o.dry_run {
-        if !o.json {
-            println!("dry run: would {what}. Nothing changed.");
-        }
+        preview(o, what);
         return Ok(false);
     }
-    if o.yes || !std::io::stdin().is_terminal() || o.json {
+    if !interactive(o) {
         return Ok(true);
     }
     let ok = dialoguer::Confirm::new()
@@ -570,8 +609,15 @@ fn switch(cmd: Option<SwitchCmd>) -> Option<bool> {
 
 pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
     match a.cmd {
-        RemoteCmd::Login { url, password_stdin } => {
+        RemoteCmd::Login(LoginArgs { url, password_stdin }) => {
             let base = normalize_url(&url)?;
+            if o.dry_run {
+                preview(o, &format!("log in to {base} and select it as the default"));
+                return Ok(());
+            }
+            if o.json && !password_stdin && std::io::stdin().is_terminal() {
+                return Err(CliError::new(exit::USAGE, "pipe the admin password with --password-stdin"));
+            }
             let password = if password_stdin {
                 let mut s = String::new();
                 std::io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
@@ -603,6 +649,10 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 Some(s) => normalize_url(&s)?,
                 None => load_profile().default.ok_or_else(|| CliError::new(exit::NOT_LOGGED_IN, "not logged in anywhere"))?,
             };
+            if o.dry_run {
+                preview(o, &format!("log out of {base}"));
+                return Ok(());
+            }
             if let Ok(c) = Client::connect(Some(base.clone())).await {
                 let _: Result<serde_json::Value, _> = c.post("logout", &serde_json::json!({})).await;
             }
@@ -624,6 +674,10 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
         }
         RemoteCmd::Use { url } => {
             let base = normalize_url(&url)?;
+            if o.dry_run {
+                preview(o, &format!("select {base} as the default"));
+                return Ok(());
+            }
             if read_token(&base).is_none() {
                 return Err(CliError::new(exit::NOT_LOGGED_IN, format!("not logged in to {base}")).hint(format!("Run `glyph remote login {base}`.")));
             }
@@ -662,8 +716,14 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                     if !confirm(o, &format!("set {name} on {}", c.base), "")? { return Ok(()); }
                     let value = match value {
                         Some(v) => v,
+                        None if o.json && std::io::stdin().is_terminal() => {
+                            return Err(CliError::new(exit::USAGE, "pipe the key to standard input when using --json"));
+                        }
                         None => ask_secret(&format!("Value for {name}"))?,
                     };
+                    if value.trim().is_empty() {
+                        return Err(CliError::new(exit::USAGE, "use keys unset to remove a key"));
+                    }
                     let r: SetKeysResponse = c.put("keys", &SetKeysRequest { values: BTreeMap::from([(name.clone(), value)]) }).await?;
                     emit(o, &r, || {
                         for w in &r.warnings {
@@ -724,17 +784,17 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             if let Some(v) = min_app_version { l.min_app_version = parse_min_app_version(&v); }
             if let Some(v) = stable_version { l.stable_app_version = parse_min_app_version(&v); }
             if let Some(v) = latest_version { l.latest_app_version = parse_min_app_version(&v); }
-            let l = save_limits(&c, o, &old, l).await?;
+            let Some(l) = save_limits(&c, o, &old, l).await? else { return Ok(()) };
             emit(o, &l, || print_limits(&l));
             Ok(())
         }
         RemoteCmd::Mcp { cmd } => {
             let c = Client::connect(a.server).await?;
             let old: Limits = c.get("limits").await?;
-            let l = match switch(cmd) {
+            let Some(l) = (match switch(cmd) {
                 Some(on) => save_limits(&c, o, &old, Limits { mcp_relay: on, ..old.clone() }).await?,
-                None => old,
-            };
+                None => Some(old),
+            }) else { return Ok(()) };
             emit(o, &serde_json::json!({ "mcp_relay": l.mcp_relay }), || {
                 println!("mcp {}", if l.mcp_relay { "on (assistants sign in at /oauth/authorize, endpoint /mcp)" } else { "off (/mcp answers 404)" })
             });
@@ -743,16 +803,12 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
         RemoteCmd::Companion { cmd } => companion(a.server, cmd, o).await,
         RemoteCmd::Accounts { cmd } => {
             let c = Client::connect(a.server).await?;
-            match cmd.unwrap_or(AccountsCmd::List { search: None, limit: 100, offset: 0 }) {
-                AccountsCmd::List { search, limit, offset } => {
-                    let limit = limit.clamp(1, 500);
-                    let mut path = format!("accounts?limit={limit}&offset={offset}");
-                    if let Some(q) = search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-                        let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-                        path.push_str(&format!("&q={enc}"));
-                    }
-                    let res: AdminAccountsResponse = c.get(&path).await?;
-                    emit(o, &res, || print_accounts_list(&res));
+            match cmd.unwrap_or(AccountsCmd::List { search: None, limit: None, offset: 0, all: false }) {
+                AccountsCmd::List { search, limit, offset, all } => {
+                    let query = search.as_deref().unwrap_or("").trim().trim_start_matches('@');
+                    let limit = limit.unwrap_or(if all { 500 } else { 100 });
+                    let res = account_pages(&c, query, limit, offset, all).await?;
+                    emit(o, &res, || print_accounts_list(&res, query, &c.base));
                 }
                 AccountsCmd::DefaultLimit { limit } => {
                     let d: AccountDefaults = match limit {
@@ -766,53 +822,56 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 }
                 AccountsCmd::MaxAccounts { limit } => {
                     let old: Limits = c.get("limits").await?;
-                    let l = match limit {
+                    let Some(l) = (match limit {
                         Some(n) => save_limits(&c, o, &old, Limits { max_accounts: n, ..old.clone() }).await?,
-                        None => old,
-                    };
+                        None => Some(old),
+                    }) else { return Ok(()) };
                     emit(o, &serde_json::json!({ "max_accounts": l.max_accounts }), || {
                         println!("Max accounts  {}", if l.max_accounts == 0 { "no limit".to_string() } else { l.max_accounts.to_string() });
                     });
                 }
                 AccountsCmd::StorageLimit { mb } => {
                     let old: Limits = c.get("limits").await?;
-                    let l = match mb {
+                    let Some(l) = (match mb {
                         Some(n) => save_limits(&c, o, &old, Limits { account_max_mb: n, ..old.clone() }).await?,
-                        None => old,
-                    };
+                        None => Some(old),
+                    }) else { return Ok(()) };
                     emit(o, &serde_json::json!({ "account_max_mb": l.account_max_mb }), || {
                         println!("Space per account (MB)  {}", l.account_max_mb);
                     });
                 }
                 AccountsCmd::Show { handle } => {
-                    let acc: AdminAccount = c.get(&format!("accounts/{}", handle_path(&handle))).await?;
-                    let cap_mb = c.get::<Limits>("limits").await.ok().map(|l| l.account_max_mb);
+                    let path = format!("accounts/{handle}");
+                    let (acc, cap_mb) = tokio::try_join!(c.get::<AdminAccount>(&path), async {
+                        Ok(if o.json { None } else { c.get::<Limits>("limits").await.ok().map(|l| l.account_max_mb) })
+                    })?;
                     emit(o, &acc, || print_account(&acc, cap_mb));
                 }
+                AccountsCmd::Delete { handle } => delete_account(&c, &handle, o).await?,
                 AccountsCmd::Limit { handle, limit } => {
                     let device_limit = parse_limit(&limit)?;
-                    if !confirm(o, &format!("set the device limit of @{} to {limit}", handle_path(&handle)), "")? { return Ok(()); }
-                    let acc: AdminAccount = c.put(&format!("accounts/{}", handle_path(&handle)), &AccountLimitRequest { device_limit }).await?;
+                    if !confirm(o, &format!("set the device limit of @{handle} to {limit}"), "")? { return Ok(()); }
+                    let acc: AdminAccount = c.put(&format!("accounts/{handle}"), &AccountLimitRequest { device_limit }).await?;
                     emit(o, &acc, || print_account(&acc, None));
                 }
                 AccountsCmd::Revoke { handle, device } => {
                     let what = match &device {
-                        Some(d) => format!("sign out device {d} of @{}", handle_path(&handle)),
-                        None => format!("sign out every device of @{}", handle_path(&handle)),
+                        Some(d) => format!("sign out device {d} of @{handle}"),
+                        None => format!("sign out every device of @{handle}"),
                     };
                     if !confirm(o, &what, " They can sign in again unless banned.")? { return Ok(()); }
-                    let acc: AdminAccount = c.post(&format!("accounts/{}/revoke", handle_path(&handle)), &RevokeRequest { device }).await?;
+                    let acc: AdminAccount = c.post(&format!("accounts/{handle}/revoke"), &RevokeRequest { device }).await?;
                     emit(o, &acc, || print_account(&acc, None));
                 }
                 AccountsCmd::Admin { handle, off } => {
                     let what = if off {
-                        format!("take the admin role away from @{}", handle_path(&handle))
+                        format!("take the admin role away from @{handle}")
                     } else {
-                        format!("make @{} an admin", handle_path(&handle))
+                        format!("make @{handle} an admin")
                     };
                     let note = if off { "" } else { " They can see all accounts, change limits and ban people from the app (not keys or updates)." };
                     if !confirm(o, &what, note)? { return Ok(()); }
-                    let acc: AdminAccount = c.post(&format!("accounts/{}/admin", handle_path(&handle)), &AdminRoleRequest { admin: !off }).await?;
+                    let acc: AdminAccount = c.post(&format!("accounts/{handle}/admin"), &AdminRoleRequest { admin: !off }).await?;
                     emit(o, &acc, || print_account(&acc, None));
                 }
                 AccountsCmd::ResetProfile { handle, avatar, banner } => {
@@ -823,12 +882,22 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                         (false, true) => "banner",
                         (false, false) => unreachable!(),
                     };
-                    if !confirm(o, &format!("reset the {target} of @{}", handle_path(&handle)), "")? { return Ok(()); }
-                    let acc: AdminAccount = c.post(&format!("accounts/{}/profile/reset", handle_path(&handle)), &ResetProfileImagesRequest { avatar, banner }).await?;
+                    if !confirm(o, &format!("reset the {target} of @{handle}"), "")? { return Ok(()); }
+                    let acc: AdminAccount = c.post(&format!("accounts/{handle}/profile/reset"), &ResetProfileImagesRequest { avatar, banner }).await?;
                     emit(o, &acc, || print_account(&acc, None));
                 }
                 AccountsCmd::Badges { handle, badges } => {
-                    let acc: AdminAccount = c.post(&format!("accounts/{}/badges", handle_path(&handle)), &AccountBadgesRequest { badges }).await?;
+                    let what = if badges.is_empty() {
+                        format!("remove all assigned badges from @{handle}")
+                    } else {
+                        format!("replace the badges of @{handle} with {}", badges.join(", "))
+                    };
+                    if o.dry_run && o.json {
+                        println!("{}", serde_json::json!({"dry_run":true, "handle":handle, "badges":badges}));
+                        return Ok(());
+                    }
+                    if !confirm(o, &what, "")? { return Ok(()); }
+                    let acc: AdminAccount = c.post(&format!("accounts/{handle}/badges"), &AccountBadgesRequest { badges }).await?;
                     emit(o, &acc, || print_account(&acc, None));
                 }
             }
@@ -843,7 +912,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 println!("Matching bans:");
                 print_bans(&preview.changed);
             }
-            if !confirm(o, &format!("lift {} ban(s)", preview.changed.len()), "")? {
+            if (o.dry_run && o.json) || !confirm(o, &format!("lift {} ban(s)", preview.changed.len()), "")? {
                 emit(o, &preview, || {});
                 return Ok(());
             }
@@ -851,7 +920,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             emit(o, &r, || println!("Lifted {} ban(s). They apply on every location within a minute.", r.changed.len()));
             Ok(())
         }
-        RemoteCmd::Logs { lines, follow } => {
+        RemoteCmd::Logs(LogArgs { lines, follow }) => {
             let mut c = Client::connect(a.server.clone()).await?;
             let mut r: LogsResponse = c.get(&format!("logs?n={}", lines.clamp(1, 1000))).await?;
             let show = |r: &LogsResponse| {
@@ -898,11 +967,24 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
     }
 }
 
-/// Shows what changes, asks, then saves. Returns the limits in force.
-async fn save_limits(c: &Client, o: Opts, old: &Limits, new: Limits) -> Result<Limits, CliError> {
+/// A preview prints its own diff. Only return limits that are actually in force.
+async fn save_limits(c: &Client, o: Opts, old: &Limits, new: Limits) -> Result<Option<Limits>, CliError> {
     let changes = diff(old, &new);
+    if o.dry_run {
+        let before = serde_json::json!(old);
+        let after = serde_json::json!(new);
+        let fields: BTreeMap<_, _> = changes.iter().map(|(key, _, _)| {
+            (key, serde_json::json!({"from": before[key], "to": after[key]}))
+        }).collect();
+        emit(o, &serde_json::json!({"dry_run":true, "server":c.base, "changes":fields}), || {
+            println!("Dry run for {}. Nothing changed.", c.base);
+            if changes.is_empty() { println!("The requested settings are already active."); }
+            for (key, from, to) in changes { println!("  {key}: {from} -> {to}"); }
+        });
+        return Ok(None);
+    }
     if changes.is_empty() {
-        return Ok(new);
+        return Ok(Some(new));
     }
     if !o.json {
         for (k, a, b) in &changes {
@@ -910,14 +992,13 @@ async fn save_limits(c: &Client, o: Opts, old: &Limits, new: Limits) -> Result<L
         }
     }
     let what = format!("change {} on {}", changes.iter().map(|(k, _, _)| k.as_str()).collect::<Vec<_>>().join(", "), c.base);
-    if !confirm(o, &what, &reach(c).await)? {
-        return Ok(old.clone());
-    }
+    let impact = if interactive(o) { reach(c).await } else { String::new() };
+    confirm(o, &what, &impact)?;
     let saved: Limits = c.put("limits", &new).await?;
     if !o.json {
         println!("Saved. Active at once (other Cloudflare locations within 30 seconds).");
     }
-    Ok(saved)
+    Ok(Some(saved))
 }
 
 fn diff(old: &Limits, new: &Limits) -> Vec<(String, String, String)> {
@@ -930,13 +1011,58 @@ fn diff(old: &Limits, new: &Limits) -> Vec<(String, String, String)> {
 pub async fn companion(server: Option<String>, cmd: Option<SwitchCmd>, o: Opts) -> Result<(), CliError> {
     let c = Client::connect(server).await?;
     let old: Limits = c.get("limits").await?;
-    let l = match switch(cmd) {
+    let Some(l) = (match switch(cmd) {
         Some(on) => save_limits(&c, o, &old, Limits { companion_enabled: on, ..old.clone() }).await?,
-        None => old,
-    };
+        None => Some(old),
+    }) else { return Ok(()) };
     emit(o, &serde_json::json!({ "server": c.base, "companion_enabled": l.companion_enabled }), || {
         println!("companion {} ({})", if l.companion_enabled { "on" } else { "off: YouTube on this server answers 403" }, c.base)
     });
+    Ok(())
+}
+
+async fn delete_account(c: &Client, handle: &str, o: Opts) -> Result<(), CliError> {
+    let path = format!("accounts/{handle}");
+    let account: AdminAccount = c.get(&path).await?;
+    if account.handle != handle || account.id.is_empty() {
+        return Err(CliError::new(exit::GENERAL, "the server returned a different account, nothing changed"));
+    }
+    if !o.json {
+        println!("Server        {}", c.base);
+        print_account_summary(&account, None);
+        println!("Permanent deletion removes the profile, sync data, uploads, shares, follows and sign-ins.");
+        println!("The handle stays reserved for 30 days. This cannot be undone.");
+    }
+    if o.dry_run {
+        let preview = serde_json::json!({
+            "dry_run": true, "deleted": false, "server": c.base, "handle": handle, "id": account.id,
+            "admin": account.admin, "banned": account.banned, "created_at": account.created_at,
+            "devices": account.devices.len(), "used_bytes": account.used_bytes,
+            "followers": account.followers, "following": account.following,
+        });
+        emit(o, &preview, || println!("Dry run. Nothing changed."));
+        return Ok(());
+    }
+    if !o.yes {
+        if o.json || !std::io::stdin().is_terminal() {
+            return Err(CliError::new(exit::USAGE, "permanent account deletion requires confirmation")
+                .hint("Check the target with --dry-run. Pass --yes to confirm deletion without a prompt."));
+        }
+        let typed = dialoguer::Input::<String>::new()
+            .with_prompt(format!("Type @{handle} to delete this account or press Enter to cancel"))
+            .allow_empty(true)
+            .interact_text()
+            .map_err(|e| e.to_string())?;
+        if parse_handle(&typed).as_deref() != Ok(handle) {
+            return Err(CliError::new(exit::CANCELLED, "handle not confirmed, nothing changed"));
+        }
+    }
+    let body = AccountDeleteRequest { confirm_handle: handle.to_owned(), expected_id: Some(account.id.clone()) };
+    let response: AccountDeleteResponse = c.send(c.http.delete(format!("{}/admin/v1/{path}", c.base)).json(&body)).await?;
+    if !response.deleted || response.id != account.id || response.handle != handle {
+        return Err(CliError::new(exit::GENERAL, "the server did not confirm deletion of the selected account"));
+    }
+    emit(o, &response, || println!("Deleted @{handle} from {}.", c.base));
     Ok(())
 }
 
@@ -948,13 +1074,11 @@ async fn ban(server: Option<String>, cmd: BanCmd, o: Opts) -> Result<(), CliErro
             emit(o, &r, || if r.bans.is_empty() { println!("No bans.") } else { print_bans(&r.bans) });
             return Ok(());
         }
-        BanCmd::Account { handle, no_ip, no_hardware, opts } => {
-            let h = handle_path(&handle);
+        BanCmd::Account { handle: h, no_ip, no_hardware, opts } => {
             let what = format!("ban @{h}{}{}", if no_ip { "" } else { ", its addresses" }, if no_hardware { "" } else { " and its devices' hardware" });
             (BanRequest { ip: !no_ip, hardware: !no_hardware, ..request(BanTarget::Account, &h, opts) }, what)
         }
-        BanCmd::Device { handle, device, opts } => {
-            let h = handle_path(&handle);
+        BanCmd::Device { handle: h, device, opts } => {
             (BanRequest { device: Some(device.clone()), ..request(BanTarget::Device, &h, opts) }, format!("ban device {device} of @{h} (hardware and last address)"))
         }
         BanCmd::Ip { address, opts } => (request(BanTarget::Ip, &address, opts), format!("ban {address}")),
@@ -971,7 +1095,7 @@ async fn ban(server: Option<String>, cmd: BanCmd, o: Opts) -> Result<(), CliErro
         println!("New bans:");
         print_bans(&preview.changed);
     }
-    if !confirm(o, &what, " Banned clients get 403 on every request.")? {
+    if (o.dry_run && o.json) || !confirm(o, &what, " Banned clients get 403 on every request.")? {
         emit(o, &preview, || {});
         return Ok(());
     }
@@ -1095,9 +1219,10 @@ fn date(ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `@Name` -> `name`, safe inside a URL path.
-fn handle_path(h: &str) -> String {
-    h.trim().trim_start_matches('@').to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect()
+/// Never drop invalid characters from a target. That can select another account.
+fn parse_handle(h: &str) -> Result<String, String> {
+    glyph_server_core::accounts::normalize_handle(h)
+        .map_err(|why| format!("{why} handle. Use 3 to 20 letters, digits or underscores with an optional @ prefix."))
 }
 
 fn parse_limit(v: &str) -> Result<Option<u8>, CliError> {
@@ -1132,7 +1257,41 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
-fn print_accounts_list(r: &AdminAccountsResponse) {
+async fn account_pages(c: &Client, query: &str, limit: u32, offset: u32, all: bool) -> Result<AdminAccountsResponse, CliError> {
+    let mut params = format!("accounts?limit={limit}");
+    if !query.is_empty() {
+        params.push_str("&q=");
+        params.extend(url::form_urlencoded::byte_serialize(query.as_bytes()));
+    }
+    let mut result: AdminAccountsResponse = c.get(&format!("{params}&offset={offset}")).await?;
+    if !all { return Ok(result); }
+    if result.offset != offset { return Err("server ignored the requested account offset".into()); }
+    let mut seen = std::collections::HashSet::new();
+    let mut page = result.accounts.as_slice();
+    loop {
+        if page.iter().any(|a| !seen.insert(a.id.clone())) {
+            return Err("duplicate account while paging, retry the search".into());
+        }
+        let next = u64::from(offset) + result.accounts.len() as u64;
+        if next > result.total && !result.accounts.is_empty() {
+            return Err("account count changed while paging, retry the search".into());
+        }
+        if next >= result.total { break; }
+        if page.is_empty() || next > u64::from(u32::MAX) {
+            return Err("incomplete account list, try a narrower search".into());
+        }
+        let more: AdminAccountsResponse = c.get(&format!("{params}&offset={next}")).await?;
+        if u64::from(more.offset) != next || more.total != result.total {
+            return Err("account list changed while paging, retry the search".into());
+        }
+        let start = result.accounts.len();
+        result.accounts.extend(more.accounts);
+        page = &result.accounts[start..];
+    }
+    Ok(result)
+}
+
+fn print_accounts_list(r: &AdminAccountsResponse, query: &str, server: &str) {
     if r.accounts.is_empty() {
         println!("{}", if r.total == 0 { "No accounts." } else { "No accounts on this page." });
         return;
@@ -1156,11 +1315,16 @@ fn print_accounts_list(r: &AdminAccountsResponse) {
     let end = u64::from(r.offset) + r.accounts.len() as u64;
     println!("\nShowing {start}-{end} of {} account(s).", r.total);
     if end < r.total {
-        println!("Next page: glyph remote accounts list --limit {} --offset {end}", r.limit);
+        let filter = if query.is_empty() { String::new() } else if query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            format!(" -q {query}")
+        } else {
+            " -q <search>".into()
+        };
+        println!("Next page: glyph accounts list{filter} --limit {} --offset {end} --server {server}", r.limit);
     }
 }
 
-fn print_account(a: &AdminAccount, cap_mb: Option<u32>) {
+fn print_account_summary(a: &AdminAccount, cap_mb: Option<u32>) {
     let own = match a.device_limit_set {
         Some(_) => "own limit",
         None => "server default",
@@ -1172,6 +1336,15 @@ fn print_account(a: &AdminAccount, cap_mb: Option<u32>) {
     if a.admin {
         println!("Role          admin (dashboard in the app)");
     }
+    if a.companion_blocked {
+        println!("Companion     blocked");
+    }
+    if !a.badges.is_empty() {
+        println!("Badges        {}", a.badges.join(", "));
+    }
+    if let (Some(followers), Some(following)) = (a.followers, a.following) {
+        println!("Follows       {followers} followers, {following} following");
+    }
     println!("Created       {}", date(a.created_at));
     match cap_mb {
         Some(mb) => println!("Storage       {} / {} MB", format_bytes(a.used_bytes), mb),
@@ -1179,6 +1352,10 @@ fn print_account(a: &AdminAccount, cap_mb: Option<u32>) {
     }
     println!("Device limit  {} ({own})", a.device_limit);
     println!("Devices       {}", a.devices.len());
+}
+
+fn print_account(a: &AdminAccount, cap_mb: Option<u32>) {
+    print_account_summary(a, cap_mb);
     for d in &a.devices {
         let ver = d.app_version.as_deref().map(|v| format!(" v{v}")).unwrap_or_default();
         println!("  {:<20} {:<24} {:<8}{:<10} last seen {}", d.id, d.name, d.platform, ver, date(d.last_seen));
@@ -1196,115 +1373,97 @@ fn print_account(a: &AdminAccount, cap_mb: Option<u32>) {
 /// `glyph config list|get|set|unset --server <url>`: the live settings of a
 /// running server (its limits and keys) under the names `glyph config` uses.
 pub async fn config(server: Option<String>, cmd: crate::config_cmd::ConfigCmd, o: Opts) -> Result<(), CliError> {
-    use crate::config_cmd::ConfigCmd;
-    let c = Client::connect(server).await?;
-    let old: Limits = c.get("limits").await?;
-    let serde_json::Value::Object(map) = serde_json::to_value(&old).map_err(|e| e.to_string())? else { return Err("unexpected limits".into()) };
-    let unknown = |k: &str| CliError::new(exit::USAGE, format!("`{k}` is not a live setting")).hint(format!("Live settings: {} and keys.<name>", map.keys().cloned().collect::<Vec<_>>().join(", ")));
-    match cmd {
+    use crate::config_cmd::{ConfigCmd, read_value};
+    use serde_json::Value;
+
+    enum Action { Get, Set(Option<String>), Unset }
+    let display = |v: &Value| match v {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => s.clone(),
+        _ => v.to_string(),
+    };
+    let (key, action) = match cmd {
+        ConfigCmd::Path => return Err(CliError::new(exit::USAGE, "a running server has no local file, drop --server to see server.toml")),
         ConfigCmd::List => {
-            let keys: KeysResponse = c.get("keys").await?;
-            emit(o, &serde_json::json!({ "server": c.base, "limits": old, "keys": keys.keys }), || {
-                for (k, v) in &map {
-                    let display = match v {
-                        serde_json::Value::Null => "-".to_string(),
-                        serde_json::Value::String(s) => s.clone(),
-                        _ => v.to_string(),
-                    };
-                    println!("{k:<28} {display}");
+            let c = Client::connect(server).await?;
+            let (limits, keys) = tokio::try_join!(c.get::<Limits>("limits"), c.get::<KeysResponse>("keys"))?;
+            let data = serde_json::json!({ "server": c.base, "limits": limits, "keys": keys.keys });
+            emit(o, &data, || {
+                if let Some(map) = data["limits"].as_object() {
+                    for (k, v) in map { println!("{k:<28} {}", display(v)); }
                 }
                 for k in &keys.keys {
-                    println!("{:<28} {}", format!("keys.{}", k.name), if k.set { k.masked.clone().unwrap_or_else(|| "set".into()) } else { "-".into() });
+                    println!("{:<28} {}", format!("keys.{}", k.name), if k.set { k.masked.as_deref().unwrap_or("set") } else { "-" });
                 }
-                println!("\nLive settings of {}: changes apply at once.", c.base);
+                println!("\nLive settings of {} apply at once.", c.base);
             });
+            return Ok(());
         }
-        ConfigCmd::Get { key } => {
-            let key = key.trim().to_ascii_lowercase().replace('-', "_");
-            if let Some(name) = key.strip_prefix("keys.") {
-                let keys: KeysResponse = c.get("keys").await?;
-                let k = keys.keys.into_iter().find(|k| k.name == name).ok_or_else(|| unknown(&key))?;
-                emit(o, &k, || println!("{}", if k.set { k.masked.clone().unwrap_or_else(|| "set".into()) } else { "-".into() }));
-            } else {
-                let v = map.get(&key).ok_or_else(|| unknown(&key))?;
-                let display = match v {
-                    serde_json::Value::Null => "-".to_string(),
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => v.to_string(),
-                };
-                emit(o, &serde_json::json!({ (key.clone()): v }), || println!("{display}"));
-            }
-        }
-        ConfigCmd::Set { key, value } => set_live(&c, o, &old, &map, &key, value, &unknown).await?,
-        ConfigCmd::Unset { key } => {
-            let key_n = key.trim().to_ascii_lowercase().replace('-', "_");
-            if key_n.starts_with("keys.") {
-                set_live(&c, o, &old, &map, &key, Some(String::new()), &unknown).await?;
-            } else {
-                let defaults = serde_json::to_value(Limits::default()).map_err(|e| e.to_string())?;
-                let v = match defaults.get(&key_n).ok_or_else(|| unknown(&key_n))? {
-                    serde_json::Value::Null => "none".to_string(),
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                set_live(&c, o, &old, &map, &key, Some(v), &unknown).await?;
-            }
-        }
-        ConfigCmd::Path => return Err(CliError::new(exit::USAGE, "a running server has no local file; drop --server to see server.toml")),
-    }
-    Ok(())
-}
-
-async fn set_live(
-    c: &Client,
-    o: Opts,
-    old: &Limits,
-    map: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    value: Option<String>,
-    unknown: &dyn Fn(&str) -> CliError,
-) -> Result<(), CliError> {
+        ConfigCmd::Get { key } => (key, Action::Get),
+        ConfigCmd::Set { key, value, stdin } => (key, Action::Set(read_value(value, stdin)?)),
+        ConfigCmd::Unset { key } => (key, Action::Unset),
+    };
     let key = key.trim().to_ascii_lowercase().replace('-', "_");
+    let c = Client::connect(server).await?;
     if let Some(name) = key.strip_prefix("keys.") {
-        let unset = value.as_deref() == Some("");
+        if matches!(action, Action::Get) {
+            let keys: KeysResponse = c.get("keys").await?;
+            let k = keys.keys.into_iter().find(|k| k.name == name)
+                .ok_or_else(|| CliError::new(exit::USAGE, format!("unknown key `{key}`")))?;
+            emit(o, &k, || println!("{}", if k.set { k.masked.as_deref().unwrap_or("set") } else { "-" }));
+            return Ok(());
+        }
+        let unset = matches!(action, Action::Unset);
         if !confirm(o, &format!("{} {name} on {}", if unset { "remove" } else { "set" }, c.base), "")? { return Ok(()); }
-        let value = match value {
-            Some(v) => v,
-            None => ask_secret(&format!("Value for {name}"))?,
+        let value = match action {
+            Action::Unset => String::new(),
+            Action::Set(Some(v)) if !v.is_empty() => v,
+            Action::Set(None) if !o.json || !std::io::stdin().is_terminal() => ask_secret(&format!("Value for {name}"))?,
+            _ => return Err(CliError::new(exit::USAGE, "provide a value with --stdin or use config unset")),
         };
+        if !unset && value.trim().is_empty() {
+            return Err(CliError::new(exit::USAGE, "use config unset to remove a key"));
+        }
         let r: SetKeysResponse = c.put("keys", &SetKeysRequest { values: BTreeMap::from([(name.to_string(), value)]) }).await?;
         emit(o, &r, || println!("{} {name}. Active at once.", if unset { "Removed" } else { "Saved" }));
         return Ok(());
     }
-    let current = map.get(&key).ok_or_else(|| unknown(&key))?;
-    let raw = value.ok_or_else(|| CliError::new(exit::USAGE, format!("give a value: glyph config set {key} <value> --server <url>")))?;
-    let parsed = match current {
-        serde_json::Value::Bool(_) => match raw.trim().to_ascii_lowercase().as_str() {
-            "true" | "on" | "yes" | "1" => serde_json::Value::Bool(true),
-            "false" | "off" | "no" | "0" => serde_json::Value::Bool(false),
-            _ => return Err(CliError::new(exit::USAGE, format!("{key} takes true or false"))),
+
+    let old: Limits = c.get("limits").await?;
+    let Value::Object(mut map) = serde_json::json!(old) else { return Err("unexpected limits".into()) };
+    let current = map.get(&key).ok_or_else(|| CliError::new(exit::USAGE, format!("`{key}` is not a live setting"))
+        .hint(format!("Live settings: {} and keys.<name>", map.keys().cloned().collect::<Vec<_>>().join(", "))))?;
+    let value = match action {
+        Action::Get => {
+            emit(o, &serde_json::json!({ (key): current }), || println!("{}", display(current)));
+            return Ok(());
+        }
+        Action::Unset => serde_json::json!(Limits::default())[&key].clone(),
+        Action::Set(None) => return Err(CliError::new(exit::USAGE, format!("give a value: glyph config set {key} <value> --server <url>"))),
+        Action::Set(Some(raw)) => match current {
+            Value::Bool(_) => match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => Value::Bool(true),
+                "false" | "off" | "no" | "0" => Value::Bool(false),
+                _ => return Err(CliError::new(exit::USAGE, format!("{key} takes true or false"))),
+            },
+            Value::Number(_) => raw.trim().parse::<u64>().map(Value::from)
+                .map_err(|_| CliError::new(exit::USAGE, format!("{key} takes a whole number")))?,
+            _ if key.ends_with("_app_version") => serde_json::json!(parse_min_app_version(&raw)),
+            _ => Value::String(raw),
         },
-        serde_json::Value::Number(_) => raw.trim().parse::<u64>().map(serde_json::Value::from).map_err(|_| CliError::new(exit::USAGE, format!("{key} takes a whole number")))?,
-        serde_json::Value::Null | serde_json::Value::String(_) if key == "min_app_version" => match parse_min_app_version(&raw) {
-            Some(v) => serde_json::Value::String(v),
-            None => serde_json::Value::Null,
-        },
-        _ => serde_json::Value::String(raw),
     };
-    let mut next = map.clone();
-    next.insert(key.clone(), parsed);
-    let new: Limits = serde_json::from_value(serde_json::Value::Object(next)).map_err(|e| CliError::new(exit::USAGE, e.to_string()))?;
-    let l = save_limits(c, o, old, new).await?;
-    emit(o, &l, || {});
+    map.insert(key, value);
+    let new: Limits = serde_json::from_value(Value::Object(map)).map_err(|e| CliError::new(exit::USAGE, e.to_string()))?;
+    if let Some(l) = save_limits(&c, o, &old, new).await? { emit(o, &l, || {}); }
     Ok(())
 }
 
 // ------------------------------------------------------------------ status
 
 /// `glyph status`: the CLI, the selected server and what runs on it.
-pub async fn overview(server: Option<String>, o: Opts) -> Result<(), CliError> {
+pub async fn overview(server: Option<String>, quick: bool, o: Opts) -> Result<(), CliError> {
     let cli = env!("CARGO_PKG_VERSION");
-    let base = selected_server(server.clone())?;
+    let base = selected_server(server)?;
     let Some(base) = base else {
         emit(o, &serde_json::json!({ "cli": cli, "server": null }), || {
             println!("CLI        {cli}");
@@ -1313,8 +1472,7 @@ pub async fn overview(server: Option<String>, o: Opts) -> Result<(), CliError> {
         return Ok(());
     };
     let c = Client::connect(Some(base.clone())).await?;
-    let status: StatusResponse = c.get("status").await?;
-    let stats: Option<StatsResponse> = c.get("stats").await.ok();
+    let (status, stats) = fetch_overview(&c, quick).await?;
     emit(o, &serde_json::json!({ "cli": cli, "server": base, "status": status, "stats": stats }), || {
         println!("CLI        {cli}");
         print_status(&base, &status);
@@ -1327,9 +1485,72 @@ pub async fn overview(server: Option<String>, o: Opts) -> Result<(), CliError> {
     Ok(())
 }
 
+async fn fetch_overview(c: &Client, quick: bool) -> Result<(StatusResponse, Option<StatsResponse>), CliError> {
+    tokio::try_join!(c.get::<StatusResponse>("status"), async {
+        Ok(if quick { None } else { c.get::<StatsResponse>("stats").await.ok() })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn mock_server(app: axum::Router) -> (Client, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client { http: reqwest::Client::builder().no_proxy().build().unwrap(), base, access: "test".into() };
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn account_paging_preserves_search_and_refuses_incomplete_results() {
+        let route = axum::routing::get(|uri: axum::http::Uri| async move {
+            let query: BTreeMap<_, _> = url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).into_owned().collect();
+            let offset = query["offset"].parse::<u32>().unwrap();
+            assert_eq!(query["limit"], "1");
+            let id = match query["q"].as_str() {
+                "abc&x" => offset,
+                "repeat" => 1,
+                _ => panic!("missing filter"),
+            };
+            serde_json::json!({"total":3, "limit":1, "offset":offset, "accounts":[{
+                "id":format!("u{id}"), "handle":format!("abc{id}"), "created_at":1,
+                "device_limit":5, "devices":0, "sync_bytes":0
+            }]}).to_string()
+        });
+        let app = axum::Router::new().route("/admin/v1/accounts", route);
+        let (client, server) = mock_server(app).await;
+        let page = account_pages(&client, "abc&x", 1, 1, false).await.unwrap();
+        assert_eq!(page.accounts.len(), 1);
+        let all = account_pages(&client, "abc&x", 1, 1, true).await.unwrap();
+        assert_eq!(all.accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["u1", "u2"]);
+        assert!(account_pages(&client, "repeat", 1, 0, true).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn account_deletion_requires_consent_and_pins_the_previewed_id() {
+        use std::sync::{Arc, Mutex};
+        let deletes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = deletes.clone();
+        let route = axum::routing::get(|| async {
+            r#"{"handle":"alice","id":"u_1","devices":[],"device_limit":5,"created_at":1}"#
+        }).delete(move |body: axum::body::Bytes| async move {
+            recorded.lock().unwrap().push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+            r#"{"handle":"alice","id":"u_1","deleted":true}"#
+        });
+        let app = axum::Router::new().route("/admin/v1/accounts/alice", route);
+        let (client, server) = mock_server(app).await;
+        let script = Opts { json: true, ..Default::default() };
+        let confirmed = Opts { yes: true, ..script };
+        delete_account(&client, "alice", Opts { dry_run: true, ..confirmed }).await.unwrap();
+        assert_eq!(delete_account(&client, "alice", script).await.unwrap_err().code, exit::USAGE);
+        assert!(deletes.lock().unwrap().is_empty());
+        delete_account(&client, "alice", confirmed).await.unwrap();
+        assert_eq!(*deletes.lock().unwrap(), [serde_json::json!({"confirm_handle":"alice","expected_id":"u_1"})]);
+        server.abort();
+    }
 
     #[test]
     fn cli_commands_and_flags_parse() {
@@ -1358,12 +1579,15 @@ mod tests {
 
         let cli = Cli::try_parse_from(["t", "ban", "account", "@Kasto", "--no-ip", "--days", "7", "--reason", "spam"]).unwrap();
         let super::RemoteCmd::Ban { cmd: super::BanCmd::Account { handle, no_ip, no_hardware, opts } } = cli.remote.cmd else { panic!("wrong command") };
-        assert_eq!((handle.as_str(), no_ip, no_hardware, opts.days), ("@Kasto", true, false, Some(7)));
+        assert_eq!((handle.as_str(), no_ip, no_hardware, opts.days), ("kasto", true, false, Some(7)));
+        assert!(Cli::try_parse_from(["t", "accounts", "delete", "ka/sto"]).is_err());
+        assert!(Cli::try_parse_from(["t", "accounts", "delete"]).is_err());
         for args in [
             vec!["t", "ban", "ip", "203.0.113.0/24"],
             vec!["t", "ban", "device", "kasto", "d_1"],
             vec!["t", "unban", "203.0.113.0/24"],
             vec!["t", "accounts", "revoke", "kasto"],
+            vec!["t", "accounts", "delete", "@Kasto"],
             vec!["t", "accounts", "list", "--search", "kasto", "--limit", "50", "--offset", "10"],
             vec!["t", "accounts", "max-accounts", "100"],
             vec!["t", "accounts", "storage-limit", "80"],
@@ -1383,10 +1607,10 @@ mod tests {
         assert!(normalize_url("http://glyph.example.com").is_err());
     }
 
-    #[test]
-    fn account_arguments_and_limit_changes_are_checked() {
-        assert_eq!(handle_path(" @Kasto "), "kasto");
-        assert_eq!(handle_path("a/../b"), "a..b");
+    #[tokio::test]
+    async fn account_arguments_and_limit_changes_are_checked() {
+        assert_eq!(parse_handle(" @Kasto ").unwrap(), "kasto");
+        assert!(parse_handle("a/../b").is_err());
         assert_eq!(parse_limit("Default").unwrap(), None);
         assert_eq!(parse_limit("10").unwrap(), Some(10));
         assert_eq!(parse_limit("0").unwrap_err().code, exit::USAGE);
@@ -1401,6 +1625,29 @@ mod tests {
         assert!(d.iter().any(|(k, a, b)| k == "rate_limit_per_min" && a == "60" && b == "30"));
         assert!(confirm(Opts { dry_run: true, ..Default::default() }, "x", "").is_ok_and(|go| !go));
         assert!(confirm(Opts { yes: true, ..Default::default() }, "x", "").unwrap());
+
+        // Even with --yes, a preview must never write limits or query usage for a prompt.
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            recorded.lock().unwrap().push(uri.path().to_owned());
+            if uri.path() == "/admin/v1/status" {
+                serde_json::json!({"server_version":"1.0.0", "protocol_version":1, "platform":"native",
+                    "providers":[], "limits":Limits::default(), "capabilities":Capabilities::default()}).to_string()
+            } else {
+                "unsupported".into()
+            }
+        });
+        let (client, server) = mock_server(app).await;
+        let opts = Opts { yes: true, json: true, dry_run: true };
+        assert!(save_limits(&client, opts, &old, new).await.unwrap().is_none());
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(fetch_overview(&client, true).await.unwrap().1.is_none());
+        assert_eq!(*calls.lock().unwrap(), ["/admin/v1/status"]);
+        assert!(fetch_overview(&client, false).await.unwrap().1.is_none(), "unsupported stats must not hide status");
+        assert_eq!(calls.lock().unwrap().iter().filter(|s| *s == "/admin/v1/stats").count(), 1);
+        server.abort();
     }
 }
 
