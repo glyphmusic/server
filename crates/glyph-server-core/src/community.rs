@@ -18,7 +18,7 @@ use crate::error::ApiErr;
 use crate::traits::{RateDecision, Services};
 use glyph_protocol::Track;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Request body for `POST /v1/community/like`.
 #[derive(Debug, Clone, Deserialize)]
@@ -133,6 +133,58 @@ fn sanitize_track(mut track: Track) -> Option<(String, String)> {
 
 fn day_bucket(now_ms: u64) -> u64 {
     now_ms / MS_PER_DAY
+}
+
+/// Only opaque hashes of the rule and recording(s) involved, never playlist data.
+#[derive(Deserialize)]
+pub struct PlaylistCheckRequest {
+    keys: Vec<String>,
+    vote: Option<i8>,
+}
+
+#[derive(Serialize)]
+pub struct CheckRank {
+    rank: i8,
+    mine: i8,
+}
+
+pub async fn playlist_check(
+    svc: &Services,
+    accounts: Option<&Accounts>,
+    identity: &str,
+    req: PlaylistCheckRequest,
+) -> Result<BTreeMap<String, CheckRank>, ApiErr> {
+    let PlaylistCheckRequest { keys, vote } = req;
+    if !(1..=100).contains(&keys.len())
+        || keys.iter().any(|k| k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        || vote.is_some_and(|v| keys.len() != 1 || !(-1..=1).contains(&v))
+    {
+        return Err(ApiErr::bad_request("invalid playlist check feedback"));
+    }
+    let voter = Voter::new(identity);
+    if vote.is_some() && voter.account_id.is_none() {
+        return Err(ApiErr::new(401, "unauthorized", "sign in to rate a playlist check"));
+    }
+    let unavailable = || ApiErr::unavailable("playlist check feedback unavailable");
+    let acc = accounts.ok_or_else(unavailable)?;
+    let limit_key = format!("playlist-check:{}:{}", vote.is_some(), voter.hash);
+    if let RateDecision::Limited { retry_after_s } = svc.limiter.check(&limit_key, 60, 60).await {
+        return Err(ApiErr::rate_limited(retry_after_s));
+    }
+    let now = svc.rt.now_ms();
+    if let Some(value) = vote {
+        acc.store.set_check_vote(&keys[0], &voter, value, now).await.map_err(|_| unavailable())?;
+        return Ok(BTreeMap::new());
+    }
+    let since = now.saturating_sub(90 * MS_PER_DAY);
+    let rows = acc.store.check_votes(&keys, &voter, since).await.map_err(|_| unavailable())?;
+    // Require three accounts and at least two thirds agreement. Never suppress a finding.
+    Ok(rows.into_iter().filter_map(|row| {
+        let rank = if row.total >= 3 && row.score.unsigned_abs() * 3 >= row.total {
+            row.score.signum() as i8
+        } else { 0 };
+        (rank != 0 || row.mine != 0).then_some((row.key, CheckRank { rank, mine: row.mine }))
+    }).collect())
 }
 
 /// `POST /v1/community/like`: record or remove a Glyph like for one song.
@@ -339,6 +391,32 @@ mod tests {
             rp_id: None,
             push: None,
         }
+    }
+
+    #[test]
+    fn playlist_check_counts_accounts_once_and_respects_withdrawals() {
+        let h = harness(Secrets::default());
+        let acc = test_accounts();
+        let key = "a".repeat(64);
+        let check = |who: &str, vote| block_on(playlist_check(&h.svc, Some(&acc), who,
+            PlaylistCheckRequest { keys: vec![key.clone()], vote }));
+        assert_eq!(check("id:guest", Some(1)).err().unwrap().status, 401);
+        for id in ["one", "two", "three"] {
+            block_on(acc.store.create_user(&crate::testutil::test_user(id, id), None, 1)).unwrap();
+        }
+        check("acc:one", Some(1)).unwrap();
+        check("acc:one", Some(1)).unwrap();
+        check("acc:two", Some(1)).unwrap();
+        assert!(check("id:guest", None).unwrap().is_empty());
+        check("acc:three", Some(-1)).unwrap();
+        assert_eq!(check("id:guest", None).unwrap()[&key].rank, 1);
+        check("acc:two", Some(-1)).unwrap();
+        let result = check("acc:one", None).unwrap();
+        assert_eq!((result[&key].rank, result[&key].mine), (-1, 1));
+        check("acc:one", Some(0)).unwrap();
+        assert!(check("acc:one", None).unwrap().is_empty());
+        block_on(clear_voter(&h.svc, Some(&acc), "acc:three")).unwrap();
+        assert!(check("acc:three", None).unwrap().is_empty());
     }
 
     #[test]

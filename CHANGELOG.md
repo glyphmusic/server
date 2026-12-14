@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Playlist checks can rank findings using ratings from signed-in listeners. Each account gets one vote per finding. At least three accounts and two thirds agreement within 90 days are needed to change the order for others. Apply D1 migration `0032_playlist_check_votes.sql` before updating the Worker.
+
 ## 0.17.1 - 2026-12-14
 
 - Discover listeners with shared favorites using public profile data. Private listening history and anonymous chart votes stay separate.
