@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Stop listing the Glyph ID sign-in page in a sitemap. The page remains excluded from search results.
+
 ## 0.17.1 - 2026-12-14
 
 - Discover listeners with shared favorites using public profile data. Private listening history and anonymous chart votes stay separate.
