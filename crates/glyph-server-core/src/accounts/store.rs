@@ -36,6 +36,26 @@ pub struct DiscoveryCandidate {
 
 /// Preserve recency within each tier and limit only after matching.
 pub fn rank_public<T>(rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -> &str) -> Vec<T> {
+    rank_matches(rows, query, limit, name, |_| false)
+}
+
+pub fn rank_profiles(rows: Vec<ProfileHit>, query: &str, limit: u32) -> Vec<ProfileHit> {
+    let needle = query.replace('_', "");
+    rank_matches(rows, query, limit, |p| &p.handle, |handle| {
+        if needle.len() < 3 { return false; }
+        let compact = handle.replace('_', "");
+        if compact.contains(&needle) { return true; }
+        // Check nearby prefix lengths so typing can continue after a missing or extra letter.
+        let edits = if needle.len() >= 7 { 2 } else { 1 };
+        (needle.len() - edits..=compact.len().min(needle.len() + edits)).any(|end| {
+            compact.get(..end).is_some_and(|prefix| glyph_protocol::taste::fuzzy_word_eq(&needle, prefix, false))
+        })
+    })
+}
+
+fn rank_matches<T>(
+    rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -> &str, fallback: impl Fn(&str) -> bool,
+) -> Vec<T> {
     let separator = |c: char| !c.is_alphanumeric();
     let terms: Vec<_> = query.split(separator).filter(|w| !w.is_empty()).collect();
     let mut ranked = Vec::new();
@@ -51,6 +71,8 @@ pub fn rank_public<T>(rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -
             text.contains(term) || text.split(separator).any(|word| glyph_protocol::taste::fuzzy_word_eq(term, word, false))
         }) {
             3
+        } else if fallback(&text) {
+            4
         } else {
             continue;
         };
@@ -561,6 +583,9 @@ pub trait AccountStore: MaybeSendSync {
         Ok(Vec::new())
     }
 
+    async fn set_check_vote(&self, key: &str, voter: &Voter, vote: i8, now: u64) -> StoreResult<()>;
+    async fn check_votes(&self, keys: &[String], voter: &Voter, since: u64) -> StoreResult<Vec<CheckVotes>>;
+
     // ---- Aggregate Glyph community charts (most liked & most played).
 
     /// Records or removes a like for `song_key` by `voter_hash` and stores `track_json`.
@@ -648,6 +673,7 @@ struct Mem {
     user_follows: BTreeMap<(String, String), u64>,
     unavailable_tracks: BTreeMap<String, (Option<String>, u64)>,
     community_tracks: BTreeMap<String, (String, u64)>,
+    check_votes: BTreeMap<(String, String), (i8, u64)>,
     community_likes: BTreeMap<(String, String), u64>,
     community_plays: BTreeMap<(String, String, u64), (u32, u64)>,
     /// (query_key, song_key) -> SearchPickStat.
@@ -714,6 +740,14 @@ pub struct SearchPickStat {
     pub skipped: f64,
     pub voters: u32,
     pub updated_at: u64,
+}
+
+#[derive(Default, serde::Deserialize)]
+pub struct CheckVotes {
+    pub key: String,
+    pub total: u32,
+    pub score: i32,
+    pub mine: i8,
 }
 
 /// Device limit of accounts nobody configured.
@@ -833,6 +867,7 @@ impl AccountStore for MemStore {
         m.user_follows.retain(|(a, b), _| a != user_id && b != user_id);
         let voter = crate::artist::account_voter_hash(user_id);
         m.artist_follows.retain(|(_, v), _| v != &voter);
+        m.check_votes.retain(|(_, v), _| v != &voter);
         m.community_likes.retain(|(_, v), _| v != &voter);
         m.community_plays.retain(|(_, v, _), _| v != &voter);
         Ok(())
@@ -1191,7 +1226,7 @@ impl AccountStore for MemStore {
             let p = m.profiles.get(&u.id)?;
             (p.public && !m.blocked(viewer, &u.id)).then(|| ProfileHit { handle: u.handle.clone(), avatar: p.avatar.clone() })
         }).collect();
-        Ok(rank_public(rows, query, limit, |p| &p.handle))
+        Ok(rank_profiles(rows, query, limit))
     }
 
     async fn search_public_playlists(&self, viewer: &str, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
@@ -1392,6 +1427,35 @@ impl AccountStore for MemStore {
         Ok(out)
     }
 
+    async fn set_check_vote(&self, key: &str, voter: &Voter, vote: i8, now: u64) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        if !m.can_vote(voter) { return Err(StoreError("account removed".into())); }
+        let pair = (key.to_owned(), voter.hash.clone());
+        if vote == 0 {
+            m.check_votes.remove(&pair);
+        } else {
+            m.check_votes.insert(pair, (vote, now));
+        }
+        Ok(())
+    }
+
+    async fn check_votes(&self, keys: &[String], voter: &Voter, since: u64) -> StoreResult<Vec<CheckVotes>> {
+        let m = self.m.lock().unwrap();
+        let mut rows = Vec::new();
+        for key in keys {
+            let mut row = CheckVotes { key: key.clone(), ..Default::default() };
+            for ((k, hash), &(vote, ts)) in m.check_votes.range((key.clone(), String::new())..) {
+                if k != key { break; }
+                if ts < since { continue; }
+                row.total += 1;
+                row.score += i32::from(vote);
+                if hash == &voter.hash { row.mine = vote; }
+            }
+            if row.total > 0 { rows.push(row); }
+        }
+        Ok(rows)
+    }
+
     async fn set_community_like(
         &self,
         song_key: &str,
@@ -1478,6 +1542,7 @@ impl AccountStore for MemStore {
 
     async fn delete_community_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
         let mut m = self.m.lock().unwrap();
+        m.check_votes.retain(|(_, v), _| v != voter_hash);
         m.community_likes.retain(|(_, v), _| v != voter_hash);
         m.community_plays.retain(|(_, v, _), _| v != voter_hash);
         Ok(())

@@ -24,6 +24,7 @@ pub(super) enum Route {
     Lyrics,
     Similar,
     Chart,
+    PlaylistCheck,
     CommunityCharts,
     CommunityLike,
     CommunityLikesSync,
@@ -66,6 +67,7 @@ pub(super) fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/lyrics" => (Route::Lyrics, Method::Get),
         "/v1/similar" => (Route::Similar, Method::Get),
         "/v1/chart" => (Route::Chart, Method::Get),
+        "/v1/community/playlist-check" => (Route::PlaylistCheck, Method::Post),
         "/v1/community/charts" => (Route::CommunityCharts, Method::Get),
         "/v1/community/like" => (Route::CommunityLike, Method::Post),
         "/v1/community/likes" => (Route::CommunityLikesSync, Method::Post),
@@ -365,6 +367,12 @@ pub(super) async fn dispatch(
         Route::Lyrics => lyrics(svc, &req).await,
         Route::Similar => discovery::similar(svc, &req).await,
         Route::Chart => discovery::chart(svc, &req).await,
+        Route::PlaylistCheck => {
+            let r = parse_body(&req)?;
+            let voter = resolve_follow_identity(server, svc, &req).await?;
+            let resp = crate::community::playlist_check(svc, server.accounts.as_deref(), &voter, r).await?;
+            Ok(Response::json(200, &resp))
+        }
         Route::CommunityCharts => {
             let data_saver = is_data_saver(&req);
             let limit = req

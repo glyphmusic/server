@@ -585,10 +585,11 @@ fn hidden_robots() -> String {
 }
 
 /// The sitemap of one host: only the pages that live on that host, so no
-/// page is listed twice and every host lists its own pages (best practice
-/// for search engines). glyph.my links music/browser/id, each of which has
-/// its own sitemap.
-fn sitemap(req: &Request) -> String {
+/// page is listed twice. Glyph ID has no indexable landing page.
+fn sitemap(req: &Request) -> Option<String> {
+    if hidden_host(req) {
+        return None;
+    }
     let pages: &[(&str, &str, &str)] = match site_host(req) {
         SiteHost::Main => &[
             ("/", "weekly", "1.0"),
@@ -598,7 +599,7 @@ fn sitemap(req: &Request) -> String {
             ("/privacy", "yearly", "0.3"),
         ],
         SiteHost::Music | SiteHost::Browser => &[("/", "weekly", "1.0"), ("/download", "weekly", "0.8")],
-        SiteHost::Id => &[("/", "monthly", "1.0")],
+        SiteHost::Id => return None,
     };
     let o = origin(req);
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
@@ -606,7 +607,7 @@ fn sitemap(req: &Request) -> String {
         xml.push_str(&format!("  <url><loc>{o}{p}</loc><changefreq>{freq}</changefreq><priority>{prio}</priority></url>\n"));
     }
     xml.push_str("</urlset>\n");
-    xml
+    Some(xml)
 }
 
 fn text_file(mime: &str, max_age: u32, body: Vec<u8>) -> Response {
@@ -783,10 +784,8 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
         return Ok(text_file("text/plain; charset=utf-8", 3600, hidden_robots().into_bytes()));
     }
     if path == "/sitemap.xml" {
-        if hidden_host(req) {
-            return Err(ApiErr::new(404, "not_found", "this host has no sitemap"));
-        }
-        return Ok(text_file("application/xml; charset=utf-8", 3600, sitemap(req).into_bytes()));
+        let xml = sitemap(req).ok_or_else(|| ApiErr::new(404, "not_found", "this host has no sitemap"))?;
+        return Ok(text_file("application/xml; charset=utf-8", 3600, xml.into_bytes()));
     }
     if let Some((fpath, mime, max_age, bytes)) = file(path) {
         let body = if mime.starts_with("image/") || mime.starts_with("font/") {
@@ -794,7 +793,11 @@ pub fn handle(req: &Request) -> Result<Response, ApiErr> {
         } else {
             let o = origin(req);
             let host = o.split_once("://").map_or(o.as_str(), |x| x.1).to_string();
-            apply_service_domain(&filter_browser(&String::from_utf8_lossy(bytes))).replace("{ORIGIN_HOST}", &host).replace("{ORIGIN}", &o).into_bytes()
+            let mut raw = String::from_utf8_lossy(bytes);
+            if *fpath == "/robots.txt" && site_host(req) != SiteHost::Id {
+                raw.to_mut().push_str("\nSitemap: {ORIGIN}/sitemap.xml\n");
+            }
+            apply_service_domain(&filter_browser(&raw)).replace("{ORIGIN_HOST}", &host).replace("{ORIGIN}", &o).into_bytes()
         };
         let mut headers = vec![
             ("content-type".into(), (*mime).into()),
@@ -961,6 +964,25 @@ mod tests {
                 && id_html.contains("id=\"sec-link-btn\"")
                 && id_html.contains("id=\"mcp-switch\"")
         );
+        assert!(id_html.contains(r#"<meta name="robots" content="noindex">"#));
+        let id_robots = block_on(s.handle(host_get("id.glyph.my", "/robots.txt")));
+        assert_eq!(id_robots.status, 200);
+        let id_robots = String::from_utf8_lossy(id_robots.bytes().unwrap());
+        assert!(!id_robots.lines().any(|line| line.starts_with("Sitemap:") || line == "Disallow: /"));
+        for rule in ["Allow: /", "Disallow: /v1/", "Disallow: /admin/", "Disallow: /account/"] {
+            assert!(id_robots.lines().any(|line| line == rule), "{rule}");
+        }
+        assert_eq!(block_on(s.handle(host_get("id.glyph.my", "/sitemap.xml"))).status, 404);
+        for host in ["glyph.my", "music.glyph.my", "browser.glyph.my"] {
+            let robots = block_on(s.handle(host_get(host, "/robots.txt")));
+            let robots = String::from_utf8_lossy(robots.bytes().unwrap());
+            assert!(robots.contains(&format!("Sitemap: https://{host}/sitemap.xml")));
+            let sitemap = block_on(s.handle(host_get(host, "/sitemap.xml")));
+            assert_eq!(sitemap.status, 200);
+            let sitemap = String::from_utf8_lossy(sitemap.bytes().unwrap());
+            assert!(sitemap.contains(&format!("<loc>https://{host}/</loc>")));
+            assert!(!sitemap.contains("id.glyph.my"));
+        }
         for fav in ["/favicon-music.svg", "/favicon-browser.svg", "/favicon-id.svg"] {
             let r = block_on(s.handle(host_get("glyph.my", fav)));
             assert_eq!(r.status, 200, "{fav}");

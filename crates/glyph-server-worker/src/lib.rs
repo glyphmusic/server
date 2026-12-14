@@ -764,6 +764,23 @@ impl AdminHost for WorkerHost {
         Ok(())
     }
 
+    async fn mark_guest(&self, slot: u16, now: u64) {
+        let Some(db) = &self.db else { return };
+        // Coalesce repeat traffic at the edge before touching shared storage.
+        let key = format!("guest-slot:{slot}");
+        if self.cache.get(&key).await.is_some() { return; }
+        let Ok(stmt) = db.prepare("INSERT INTO guest_activity(slot, seen) VALUES (?1, ?2) ON CONFLICT(slot) DO UPDATE SET seen=excluded.seen WHERE seen < excluded.seen")
+            .bind(&[u32::from(slot).into(), (now as f64).into()]) else { return };
+        if stmt.run().await.is_ok() {
+            self.cache.put(&key, vec![1], 3600).await;
+        }
+    }
+
+    async fn guest_slots(&self, since: u64) -> Option<u32> {
+        self.db.as_ref()?.prepare("SELECT COUNT(*) AS n FROM guest_activity WHERE seen >= ?1")
+            .bind(&[(since as f64).into()]).ok()?.first::<u32>(Some("n")).await.ok().flatten()
+    }
+
     async fn storage(&self) -> Option<glyph_server_core::admin::types::StorageUsage> {
         Some(history::usage(self.db.as_ref()?).await)
     }

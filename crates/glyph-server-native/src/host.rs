@@ -23,6 +23,7 @@ pub struct NativeHost {
     pub bans_path: PathBuf,
     /// Serializes durable refresh-token generation updates in this process.
     pub session_lock: Mutex<()>,
+    pub guest_activity: Mutex<BTreeMap<u16, u64>>,
 }
 
 impl NativeHost {
@@ -54,6 +55,18 @@ impl NativeHost {
 impl AdminHost for NativeHost {
     fn platform(&self) -> &'static str {
         "native"
+    }
+
+    async fn mark_guest(&self, slot: u16, now: u64) {
+        let mut slots = self.guest_activity.lock().unwrap();
+        let seen = slots.entry(slot).or_default();
+        *seen = (*seen).max(now);
+    }
+
+    async fn guest_slots(&self, since: u64) -> Option<u32> {
+        let mut slots = self.guest_activity.lock().unwrap();
+        slots.retain(|_, seen| *seen >= since);
+        Some(slots.len() as u32)
     }
 
     fn uptime_s(&self) -> Option<u64> {
@@ -189,6 +202,7 @@ mod tests {
             update_repo: "x/y".into(),
             bans_path: dir.path().join("bans.json"),
             session_lock: Mutex::new(()),
+            guest_activity: Default::default(),
         };
         let mut m = BTreeMap::new();
         m.insert("youtube_api_key".to_string(), Some("AIzaSECRET".to_string()));
@@ -231,6 +245,7 @@ mod tests {
             update_repo: "x/y".into(),
             bans_path: dir.path().join("bans.json"),
             session_lock: Mutex::new(()),
+            guest_activity: Default::default(),
         };
         let session = AdminSession { generation: 0, expires_at: 1000, revoked: false };
         let host = make_host();

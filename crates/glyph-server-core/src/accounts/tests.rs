@@ -2299,6 +2299,7 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     // Public, and only p1 and p3 shown: p3 has no readable copy, p2 is not shown.
     let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "playlists": ["p1", "p3"]}), Some(&owner.access_token));
     assert_eq!(s, 200);
+    assert_eq!(search("@swon").1["profiles"][0]["handle"], "sowner");
     assert_eq!(search("@sowenr").1["profiles"][0]["handle"], "sowner");
     assert_eq!(ids(&search("sumer").1), vec!["p1"]);
     assert_eq!(ids(&search("mxi%20sumemr").1), vec!["p1"]);

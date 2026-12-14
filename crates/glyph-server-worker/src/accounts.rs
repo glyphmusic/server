@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
-    AccountStats, AccountStore, BlobStore, Device, DiscoveryCandidate, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_public, Share, StoreError,
+    AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_profiles, rank_public, Share, StoreError,
     StoreResult, TasteMatch, User, UserSummary, Voter,
 };
 use glyph_server_core::accounts::Entropy;
@@ -415,6 +415,7 @@ impl AccountStore for D1Store {
             by_id("DELETE FROM public_playlists WHERE owner_id = ?1")?,
             by_id("DELETE FROM user_follows WHERE follower_id = ?1 OR followee_id = ?1")?,
             by_voter("DELETE FROM artist_follows WHERE voter_hash = ?1")?,
+            by_voter("DELETE FROM playlist_check_votes WHERE voter_hash = ?1")?,
             by_voter("DELETE FROM community_likes WHERE voter_hash = ?1")?,
             by_voter("DELETE FROM community_plays WHERE voter_hash = ?1")?,
             by_id("UPDATE settings SET value = (SELECT json_group_array(j.value)
@@ -1116,7 +1117,7 @@ impl AccountStore for D1Store {
             "SELECT u.handle, f.avatar FROM profiles f JOIN users u ON u.id = f.user_id
              WHERE f.public = 1 AND {search}, abs(length(u.handle) - length(?1)), u.handle LIMIT 256"
         ), &args).await?;
-        Ok(rank_public(rows, query, limit, |p| &p.handle))
+        Ok(rank_profiles(rows, query, limit))
     }
 
     async fn search_public_playlists(&self, viewer: &str, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
@@ -1460,6 +1461,36 @@ impl AccountStore for D1Store {
             .collect())
     }
 
+    async fn set_check_vote(&self, key: &str, voter: &Voter, vote: i8, now: u64) -> StoreResult<()> {
+        if vote == 0 {
+            self.run(
+                "DELETE FROM playlist_check_votes WHERE issue_key = ?1 AND voter_hash = ?2",
+                &[s(key), s(&voter.hash)],
+            ).await?;
+        } else {
+            let changed = self.run(
+                "INSERT INTO playlist_check_votes (issue_key, voter_hash, vote, updated_at)
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?5)
+                 ON CONFLICT(issue_key, voter_hash) DO UPDATE SET vote = excluded.vote, updated_at = excluded.updated_at",
+                &[s(key), s(&voter.hash), JsValue::from_f64(vote.into()), n(now), opt(&voter.account_id)],
+            ).await?;
+            if changed == 0 { return Err(StoreError("account removed".into())); }
+        }
+        Ok(())
+    }
+
+    async fn check_votes(&self, keys: &[String], voter: &Voter, since: u64) -> StoreResult<Vec<CheckVotes>> {
+        let json = serde_json::to_string(keys).map_err(|e| StoreError(e.to_string()))?;
+        self.all(
+            "SELECT issue_key AS key, COUNT(*) AS total, SUM(vote) AS score,
+                    SUM(CASE WHEN voter_hash = ?1 THEN vote ELSE 0 END) AS mine
+             FROM playlist_check_votes
+             WHERE issue_key IN (SELECT value FROM json_each(?2)) AND updated_at >= ?3
+             GROUP BY issue_key",
+            &[s(&voter.hash), s(&json), n(since)],
+        ).await
+    }
+
     async fn set_community_like(
         &self,
         song_key: &str,
@@ -1577,6 +1608,7 @@ impl AccountStore for D1Store {
 
     async fn delete_community_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
         let stmts = vec![
+            self.stmt("DELETE FROM playlist_check_votes WHERE voter_hash = ?1", &[s(voter_hash)])?,
             self.stmt("DELETE FROM community_likes WHERE voter_hash = ?1", &[s(voter_hash)])?,
             self.stmt("DELETE FROM community_plays WHERE voter_hash = ?1", &[s(voter_hash)])?,
         ];

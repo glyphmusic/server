@@ -597,14 +597,14 @@ impl Server {
                 // Storage and account counts read whole tables: asked together,
                 // and kept for a minute so opening the dashboard again is instant.
                 const STATS_KEY: &str = "admin:stats:heavy";
-                let cached = cache::get_json::<(Option<StorageUsage>, Option<crate::accounts::store::AccountStats>)>(&*svc.cache, STATS_KEY).await;
-                let (storage, accounts) = match cached {
+                let cached = cache::get_json::<(Option<StorageUsage>, Option<crate::accounts::store::AccountStats>, Option<u32>)>(&*svc.cache, STATS_KEY).await;
+                let (storage, accounts, slots) = match cached {
                     Some(hit) => hit,
                     None => {
                         let accounts_fut = async {
                             match &self.accounts { Some(a) => a.admin_stats(now).await, None => None }
                         };
-                        let fresh = futures::join!(self.host.storage(), accounts_fut);
+                        let fresh = futures::join!(self.host.storage(), accounts_fut, self.host.guest_slots(now.saturating_sub(86_400_000)));
                         cache::put_json(&*svc.cache, STATS_KEY, &fresh, 60).await;
                         fresh
                     }
@@ -618,6 +618,10 @@ impl Server {
                     uptime_s: self.host.uptime_s(),
                     storage,
                     accounts,
+                    // Linear counting corrects for installations sharing a 16-bit bucket.
+                    guests_1d: slots.filter(|&n| n < 65_536).map(|n| {
+                        (-65_536.0 * (-f64::from(n) / 65_536.0).ln_1p()).round() as u64
+                    }),
                     max_accounts: svc.config.max_accounts,
                     bans: svc.config.bans.bans.iter().filter(|b| b.live(now)).count(),
                     cache: svc.cache.stats().await,
