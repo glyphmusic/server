@@ -819,6 +819,7 @@ impl Accounts {
             used_bytes,
             followers: Some(followers),
             following: Some(following),
+            private: Some(!prof.as_ref().is_some_and(|p| p.public)),
             banned,
             admin,
             companion_blocked,

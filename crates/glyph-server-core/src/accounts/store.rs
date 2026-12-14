@@ -22,6 +22,16 @@ pub struct ProfileHit {
     pub avatar: Option<String>,
 }
 
+/// Incoming follow and the time both people first followed each other.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FollowActivity {
+    pub id: String,
+    pub handle: String,
+    pub avatar: Option<String>,
+    pub at: u64,
+    pub mutual_at: Option<u64>,
+}
+
 /// Internal projection only. Never serialize top snapshots or match summaries to clients.
 #[derive(serde::Deserialize)]
 pub struct DiscoveryCandidate {
@@ -547,6 +557,7 @@ pub trait AccountStore: MaybeSendSync {
     async fn set_user_follow(&self, _follower: &str, _followee: &str, _on: bool, _now: u64) -> StoreResult<()> {
         Ok(())
     }
+    async fn follow_activity(&self, user_id: &str) -> StoreResult<Vec<FollowActivity>>;
     /// Follower and following counts, then whether the viewer follows this user and vice versa.
     async fn user_follow_stats(&self, _user_id: &str, _viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {
         Ok((0, 0, false, false))
@@ -1381,6 +1392,20 @@ impl AccountStore for MemStore {
             m.user_follows.remove(&k);
         }
         Ok(())
+    }
+
+    async fn follow_activity(&self, user_id: &str) -> StoreResult<Vec<FollowActivity>> {
+        let m = self.m.lock().unwrap();
+        let mut rows: Vec<_> = m.user_follows.iter().filter_map(|((from, to), &at)| {
+            if to != user_id || m.blocked(to, from) { return None; }
+            let u = m.users.get(from)?;
+            let p = m.profiles.get(from).filter(|p| p.public)?;
+            let mutual_at = m.user_follows.get(&(to.clone(), from.clone())).map(|&back| at.max(back));
+            Some(FollowActivity { id: from.clone(), handle: u.handle.clone(), avatar: p.avatar.clone(), at, mutual_at })
+        }).collect();
+        rows.sort_by(|a, b| b.mutual_at.unwrap_or(b.at).cmp(&a.mutual_at.unwrap_or(a.at)).then(a.id.cmp(&b.id)));
+        rows.truncate(40);
+        Ok(rows)
     }
 
     async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {

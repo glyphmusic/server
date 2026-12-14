@@ -266,6 +266,9 @@ pub struct AdminAccount {
     pub followers: Option<u64>,
     #[serde(default)]
     pub following: Option<u64>,
+    /// Profile visibility, absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
     /// Whether this account currently has a live account ban.
     #[serde(default)]
     pub banned: bool,

@@ -1103,7 +1103,15 @@ fn profile_audience_and_blocks_follow_the_signed_in_viewer() {
     assert_eq!(view()["top"], top["tracks"]);
     assert_eq!(view()["match_summary"], Null);
     assert_eq!(view()["match_percent"], Null);
+    let activity = "/v1/profile/activity";
+    let incoming = alice(Method::Get, activity, Null).1;
+    assert_eq!(incoming["rows"][0]["handle"], "bobby");
+    assert_eq!(incoming["rows"][0]["mutual_at"], Null);
+    assert_eq!(bob(Method::Get, activity).1["rows"], json!([]));
     assert_eq!(alice(Method::Put, "/v1/profiles/bobby/follow", Null).0, 200);
+    for feed in [alice(Method::Get, activity, Null).1, bob(Method::Get, activity).1] {
+        assert!(feed["rows"][0]["mutual_at"].is_number());
+    }
     // No shared artists. Decades are missing on one side, so (45 * .75 + 25) / 85 rounds to 69%.
     assert_eq!(view()["match_percent"], 69);
     assert_eq!(view()["match_summary"], Null);
@@ -1126,6 +1134,8 @@ fn profile_audience_and_blocks_follow_the_signed_in_viewer() {
     assert_eq!(alice(Method::Patch, "/v1/profile", json!({"taste_match":"bad"})).0, 400);
     assert_eq!(alice(Method::Put, "/v1/profiles/alice/block", Null).0, 400);
     assert_eq!(alice(Method::Put, block, Null).0, 200);
+    assert_eq!(bob(Method::Get, activity).1["rows"], json!([]));
+    assert_eq!(alice(Method::Get, activity, Null).1["rows"], json!([]));
     assert_eq!(alice(Method::Get, "/v1/profile", Null).1["blocked"], json!(["bobby"]));
     assert_eq!(bob(Method::Get, "/v1/profiles/@Alice").0, 404);
     assert_eq!(bob(Method::Put, follow).0, 404);

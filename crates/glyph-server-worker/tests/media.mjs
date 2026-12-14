@@ -11,7 +11,7 @@ async function schema(mf) {
   const dir = new URL('../migrations/', import.meta.url);
   for (const name of readdirSync(dir).filter(n => n.endsWith('.sql')).sort()) {
     const sql = readFileSync(new URL(name, dir), 'utf8').replace(/--[^\n]*/g, '');
-    for (const statement of sql.split(';').map(s => s.trim()).filter(Boolean)) await db.prepare(statement).run();
+    for (const statement of sql.split(/;(?!\s*END;)/i).map(s => s.trim()).filter(Boolean)) await db.prepare(statement).run();
   }
 }
 const calls = [];
