@@ -472,6 +472,9 @@ pub struct StatsResponse {
     pub storage: Option<StorageUsage>,
     /// `None` without an account backend.
     pub accounts: Option<crate::accounts::store::AccountStats>,
+    /// Estimated installations using the API without a session in the last day.
+    #[serde(default)]
+    pub guests_1d: Option<u64>,
     /// Maximum total accounts allowed on this server; 0 = no limit.
     #[serde(default)]
     pub max_accounts: u32,

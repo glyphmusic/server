@@ -311,8 +311,20 @@ impl Server {
             }
         } else { None };
         let features = (self.accounts.is_some(), self.accounts.as_ref().is_some_and(|a| a.cache_blobs.is_some() || a.blobs.is_some()));
+        let guest = if member || matches!(route, Route::Health | Route::CoverImg) {
+            None
+        } else {
+            req.header(INSTALL_ID_HEADER)
+                .filter(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+                .and_then(|id| u16::from_str_radix(&crate::access::token_hash(id)[..4], 16).ok())
+        };
         match dispatch(self, &svc, route, req, features, member).await {
             Ok(mut r) => {
+                if let Some(slot) = guest.filter(|_| (200..300).contains(&r.status)) {
+                    let host = self.host.clone();
+                    let now = svc.rt.now_ms();
+                    svc.rt.defer(Box::pin(async move { host.mark_guest(slot, now).await })).await;
+                }
                 if let Body::Stream(stream) = r.body {
                     r.body = Body::Stream(boxed_stream(futures::stream::unfold((stream, permit), |(mut stream, permit)| async move {
                         stream.next().await.map(|chunk| (chunk, (stream, permit)))

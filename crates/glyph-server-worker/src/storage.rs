@@ -49,6 +49,7 @@ pub async fn maintain(db: &D1Database) -> worker::Result<()> {
     let queries = [
         "DELETE FROM d1_storage_reservations WHERE token IN (SELECT token FROM d1_storage_reservations WHERE created<=?1-300000 LIMIT 1000)",
         "DELETE FROM audio_variant_jobs WHERE track_id IN (SELECT track_id FROM audio_variant_jobs WHERE expires<=?1 LIMIT 1000)",
+        "DELETE FROM guest_activity WHERE slot IN (SELECT slot FROM guest_activity WHERE seen < ?1 - 86400000 LIMIT 1000)",
         "DELETE FROM abuse_limits WHERE key IN (SELECT key FROM abuse_limits WHERE expires<=?1 LIMIT 1000)",
         "DELETE FROM logins WHERE id IN (SELECT id FROM logins WHERE expires<=?1 LIMIT 1000)",
         "DELETE FROM handle_holds WHERE handle IN (SELECT handle FROM handle_holds WHERE until<=?1 LIMIT 1000)",

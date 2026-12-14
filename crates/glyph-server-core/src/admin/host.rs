@@ -116,6 +116,11 @@ pub trait AdminHost: MaybeSendSync {
     async fn companion_update(&self, _rdlp: bool, _apply: bool) -> Result<MaintenanceResponse, HostError> {
         Err(HostError::Unsupported("no companion management configured".into()))
     }
+    /// A shared hash bucket, never the installation ID.
+    async fn mark_guest(&self, _slot: u16, _now: u64) {}
+    async fn guest_slots(&self, _since: u64) -> Option<u32> {
+        None
+    }
     /// Bytes the server's storage uses; caps are filled in by the caller.
     async fn storage(&self) -> Option<StorageUsage> {
         None
