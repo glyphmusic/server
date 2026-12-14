@@ -169,6 +169,7 @@ fn valid_color(c: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfilePlaylist {
+    pub owner_id: String,
     pub created_at: Option<u64>,
     pub id: String,
     pub name: String,
@@ -700,6 +701,7 @@ impl Accounts {
                     for id in &p.playlists {
                         let Some(v) = items.iter().find(|i| &i.key == id && !i.deleted).and_then(|i| i.value.as_deref()).and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok()) else { continue };
                         playlists.push(ProfilePlaylist {
+                            owner_id: user.id.clone(),
                             created_at: v["created_at"].as_u64().filter(|at| *at > 0),
                             id: id.clone(),
                             name: v["name"].as_str().unwrap_or_default().to_string(),

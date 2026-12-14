@@ -244,6 +244,7 @@ pub struct Invite {
 /// A playlist shown on a public profile (what the playlist search reads).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublicPlaylist {
+    pub saves: u64,
     pub created_at: Option<u64>,
     pub owner_id: String,
     pub playlist_id: String,
@@ -471,6 +472,8 @@ pub trait AccountStore: MaybeSendSync {
         Ok(Vec::new())
     }
 
+    async fn playlist_saves(&self, keys: &[String], change: Option<(&str, bool)>) -> StoreResult<BTreeMap<String, u64>>;
+
     // ---- Public playlist search (rows exist for playlists shown on a public profile).
 
     /// Replaces all rows of `owner_id` with `rows`.
@@ -625,6 +628,10 @@ pub trait AccountStore: MaybeSendSync {
         Ok(Vec::new())
     }
     /// Available tracks with anonymous play counts since the given UTC day.
+    async fn community_hot(&self, _cutoff: u64, _day: u64, _limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        Ok(Vec::new())
+    }
+
     async fn community_most_played(&self, _since_day: u64, _limit: usize) -> StoreResult<Vec<(String, u64)>> {
         Ok(Vec::new())
     }
@@ -665,6 +672,7 @@ struct Mem {
     public_playlists: BTreeMap<(String, String), PublicPlaylist>,
     default_limit: Option<u8>,
     admins: Vec<String>,
+    playlist_saves: std::collections::BTreeSet<(String, String)>,
     plugin_downloads: std::collections::BTreeSet<(String, String)>,
     mailbox: BTreeMap<(String, String), (String, u64)>,
     artist_follows: BTreeMap<(String, String), u64>,
@@ -846,6 +854,7 @@ impl AccountStore for MemStore {
             m.holds.insert(u.handle, hold_until);
         }
         m.admins.retain(|id| id != user_id);
+        m.playlist_saves.retain(|(key, user)| user != user_id && !key.starts_with(&format!("glyph:{user_id}:")));
         m.plugin_downloads.retain(|(user, _)| user != user_id);
         m.passkeys.retain(|_, p| p.user_id != user_id);
         m.devices.retain(|_, d| d.user_id != user_id);
@@ -1237,8 +1246,31 @@ impl AccountStore for MemStore {
             .filter(|r| !m.blocked(viewer, &r.owner_id) && m.profiles.get(&r.owner_id).is_some_and(|p| p.public))
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.owner_id.cmp(&b.owner_id)).then_with(|| a.playlist_id.cmp(&b.playlist_id)));
+        for row in &mut v {
+            let key = format!("glyph:{}:{}", row.owner_id, row.playlist_id);
+            row.saves = m.playlist_saves.iter().filter(|(k, _)| k == &key).count() as u64;
+        }
+        v.sort_by(|a, b| b.saves.cmp(&a.saves).then_with(|| b.updated_at.cmp(&a.updated_at)).then_with(|| a.owner_id.cmp(&b.owner_id)).then_with(|| a.playlist_id.cmp(&b.playlist_id)));
         Ok(rank_public(v, query_lc, limit, |r| &r.name))
+    }
+
+    async fn playlist_saves(&self, keys: &[String], change: Option<(&str, bool)>) -> StoreResult<BTreeMap<String, u64>> {
+        let mut m = self.m.lock().unwrap();
+        if let Some((user, on)) = change {
+            let pair = (keys[0].clone(), user.to_owned());
+            if !on {
+                m.playlist_saves.remove(&pair);
+            } else if let Some(id) = keys[0].strip_prefix("share:") {
+                if m.shares.get(id).is_some_and(|s| s.owner_id != user && s.kind == "playlist") {
+                    m.playlist_saves.insert(pair);
+                }
+            } else if !keys[0].starts_with("glyph:") || m.public_playlists.keys().any(|(owner, id)| {
+                owner != user && !m.blocked(user, owner) && keys[0] == format!("glyph:{owner}:{id}")
+            }) {
+                m.playlist_saves.insert(pair);
+            }
+        }
+        Ok(keys.iter().map(|key| (key.clone(), m.playlist_saves.iter().filter(|(k, _)| k == key).count() as u64)).collect())
     }
 
     async fn record_plugin_download(&self, user: &str, plugin: &str) -> StoreResult<()> {
@@ -1530,6 +1562,34 @@ impl AccountStore for MemStore {
             .filter_map(|(k, count, _)| m.community_tracks.get(k).map(|(j, _)| (j.clone(), count)))
             .take(limit)
             .collect())
+    }
+
+    async fn community_hot(&self, cutoff: u64, day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        let m = self.m.lock().unwrap();
+        let mut songs = BTreeMap::new();
+        for ((key, voter, bucket), &(_, ts)) in &m.community_plays {
+            if *bucket < day.saturating_sub(7) || m.unavailable_tracks.contains_key(key.as_str()) {
+                continue;
+            }
+            let (listeners, baseline, last) = songs.entry(key).or_insert((std::collections::BTreeSet::new(), 0u64, 0u64));
+            if ts >= cutoff {
+                listeners.insert(voter);
+                *last = (*last).max(ts);
+            } else if *bucket < day {
+                *baseline += 1;
+            }
+        }
+        let mut ranked = Vec::new();
+        for (key, (listeners, baseline, last)) in songs {
+            let count = listeners.len() as u64;
+            if count >= 2 && count * 14 > baseline {
+                ranked.push((std::cmp::Reverse((count * 14 - baseline, count, last)), key));
+            }
+        }
+        ranked.sort_unstable();
+        Ok(ranked.into_iter().take(limit).filter_map(|(std::cmp::Reverse((_, count, _)), key)| {
+            m.community_tracks.get(key).map(|(json, _)| (json.clone(), count))
+        }).collect())
     }
 
     async fn community_most_played(&self, since_day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>> {

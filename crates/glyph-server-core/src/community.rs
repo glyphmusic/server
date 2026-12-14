@@ -53,6 +53,7 @@ pub struct CommunityChartsResponse {
     pub most_liked: Vec<Track>,
     #[serde(default)]
     pub most_played: Vec<Track>,
+    pub hot: Vec<Track>,
     pub stats: ChartStats,
 }
 
@@ -60,6 +61,7 @@ pub struct CommunityChartsResponse {
 pub struct ChartStats {
     pub artists: Vec<ChartCount>,
     pub played: Vec<ChartCount>,
+    pub hot: Vec<ChartCount>,
     pub liked: Vec<ChartCount>,
 }
 
@@ -87,7 +89,7 @@ const CLEARS_PER_HOUR: u32 = 12;
 const MAX_PLAYS_PER_SONG_PER_DAY: u32 = 5;
 const RECENT_PLAY_WINDOW_DAYS: u64 = 30;
 const MS_PER_DAY: u64 = 86_400_000;
-const CHARTS_CACHE_KEY_PREFIX: &str = "community:charts:v2:";
+const CHARTS_CACHE_KEY_PREFIX: &str = "community:charts:v3:";
 const CHARTS_CACHE_TTL_S: u64 = 300;
 const CHARTS_EMPTY_TTL_S: u64 = 60;
 pub const DEFAULT_LIMIT: usize = 20;
@@ -312,11 +314,15 @@ pub async fn charts(
     let Some(acc) = accounts else {
         return CommunityChartsResponse::default();
     };
-    let since_day = day_bucket(svc.rt.now_ms()).saturating_sub(RECENT_PLAY_WINDOW_DAYS - 1);
-    let (likes, plays, artists) = futures::join!(
+    let now = svc.rt.now_ms();
+    let since_day = day_bucket(now).saturating_sub(RECENT_PLAY_WINDOW_DAYS - 1);
+    // Compare rolling reach with seven complete UTC days before the window.
+    let cutoff = now.saturating_sub(MS_PER_DAY / 2);
+    let (likes, plays, artists, recent) = futures::join!(
         acc.store.community_most_liked(limit),
         acc.store.community_most_played(since_day, limit),
         acc.store.community_artists(since_day, limit),
+        acc.store.community_hot(cutoff, day_bucket(cutoff), limit),
     );
     let (mut most_liked, liked) = ranked_tracks(likes.unwrap_or_default());
     let (mut most_played, played) = ranked_tracks(plays.unwrap_or_default());
@@ -324,15 +330,17 @@ pub async fn charts(
         let track: Track = serde_json::from_str(&raw).ok()?;
         Some(ChartCount { artist: track.artist, title: None, count })
     }).collect();
-    let stats = ChartStats { artists, liked, played };
+    let (mut hot, listeners) = ranked_tracks(recent.unwrap_or_default());
+    let stats = ChartStats { artists, liked, played, hot: listeners };
 
     futures::join!(
         crate::rating::apply_cached_ratings(svc, &mut most_liked),
         crate::rating::apply_cached_ratings(svc, &mut most_played),
+        crate::rating::apply_cached_ratings(svc, &mut hot),
     );
 
-    let resp = CommunityChartsResponse { most_liked, most_played, stats };
-    let ttl = if resp.most_liked.is_empty() && resp.most_played.is_empty() {
+    let resp = CommunityChartsResponse { most_liked, most_played, hot, stats };
+    let ttl = if resp.most_liked.is_empty() && resp.most_played.is_empty() && resp.hot.is_empty() {
         CHARTS_EMPTY_TTL_S
     } else {
         CHARTS_CACHE_TTL_S
@@ -491,6 +499,9 @@ mod tests {
 
         assert_eq!(c.stats.artists[0].count, 6);
         assert_eq!(c.stats.played[1].count, 5);
+        assert_eq!(c.hot.len(), 1);
+        assert_eq!(c.hot[0].title, "Crowd Favorite");
+        assert_eq!(c.stats.hot[0].count, 6);
         let another = sample_track("3", "Encore", "Band");
         for who in ["id:one", "id:two"] {
             block_on(record_play(&h.svc, Some(&acc), who, CommunityPlayRequest { track: another.clone() })).unwrap();

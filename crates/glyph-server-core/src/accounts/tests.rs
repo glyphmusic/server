@@ -2311,6 +2311,15 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     assert!(ids(&search("mix").1).contains(&"p1".to_string()));
     assert!(ids(&search("winter").1).is_empty());
 
+    let key = format!("glyph:{}:p1", v["playlists"][0]["owner"]["id"].as_str().unwrap());
+    let save = |token: &str, on| call(&t, Method::Post, "/v1/playlists/saves",
+        serde_json::json!({"keys": [&key], "on": on}), Some(token)).1;
+    assert_eq!(save(&owner.access_token, true)[&key], 0);
+    assert_eq!(save(&viewer.access_token, true)[&key], 1);
+    assert_eq!(save(&viewer.access_token, true)[&key], 1);
+    assert_eq!(search("summer").1["playlists"][0]["saves"], 1);
+    assert_eq!(save(&viewer.access_token, false)[&key], 0);
+
     // A block also hides indexed results and direct access to a shown playlist.
     let block = "/v1/profiles/sviewer/block";
     assert_eq!(call(&t, Method::Put, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
@@ -2329,6 +2338,14 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     // Showing p2 as well adds it.
     call(&t, Method::Patch, "/v1/profile", serde_json::json!({"playlists": ["p1", "p2"]}), Some(&owner.access_token));
     assert_eq!(ids(&search("hidden").1), vec!["p2"]);
+    let second = key.replace(":p1", ":p2");
+    assert_eq!(call(&t, Method::Post, "/v1/playlists/saves",
+        serde_json::json!({"keys": [&second], "on": true}), Some(&viewer.access_token)).1[&second], 1);
+    assert_eq!(ids(&search("er").1), vec!["p2", "p1"]);
+    assert_eq!(call(&t, Method::Post, "/v1/playlists/saves",
+        serde_json::json!({"keys": ["deezer:42"], "on": true}), None).0, 401);
+    assert_eq!(call(&t, Method::Post, "/v1/playlists/saves",
+        serde_json::json!({"keys": ["mix:42"], "on": true}), Some(&viewer.access_token)).0, 400);
     // Private again: gone from the search.
     call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": false}), Some(&owner.access_token));
     assert!(ids(&search("winter").1).is_empty());
