@@ -53,6 +53,30 @@ pub struct CommunityChartsResponse {
     pub most_liked: Vec<Track>,
     #[serde(default)]
     pub most_played: Vec<Track>,
+    pub stats: ChartStats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChartStats {
+    pub artists: Vec<ChartCount>,
+    pub played: Vec<ChartCount>,
+    pub liked: Vec<ChartCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChartCount {
+    pub artist: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub count: u64,
+}
+
+fn ranked_tracks(rows: Vec<(String, u64)>) -> (Vec<Track>, Vec<ChartCount>) {
+    rows.into_iter().filter_map(|(raw, count)| {
+        let t: Track = serde_json::from_str(&raw).ok()?;
+        let stat = ChartCount { artist: t.artist.clone(), title: Some(t.title.clone()), count };
+        Some((t, stat))
+    }).unzip()
 }
 
 const MAX_LIKES_SYNC: usize = 300;
@@ -63,7 +87,7 @@ const CLEARS_PER_HOUR: u32 = 12;
 const MAX_PLAYS_PER_SONG_PER_DAY: u32 = 5;
 const RECENT_PLAY_WINDOW_DAYS: u64 = 30;
 const MS_PER_DAY: u64 = 86_400_000;
-const CHARTS_CACHE_KEY_PREFIX: &str = "community:charts:v1:";
+const CHARTS_CACHE_KEY_PREFIX: &str = "community:charts:v2:";
 const CHARTS_CACHE_TTL_S: u64 = 300;
 const CHARTS_EMPTY_TTL_S: u64 = 60;
 pub const DEFAULT_LIMIT: usize = 20;
@@ -236,29 +260,26 @@ pub async fn charts(
     let Some(acc) = accounts else {
         return CommunityChartsResponse::default();
     };
-    let since_day = day_bucket(svc.rt.now_ms()).saturating_sub(RECENT_PLAY_WINDOW_DAYS);
-    let (liked_rows, played_rows) = futures::join!(
+    let since_day = day_bucket(svc.rt.now_ms()).saturating_sub(RECENT_PLAY_WINDOW_DAYS - 1);
+    let (likes, plays, artists) = futures::join!(
         acc.store.community_most_liked(limit),
         acc.store.community_most_played(since_day, limit),
+        acc.store.community_artists(since_day, limit),
     );
-    let liked_rows = liked_rows.unwrap_or_default();
-    let played_rows = played_rows.unwrap_or_default();
-
-    let mut most_liked: Vec<Track> = liked_rows
-        .into_iter()
-        .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
-        .collect();
-    let mut most_played: Vec<Track> = played_rows
-        .into_iter()
-        .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
-        .collect();
+    let (mut most_liked, liked) = ranked_tracks(likes.unwrap_or_default());
+    let (mut most_played, played) = ranked_tracks(plays.unwrap_or_default());
+    let artists = artists.unwrap_or_default().into_iter().filter_map(|(raw, count)| {
+        let track: Track = serde_json::from_str(&raw).ok()?;
+        Some(ChartCount { artist: track.artist, title: None, count })
+    }).collect();
+    let stats = ChartStats { artists, liked, played };
 
     futures::join!(
         crate::rating::apply_cached_ratings(svc, &mut most_liked),
         crate::rating::apply_cached_ratings(svc, &mut most_played),
     );
 
-    let resp = CommunityChartsResponse { most_liked, most_played };
+    let resp = CommunityChartsResponse { most_liked, most_played, stats };
     let ttl = if resp.most_liked.is_empty() && resp.most_played.is_empty() {
         CHARTS_EMPTY_TTL_S
     } else {
@@ -390,11 +411,22 @@ mod tests {
         assert_eq!(c.most_played[0].title, "Crowd Favorite");
         assert_eq!(c.most_played[1].title, "Heavy Rotation");
 
+        assert_eq!(c.stats.artists[0].count, 6);
+        assert_eq!(c.stats.played[1].count, 5);
+        let another = sample_track("3", "Encore", "Band");
+        for who in ["id:one", "id:two"] {
+            block_on(record_play(&h.svc, Some(&acc), who, CommunityPlayRequest { track: another.clone() })).unwrap();
+        }
+        let top = block_on(charts(&h.svc, Some(&acc), 1));
+        assert_eq!(top.stats.artists[0].count, 7);
+        assert_eq!(top.stats.artists[0].artist, "Band");
+
         // Mark t2 unavailable -> excluded from community charts.
         let key2 = song_key_for_track(&t2).unwrap();
         block_on(acc.store.set_track_unavailable(&key2, Some("no_source"), h.svc.rt.now_ms())).unwrap();
         let c2 = block_on(charts(&h.svc, Some(&acc), 12));
-        assert_eq!(c2.most_played.len(), 1);
+        assert_eq!(c2.most_played.len(), 2);
+        assert_eq!(c2.stats.artists.len(), 1);
         assert_eq!(c2.most_played[0].title, "Heavy Rotation");
     }
 

@@ -6,6 +6,7 @@
 //!
 //! - `GET|PATCH /v1/profile`: own settings ([`ProfileSettings`], [`ProfilePatch`]).
 //! - `PUT|DELETE /v1/profile/avatar|banner`: the image as the raw body.
+//! - `POST /v1/profile/discover`: signed-in profile suggestions and public fans.
 //! - `PUT /v1/profile/recent`: the songs played last (`{"tracks": [...]}`),
 //!   kept only while `show_recent` is on.
 //! - `PUT /v1/profile/top`: the most played songs and optional taste shares, kept only
@@ -21,6 +22,8 @@
 //! - `GET /v1/profiles/{handle}/playlists/{id}`: one shown playlist with its songs.
 //! - `GET /v1/profiles/{handle}/images/{sha256}`: picture, banner, a shown
 //!   playlist's cover or the cover of a shared playlist (see `collab`).
+
+mod discovery;
 
 use super::store::{Profile, ProfileLink, TasteMatch, User};
 use super::{hex, image, is_sha256_hex, json_body, method, store_err, to_webp, Accounts};
@@ -71,6 +74,10 @@ pub const EARLY_BEFORE: u64 = 1_814_486_400_000;
 /// The owner's view (`GET|PATCH /v1/profile`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileSettings {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub setup_done: bool,
     pub public: bool,
     pub show_recent: bool,
     /// The most played songs are shown.
@@ -108,6 +115,8 @@ pub struct ProfileSettings {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProfilePatch {
+    pub display_name: Option<String>,
+    pub setup_done: Option<bool>,
     pub public: Option<bool>,
     pub show_recent: Option<bool>,
     pub show_top: Option<bool>,
@@ -248,6 +257,8 @@ fn profile_top(p: &Profile) -> (Vec<serde_json::Value>, Option<MatchSummary>) {
 /// What a viewer sees (`GET /v1/profiles/{handle}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublicProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub handle: String,
     pub created_at: u64,
     pub avatar: Option<String>,
@@ -319,6 +330,8 @@ fn can_match(p: &Profile, follows: bool, follows_back: bool) -> bool {
 fn settings_of(p: &Profile, blocked: Vec<String>, collab: Vec<String>, supporter_tier: Option<u8>) -> ProfileSettings {
     ProfileSettings {
         public: p.public,
+        display_name: p.display_name.clone(),
+        setup_done: p.setup_done,
         show_recent: p.show_recent,
         show_top: p.show_top,
         show_now: p.show_now,
@@ -418,6 +431,15 @@ impl Accounts {
         let now = svc.rt.now_ms();
         let mut p = self.profile_of(&a.user.id).await?;
         match (path, m) {
+            ("/v1/profile/discover", Method::Post) => {
+                self.limit(svc, &format!("prof-discover:{}", a.user.id), 30, 60).await?;
+                let targets: Vec<discovery::Target> = json_body(req, 40 * 1024)?;
+                if targets.len() > 20 || targets.iter().any(|t| !t.valid()) {
+                    return Err(ApiErr::bad_request("invalid chart targets"));
+                }
+                let rows = self.store.discovery_candidates(&a.user.id, 96).await.map_err(store_err)?;
+                Ok(Response::json(200, &discovery::people(&p, rows, &targets)))
+            }
             ("/v1/profile", Method::Get) => {
                 let collab = self.collab_owned(&a.user.id).await?;
                 let supporter_tier = self.supporter_tier(&a.user.id, &p, now).await;
@@ -425,6 +447,14 @@ impl Accounts {
             }
             ("/v1/profile", Method::Patch) => {
                 let r: ProfilePatch = json_body(req, 16 * 1024)?;
+                if let Some(name) = r.display_name {
+                    let name = name.trim();
+                    if name.chars().count() > 40 || name.contains(|c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+                        return Err(ApiErr::bad_request("invalid display name"));
+                    }
+                    p.display_name = (!name.is_empty()).then(|| name.to_owned());
+                }
+                p.setup_done |= r.setup_done == Some(true);
                 let rebuild = r.public.is_some() || r.playlists.is_some();
                 if let Some(v) = r.public {
                     p.public = v;
@@ -699,6 +729,7 @@ impl Accounts {
                         can_match: allowed,
                         match_percent: if allowed { self.match_percent(viewer, &top, summary.as_ref()).await? } else { None },
                         handle: user.handle,
+                        display_name: if open { p.display_name.clone() } else { None },
                         created_at: user.created_at,
                         avatar: p.avatar,
                         banner: p.banner,

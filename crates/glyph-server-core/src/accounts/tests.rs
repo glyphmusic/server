@@ -1232,10 +1232,20 @@ fn profiles_are_private_until_opened_and_show_only_what_was_picked() {
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!(v["top"].as_array().map(|a| a.len()), Some(0));
 
+    // A name is visible on the public profile. Setup progress stays owner-only.
+    let (_, own) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"display_name": " Mika ", "setup_done": true}), Some(&owner.access_token));
+    assert_eq!(own["setup_done"], true);
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert_eq!(v["display_name"], "Mika");
+    assert!(v.get("setup_done").is_none());
+
     // Recent songs off: cleared. Private again: nothing, except for the owner.
     call(&t, Method::Patch, "/v1/profile", serde_json::json!({"show_recent": false, "public": false}), Some(&owner.access_token));
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&owner.access_token));
     assert_eq!((v["own"].as_bool(), v["recent"].as_array().map(|a| a.len()), v["playlists"].as_array().map(|a| a.len())), (Some(true), Some(0), Some(1)));
+    assert_eq!(v["display_name"], "Mika");
+    let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
+    assert!(v.get("display_name").is_none());
     let (s, _) = call(&t, Method::Get, "/v1/profiles/owner/playlists/p1", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!(s, 404);
     let r = block_on(t.s.handle(Request::new(Method::Get, &format!("/v1/profiles/owner/images/{cover_sha}"), bearer(&viewer), vec![], None)));
@@ -2321,4 +2331,47 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     // Private again: gone from the search.
     call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": false}), Some(&owner.access_token));
     assert!(ids(&search("winter").1).is_empty());
+}
+
+#[test]
+fn discovery_never_attributes_hidden_sections_or_blocked_profiles() {
+    use serde_json::{json, Value::Null};
+    let t = setup();
+    let (a, _, _) = sign_up(&t, "alice");
+    let (b, _, _) = sign_up(&t, "bobby");
+    let alice = |m, path: &str, body| call(&t, m, path, body, Some(&a.access_token));
+    let path = "/v1/profile/discover";
+    let query = json!([{"artist":"Band"}, {"artist":"Band","title":"Hit"}, {"artist":"Other","title":"Hit"}]);
+    let discover = || call(&t, Method::Post, path, query.clone(), Some(&b.access_token)).1;
+    assert_ne!(call(&t, Method::Post, path, query.clone(), None).0, 200);
+    alice(Method::Patch, "/v1/profile", json!({"public":true, "show_top":true}));
+    alice(Method::Put, "/v1/profile/top", json!({"tracks":[{"title":"Hit","artist":"Band"}],
+        "match_summary":{"genres":[["Jazz",100]],"moods":[],"eras":[]}}));
+    assert_eq!(discover()[0]["fans"], json!([1]));
+    assert_eq!(discover()[0]["artists"], json!([]));
+    assert_eq!(discover()[0]["match_percent"], Null);
+    assert!(!discover().to_string().contains("Jazz"));
+    alice(Method::Patch, "/v1/profile", json!({"show_artists":true}));
+    alice(Method::Put, "/v1/profile/artists", json!({"names":["Band"]}));
+    assert_eq!(discover()[0]["fans"], json!([0,1]));
+    alice(Method::Patch, "/v1/profile", json!({"show_top":false}));
+    assert_eq!(discover()[0]["fans"], json!([0]));
+    alice(Method::Patch, "/v1/profile", json!({"public":false}));
+    assert_eq!(discover(), json!([]));
+
+    // Participation is independent of profile visibility. Neither public chart
+    // should expose the account that contributed the play and save.
+    let song = track("123", glyph_protocol::ProviderId::Deezer, "Hit", "Band", 180);
+    assert_eq!(alice(Method::Post, "/v1/community/play", json!({"track":song})).0, 200);
+    assert_eq!(alice(Method::Post, "/v1/community/like", json!({"track":song,"on":true})).0, 200);
+    let charts = call(&t, Method::Get, "/v1/community/charts", Null, None).1;
+    for kind in ["artists", "played", "liked"] {
+        assert_eq!(charts["stats"][kind][0]["count"], 1, "{charts}");
+    }
+    assert!(!charts.to_string().contains("alice"));
+    assert_eq!(discover(), json!([]));
+    alice(Method::Patch, "/v1/profile", json!({"public":true}));
+    alice(Method::Put, "/v1/profiles/bobby/block", Null);
+    assert_eq!(discover(), json!([]));
+    assert_eq!(alice(Method::Post, path, query.clone()).1, json!([]));
 }

@@ -1,0 +1,2 @@
+ALTER TABLE profiles ADD COLUMN display_name TEXT;
+ALTER TABLE profiles ADD COLUMN setup_done INTEGER NOT NULL DEFAULT 0;

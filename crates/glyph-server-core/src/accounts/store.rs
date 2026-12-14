@@ -22,6 +22,18 @@ pub struct ProfileHit {
     pub avatar: Option<String>,
 }
 
+/// Internal projection only. Never serialize top snapshots or match summaries to clients.
+#[derive(serde::Deserialize)]
+pub struct DiscoveryCandidate {
+    pub handle: String,
+    pub avatar: Option<String>,
+    pub top: Option<String>,
+    pub artists: Option<String>,
+    pub taste_match: TasteMatch,
+    pub follows: u8,
+    pub follows_back: u8,
+}
+
 /// Preserve recency within each tier and limit only after matching.
 pub fn rank_public<T>(rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -> &str) -> Vec<T> {
     let separator = |c: char| !c.is_alphanumeric();
@@ -245,6 +257,8 @@ pub enum TasteMatch {
 /// private, no songs, nothing shown.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Profile {
+    pub display_name: Option<String>,
+    pub setup_done: bool,
     pub public: bool,
     pub show_recent: bool,
     /// Ids of the playlists shown, in order.
@@ -447,6 +461,9 @@ pub trait AccountStore: MaybeSendSync {
     async fn delete_public_playlist(&self, _owner_id: &str, _playlist_id: &str) -> StoreResult<()> {
         Ok(())
     }
+    /// Public profiles only, excluding self and blocks in either direction. A hidden
+    /// section must be returned as None even if the store still has a snapshot.
+    async fn discovery_candidates(&self, viewer: &str, limit: u32) -> StoreResult<Vec<DiscoveryCandidate>>;
     async fn search_public_profiles(&self, _viewer: &str, _query: &str, _limit: u32) -> StoreResult<Vec<ProfileHit>> {
         Ok(Vec::new())
     }
@@ -578,14 +595,16 @@ pub trait AccountStore: MaybeSendSync {
     ) -> StoreResult<()> {
         Ok(())
     }
-    /// Top `limit` most-liked tracks as raw `track_json` strings (excluding unavailable tracks).
-    async fn community_most_liked(&self, _limit: usize) -> StoreResult<Vec<String>> {
+    /// Available tracks with their anonymous save totals.
+    async fn community_most_liked(&self, _limit: usize) -> StoreResult<Vec<(String, u64)>> {
         Ok(Vec::new())
     }
-    /// Top `limit` most-played tracks as raw `track_json` strings (preferring plays on/after `since_day`).
-    async fn community_most_played(&self, _since_day: u64, _limit: usize) -> StoreResult<Vec<String>> {
+    /// Available tracks with anonymous play counts since the given UTC day.
+    async fn community_most_played(&self, _since_day: u64, _limit: usize) -> StoreResult<Vec<(String, u64)>> {
         Ok(Vec::new())
     }
+    /// One representative track and total plays per canonical artist, across all songs.
+    async fn community_artists(&self, since_day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>>;
     /// Removes all community likes and plays belonging to `voter_hash`.
     async fn delete_community_for_voter(&self, _voter_hash: &str) -> StoreResult<()> {
         Ok(())
@@ -1147,6 +1166,25 @@ impl AccountStore for MemStore {
         self.m.lock().unwrap().public_playlists.remove(&(owner_id.to_string(), playlist_id.to_string()));
         Ok(())
     }
+    async fn discovery_candidates(&self, viewer: &str, limit: u32) -> StoreResult<Vec<DiscoveryCandidate>> {
+        let m = self.m.lock().unwrap();
+        let mut rows: Vec<_> = m.users.values().filter_map(|u| {
+            let p = m.profiles.get(&u.id)?;
+            if !p.public || u.id == viewer || m.blocked(viewer, &u.id) { return None; }
+            let top = p.top.as_ref().filter(|_| p.show_top);
+            let artists = p.artists.as_ref().filter(|_| p.show_artists);
+            if top.is_none() && artists.is_none() { return None; }
+            Some((p.updated_at, u, p, top, artists))
+        }).collect();
+        rows.sort_by_key(|r| (std::cmp::Reverse(r.0), &r.1.handle));
+        Ok(rows.into_iter().take(limit as usize).map(|(_, u, p, top, artists)| DiscoveryCandidate {
+            handle: u.handle.clone(), avatar: p.avatar.clone(), taste_match: p.taste_match,
+            top: top.cloned(), artists: artists.cloned(),
+            follows: m.user_follows.contains_key(&(viewer.into(), u.id.clone())) as u8,
+            follows_back: m.user_follows.contains_key(&(u.id.clone(), viewer.into())) as u8,
+        }).collect())
+    }
+
     async fn search_public_profiles(&self, viewer: &str, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
         let m = self.m.lock().unwrap();
         let rows = m.users.values().filter_map(|u| {
@@ -1410,7 +1448,7 @@ impl AccountStore for MemStore {
         Ok(())
     }
 
-    async fn community_most_liked(&self, limit: usize) -> StoreResult<Vec<String>> {
+    async fn community_most_liked(&self, limit: usize) -> StoreResult<Vec<(String, u64)>> {
         let m = self.m.lock().unwrap();
         let mut counts: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
         for ((k, _), &ts) in &m.community_likes {
@@ -1425,33 +1463,17 @@ impl AccountStore for MemStore {
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
         Ok(ranked
             .into_iter()
-            .filter_map(|(k, _, _)| m.community_tracks.get(k).map(|(j, _)| j.clone()))
+            .filter_map(|(k, count, _)| m.community_tracks.get(k).map(|(j, _)| (j.clone(), count)))
             .take(limit)
             .collect())
     }
 
-    async fn community_most_played(&self, since_day: u64, limit: usize) -> StoreResult<Vec<String>> {
-        let m = self.m.lock().unwrap();
-        let mut counts: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
-        for ((k, _, day), &(cnt, ts)) in &m.community_plays {
-            if m.unavailable_tracks.contains_key(k.as_str()) {
-                continue;
-            }
-            let e = counts.entry(k.as_str()).or_insert((0, 0, 0));
-            if *day >= since_day {
-                e.0 += u64::from(cnt);
-            }
-            e.1 += u64::from(cnt);
-            e.2 = e.2.max(ts);
-        }
-        let mut ranked: Vec<(&str, u64, u64, u64)> =
-            counts.into_iter().map(|(k, (r, t, ts))| (k, r, t, ts)).collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.3.cmp(&a.3)));
-        Ok(ranked
-            .into_iter()
-            .filter_map(|(k, _, _, _)| m.community_tracks.get(k).map(|(j, _)| j.clone()))
-            .take(limit)
-            .collect())
+    async fn community_most_played(&self, since_day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        Ok(self.play_ranking(since_day, limit, false))
+    }
+
+    async fn community_artists(&self, since_day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        Ok(self.play_ranking(since_day, limit, true))
     }
 
     async fn delete_community_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
@@ -1459,6 +1481,30 @@ impl AccountStore for MemStore {
         m.community_likes.retain(|(_, v), _| v != voter_hash);
         m.community_plays.retain(|(_, v, _), _| v != voter_hash);
         Ok(())
+    }
+}
+
+impl MemStore {
+    fn play_ranking(&self, since_day: u64, limit: usize, by_artist: bool) -> Vec<(String, u64)> {
+        let m = self.m.lock().unwrap();
+        let mut totals = BTreeMap::new();
+        for ((key, _, day), &(count, ts)) in &m.community_plays {
+            if *day < since_day || m.unavailable_tracks.contains_key(key) { continue; }
+            let group = if by_artist {
+                let Some((artist, _)) = key.split_once(':') else { continue };
+                artist
+            } else {
+                key.as_str()
+            };
+            let row = totals.entry(group).or_insert((key, 0u64, 0));
+            row.1 += u64::from(count);
+            if ts > row.2 { row.0 = key; row.2 = ts; }
+        }
+        let mut rows: Vec<_> = totals.into_values().collect();
+        rows.sort_by_key(|(_, count, ts)| std::cmp::Reverse((*count, *ts)));
+        rows.into_iter().filter_map(|(k, count, _)| {
+            m.community_tracks.get(k).map(|(j, _)| (j.clone(), count))
+        }).take(limit).collect()
     }
 }
 

@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
-    AccountStats, AccountStore, BlobStore, Device, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_public, Share, StoreError,
+    AccountStats, AccountStore, BlobStore, Device, DiscoveryCandidate, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_public, Share, StoreError,
     StoreResult, TasteMatch, User, UserSummary, Voter,
 };
 use glyph_server_core::accounts::Entropy;
@@ -15,6 +15,27 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use worker::wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement};
+
+#[derive(Deserialize)]
+struct ChartRow {
+    track_json: String,
+    total: u64,
+}
+
+impl D1Store {
+    async fn play_ranking(&self, since_day: u64, limit: usize, artists: bool) -> StoreResult<Vec<(String, u64)>> {
+        // availability::song_key is "artist:title". Aggregate before applying the limit.
+        let group = if artists { "substr(p.song_key, 1, instr(p.song_key, ':') - 1)" } else { "p.song_key" };
+        let rows = self.all::<ChartRow>(&format!(
+            "SELECT t.track_json, SUM(p.play_count) AS total
+             FROM community_plays p JOIN community_tracks t ON t.song_key = p.song_key
+             LEFT JOIN unavailable_tracks u ON u.song_key = p.song_key
+             WHERE u.song_key IS NULL AND p.day_bucket >= ?1
+             GROUP BY {group} ORDER BY total DESC, MAX(p.updated_at) DESC, {group} LIMIT ?2"
+        ), &[n(since_day), n(limit as u64)]).await?;
+        Ok(rows.into_iter().map(|r| (r.track_json, r.total)).collect())
+    }
+}
 
 // Bound D1 transfer and edit-distance work. Prefer exact and literal hits,
 // then candidates sharing pieces of the longest word, even after a typo.
@@ -858,6 +879,8 @@ impl AccountStore for D1Store {
             show_now: u8,
             #[serde(default)]
             show_artists: u8,
+            display_name: Option<String>,
+            setup_done: u8,
             taste_match: TasteMatch,
             #[serde(default)]
             artists: Option<String>,
@@ -866,7 +889,7 @@ impl AccountStore for D1Store {
             updated_at: u64,
         }
         let r = self
-            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match FROM profiles WHERE user_id = ?1", &[s(user_id)])
+            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match, display_name, setup_done FROM profiles WHERE user_id = ?1", &[s(user_id)])
             .await?;
         Ok(r.map(|r| Profile {
             public: r.public != 0,
@@ -882,6 +905,8 @@ impl AccountStore for D1Store {
             color: r.color,
             show_now: r.show_now != 0,
             show_artists: r.show_artists != 0,
+            display_name: r.display_name,
+            setup_done: r.setup_done != 0,
             taste_match: r.taste_match,
             artists: r.artists,
             sections: r.sections.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
@@ -901,11 +926,11 @@ impl AccountStore for D1Store {
         let links = serde_json::to_string(&p.links).unwrap_or_else(|_| "[]".into());
         let sections = serde_json::to_string(&p.sections).unwrap_or_else(|_| "[]".into());
         self.run(
-            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match)
+            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match, display_name, setup_done)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                    COALESCE(?18, (SELECT taste_match FROM profiles WHERE user_id = ?1), 'mutual')
+                    COALESCE(?18, (SELECT taste_match FROM profiles WHERE user_id = ?1), 'mutual'), ?19, ?20
              WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.show_now as u64), n(p.show_artists as u64), opt(&p.artists), s(&sections), n(p.updated_at), audience],
+            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.show_now as u64), n(p.show_artists as u64), opt(&p.artists), s(&sections), n(p.updated_at), audience, opt(&p.display_name), n(p.setup_done as u64)],
         )
         .await
         .map(|_| ())
@@ -1067,6 +1092,22 @@ impl AccountStore for D1Store {
 
     async fn delete_public_playlist(&self, owner_id: &str, playlist_id: &str) -> StoreResult<()> {
         self.run("DELETE FROM public_playlists WHERE owner_id = ?1 AND playlist_id = ?2", &[s(owner_id), s(playlist_id)]).await.map(|_| ())
+    }
+
+    async fn discovery_candidates(&self, viewer: &str, limit: u32) -> StoreResult<Vec<DiscoveryCandidate>> {
+        self.all(
+            "SELECT u.handle, p.avatar, p.taste_match,
+                    CASE WHEN p.show_top = 1 THEN p.top END AS top,
+                    CASE WHEN p.show_artists = 1 THEN p.artists END AS artists,
+                    EXISTS(SELECT 1 FROM user_follows WHERE follower_id = ?1 AND followee_id = p.user_id) AS follows,
+                    EXISTS(SELECT 1 FROM user_follows WHERE follower_id = p.user_id AND followee_id = ?1) AS follows_back
+             FROM profiles p JOIN users u ON u.id = p.user_id
+             WHERE p.public = 1 AND p.user_id <> ?1
+               AND ((p.show_top = 1 AND p.top IS NOT NULL) OR (p.show_artists = 1 AND p.artists IS NOT NULL))
+               AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = p.user_id)
+             ORDER BY p.updated_at DESC, u.handle LIMIT ?2",
+            &[s(viewer), n(limit as u64)],
+        ).await
     }
 
     async fn search_public_profiles(&self, viewer: &str, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
@@ -1514,48 +1555,24 @@ impl AccountStore for D1Store {
         self.batch(stmts).await.map(|_| ())
     }
 
-    async fn community_most_liked(&self, limit: usize) -> StoreResult<Vec<String>> {
-        #[derive(Deserialize)]
-        struct R {
-            track_json: String,
-        }
-        let rows = self
-            .all::<R>(
-                "SELECT t.track_json
-                 FROM community_likes l
-                 JOIN community_tracks t ON t.song_key = l.song_key
-                 LEFT JOIN unavailable_tracks u ON u.song_key = l.song_key
-                 WHERE u.song_key IS NULL
-                 GROUP BY l.song_key
-                 ORDER BY COUNT(l.voter_hash) DESC, MAX(l.updated_at) DESC
-                 LIMIT ?1",
-                &[n(limit as u64)],
-            )
-            .await?;
-        Ok(rows.into_iter().map(|r| r.track_json).collect())
+    async fn community_most_liked(&self, limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        let rows = self.all::<ChartRow>(
+            "SELECT t.track_json, COUNT(*) AS total
+             FROM community_likes l JOIN community_tracks t ON t.song_key = l.song_key
+             LEFT JOIN unavailable_tracks u ON u.song_key = l.song_key
+             WHERE u.song_key IS NULL GROUP BY l.song_key
+             ORDER BY total DESC, MAX(l.updated_at) DESC, l.song_key LIMIT ?1",
+            &[n(limit as u64)],
+        ).await?;
+        Ok(rows.into_iter().map(|r| (r.track_json, r.total)).collect())
     }
 
-    async fn community_most_played(&self, since_day: u64, limit: usize) -> StoreResult<Vec<String>> {
-        #[derive(Deserialize)]
-        struct R {
-            track_json: String,
-        }
-        let rows = self
-            .all::<R>(
-                "SELECT t.track_json
-                 FROM community_plays p
-                 JOIN community_tracks t ON t.song_key = p.song_key
-                 LEFT JOIN unavailable_tracks u ON u.song_key = p.song_key
-                 WHERE u.song_key IS NULL
-                 GROUP BY p.song_key
-                 ORDER BY SUM(CASE WHEN p.day_bucket >= ?1 THEN p.play_count ELSE 0 END) DESC,
-                          SUM(p.play_count) DESC,
-                          MAX(p.updated_at) DESC
-                 LIMIT ?2",
-                &[n(since_day), n(limit as u64)],
-            )
-            .await?;
-        Ok(rows.into_iter().map(|r| r.track_json).collect())
+    async fn community_most_played(&self, since_day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        self.play_ranking(since_day, limit, false).await
+    }
+
+    async fn community_artists(&self, since_day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        self.play_ranking(since_day, limit, true).await
     }
 
     async fn delete_community_for_voter(&self, voter_hash: &str) -> StoreResult<()> {
