@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
-    AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_public, Share, StoreError,
+    AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_profiles, rank_public, Share, StoreError,
     StoreResult, TasteMatch, User, UserSummary, Voter,
 };
 use glyph_server_core::accounts::Entropy;
@@ -1117,7 +1117,7 @@ impl AccountStore for D1Store {
             "SELECT u.handle, f.avatar FROM profiles f JOIN users u ON u.id = f.user_id
              WHERE f.public = 1 AND {search}, abs(length(u.handle) - length(?1)), u.handle LIMIT 256"
         ), &args).await?;
-        Ok(rank_public(rows, query, limit, |p| &p.handle))
+        Ok(rank_profiles(rows, query, limit))
     }
 
     async fn search_public_playlists(&self, viewer: &str, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {

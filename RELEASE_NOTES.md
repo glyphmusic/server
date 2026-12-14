@@ -1,5 +1,10 @@
-# Glyph server 0.17.1 - 2026-12-14
+# Glyph server 0.17.2 - 2026-12-14
 
-- Discover listeners with shared favorites using public profile data. Private listening history and anonymous chart votes stay separate.
+### Added
 
-- Profiles can store a display name and remember whether the owner finished or skipped setup. Only the owner sees setup status. Apply D1 migration `0031_profile_setup.sql` before updating the Worker.
+- Playlist checks can rank findings using ratings from signed-in listeners. Each account gets one vote per finding. At least three accounts and two thirds agreement within 90 days are needed to change the order for others. Apply D1 migration `0032_playlist_check_votes.sql` before updating the Worker.
+
+### Fixed
+
+- Glyph ID no longer advertises a sitemap for its non-indexable sign-in page. Public product sitemaps remain available.
+- Profile search finds handles with missing underscores and minor typing mistakes while keeping exact matches first.

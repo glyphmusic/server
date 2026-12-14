@@ -36,6 +36,26 @@ pub struct DiscoveryCandidate {
 
 /// Preserve recency within each tier and limit only after matching.
 pub fn rank_public<T>(rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -> &str) -> Vec<T> {
+    rank_matches(rows, query, limit, name, |_| false)
+}
+
+pub fn rank_profiles(rows: Vec<ProfileHit>, query: &str, limit: u32) -> Vec<ProfileHit> {
+    let needle = query.replace('_', "");
+    rank_matches(rows, query, limit, |p| &p.handle, |handle| {
+        if needle.len() < 3 { return false; }
+        let compact = handle.replace('_', "");
+        if compact.contains(&needle) { return true; }
+        // Check nearby prefix lengths so typing can continue after a missing or extra letter.
+        let edits = if needle.len() >= 7 { 2 } else { 1 };
+        (needle.len() - edits..=compact.len().min(needle.len() + edits)).any(|end| {
+            compact.get(..end).is_some_and(|prefix| glyph_protocol::taste::fuzzy_word_eq(&needle, prefix, false))
+        })
+    })
+}
+
+fn rank_matches<T>(
+    rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -> &str, fallback: impl Fn(&str) -> bool,
+) -> Vec<T> {
     let separator = |c: char| !c.is_alphanumeric();
     let terms: Vec<_> = query.split(separator).filter(|w| !w.is_empty()).collect();
     let mut ranked = Vec::new();
@@ -51,6 +71,8 @@ pub fn rank_public<T>(rows: Vec<T>, query: &str, limit: u32, name: impl Fn(&T) -
             text.contains(term) || text.split(separator).any(|word| glyph_protocol::taste::fuzzy_word_eq(term, word, false))
         }) {
             3
+        } else if fallback(&text) {
+            4
         } else {
             continue;
         };
@@ -1204,7 +1226,7 @@ impl AccountStore for MemStore {
             let p = m.profiles.get(&u.id)?;
             (p.public && !m.blocked(viewer, &u.id)).then(|| ProfileHit { handle: u.handle.clone(), avatar: p.avatar.clone() })
         }).collect();
-        Ok(rank_public(rows, query, limit, |p| &p.handle))
+        Ok(rank_profiles(rows, query, limit))
     }
 
     async fn search_public_playlists(&self, viewer: &str, query_lc: &str, limit: u32) -> StoreResult<Vec<PublicPlaylist>> {
