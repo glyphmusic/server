@@ -44,7 +44,7 @@ const MAX_EXTRA_PEOPLE: usize = 100;
 const COLLAB_DEVICE: &str = "collab";
 
 pub fn owns(path: &str) -> bool {
-    path == "/v1/collab" || path.starts_with("/v1/collab/") || path == "/v1/playlists/search" || path.starts_with("/i/")
+    path == "/v1/collab" || path.starts_with("/v1/collab/") || path == "/v1/playlists/search" || path == "/v1/playlists/saves" || path.starts_with("/i/")
 }
 
 pub fn max_body_bytes(path: &str) -> Option<usize> {
@@ -121,6 +121,7 @@ pub struct CollabList {
 
 #[derive(Debug, Serialize)]
 pub struct PlaylistHit {
+    pub saves: u64,
     pub created_at: Option<u64>,
     pub owner: Person,
     pub id: String,
@@ -218,7 +219,7 @@ fn public_row(owner_id: &str, playlist_id: &str, item: &Item) -> Option<PublicPl
     if name.is_empty() {
         return None;
     }
-    Some(PublicPlaylist { created_at: v["created_at"].as_u64().filter(|at| *at > 0), owner_id: owner_id.into(), playlist_id: playlist_id.into(), name, songs: songs_of(&v), cover: cover_of(&v), updated_at: item.updated_at })
+    Some(PublicPlaylist { saves: 0, created_at: v["created_at"].as_u64().filter(|at| *at > 0), owner_id: owner_id.into(), playlist_id: playlist_id.into(), name, songs: songs_of(&v), cover: cover_of(&v), updated_at: item.updated_at })
 }
 
 impl Accounts {
@@ -461,6 +462,12 @@ impl Accounts {
                 return Err(method());
             }
             return self.invite_page(svc, req, code).await;
+        }
+        if path == "/v1/playlists/saves" {
+            if m != Method::Post {
+                return Err(method());
+            }
+            return self.playlist_saves(svc, req).await;
         }
         if path == "/v1/playlists/search" {
             if m != Method::Get {
@@ -778,6 +785,40 @@ impl Accounts {
         Ok(crate::share::invite_page(code, found.as_ref().map(|(n, h)| (n.as_str(), h.as_str())), lang))
     }
 
+    async fn playlist_saves(&self, svc: &Services, req: &Request) -> Result<Response, ApiErr> {
+        #[derive(Deserialize)]
+        struct Saves { keys: Vec<String>, on: Option<bool> }
+        let Saves { keys, on } = json_body(req, 8192)?;
+        let valid = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if keys.is_empty() || keys.len() > 50 || (on.is_some() && keys.len() != 1) || keys.iter().any(|k| {
+            k.len() > 160 || !match k.split_once(':') {
+                Some(("deezer", id)) => id.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == id),
+                Some(("share", id)) => crate::share::valid_id(id),
+                Some(("spotify", id)) => id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()) && !id.starts_with("37i9dQZF1E"),
+                Some(("youtube", id)) => id.starts_with("PL") && valid(id),
+                Some(("apple", id)) => id.strip_prefix("pl.").is_some_and(valid),
+                Some(("soundcloud", id)) => id.split_once('/').is_some_and(|(owner, slug)| valid(owner) && valid(slug)),
+                Some(("glyph", tail)) => tail.split_once(':').is_some_and(|(owner, id)| valid(owner) && valid(id)),
+                _ => false,
+            }
+        }) {
+            return Err(ApiErr::bad_request("invalid playlist keys"));
+        }
+        let user = if on.is_some() || keys.iter().any(|k| !k.starts_with("deezer:")) {
+            self.auth(svc, req).await?.user.id
+        } else {
+            req.client_ip.clone().unwrap_or_default()
+        };
+        self.limit(svc, &format!("playlist-saves:{}:{user}", on.is_some()), 120, 60).await?;
+        let resolved: Vec<_> = keys.iter().map(|k| match k.strip_prefix("glyph:me:") {
+            Some(id) => format!("glyph:{user}:{id}"),
+            None => k.clone(),
+        }).collect();
+        let counts = self.store.playlist_saves(&resolved, on.map(|on| (user.as_str(), on))).await.map_err(store_err)?;
+        let result: BTreeMap<_, _> = keys.iter().zip(&resolved).map(|(k, source)| (k, counts.get(source).copied().unwrap_or(0))).collect();
+        Ok(Response::json(200, &result))
+    }
+
     async fn playlist_search(&self, svc: &Arc<Services>, req: &Request) -> Result<Response, ApiErr> {
         let a = self.auth(svc, req).await?;
         self.limit(svc, &format!("pl-search:{}", a.user.id), 60, 60).await?;
@@ -806,7 +847,7 @@ impl Accounts {
                 owners.insert(r.owner_id.clone(), p);
             }
             let Some(Some(owner)) = owners.get(&r.owner_id) else { continue };
-            playlists.push(PlaylistHit { created_at: r.created_at, owner: owner.clone(), id: r.playlist_id, name: r.name, cover: r.cover, songs: r.songs });
+            playlists.push(PlaylistHit { saves: r.saves, created_at: r.created_at, owner: owner.clone(), id: r.playlist_id, name: r.name, cover: r.cover, songs: r.songs });
         }
         Ok(Response::json(200, &serde_json::json!({ "playlists": playlists, "profiles": profiles })))
     }

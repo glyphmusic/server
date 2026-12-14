@@ -412,6 +412,8 @@ impl AccountStore for D1Store {
             by_id("DELETE FROM profiles WHERE user_id = ?1")?,
             by_id("DELETE FROM playlist_members WHERE owner_id = ?1 OR member_id = ?1")?,
             by_id("DELETE FROM playlist_invites WHERE owner_id = ?1 OR invitee_id = ?1")?,
+            by_id("DELETE FROM playlist_saves WHERE user_id = ?1")?,
+            by_id("DELETE FROM playlist_saves WHERE source GLOB 'glyph:' || ?1 || ':*'")?,
             by_id("DELETE FROM public_playlists WHERE owner_id = ?1")?,
             by_id("DELETE FROM user_follows WHERE follower_id = ?1 OR followee_id = ?1")?,
             by_voter("DELETE FROM artist_follows WHERE voter_hash = ?1")?,
@@ -1130,16 +1132,44 @@ impl AccountStore for D1Store {
             cover: Option<String>,
             created_at: Option<u64>,
             updated_at: u64,
+            saves: u64,
         }
         let (search, args) = search_candidates("p.name_lc", query_lc, viewer);
         let rows = self.all::<Row>(&format!(
-            "SELECT p.owner_id, p.playlist_id, p.name, p.songs, p.cover, p.created_at, p.updated_at
+            "SELECT p.owner_id, p.playlist_id, p.name, p.songs, p.cover, p.created_at, p.updated_at,
+                    (SELECT count(*) FROM playlist_saves WHERE source = 'glyph:' || p.owner_id || ':' || p.playlist_id) AS saves
              FROM public_playlists p JOIN profiles f ON f.user_id = p.owner_id AND f.public = 1
-             WHERE {search}, p.updated_at DESC LIMIT 256"
+             WHERE {search}, saves DESC, p.updated_at DESC LIMIT 256"
         ), &args).await?;
         Ok(rank_public(rows, query_lc, limit, |r| &r.name).into_iter()
-            .map(|r| PublicPlaylist { created_at: r.created_at, owner_id: r.owner_id, playlist_id: r.playlist_id, name: r.name, songs: r.songs, cover: r.cover, updated_at: r.updated_at })
+            .map(|r| PublicPlaylist { saves: r.saves, created_at: r.created_at, owner_id: r.owner_id, playlist_id: r.playlist_id, name: r.name, songs: r.songs, cover: r.cover, updated_at: r.updated_at })
             .collect())
+    }
+
+    async fn playlist_saves(&self, keys: &[String], change: Option<(&str, bool)>) -> StoreResult<std::collections::BTreeMap<String, u64>> {
+        if let Some((user, on)) = change {
+            let key = &keys[0];
+            if !on {
+                self.run("DELETE FROM playlist_saves WHERE source = ?1 AND user_id = ?2", &[s(key), s(user)]).await?;
+            } else if let Some(id) = key.strip_prefix("share:") {
+                self.run("INSERT OR IGNORE INTO playlist_saves(source, user_id)
+                    SELECT ?1, ?2 FROM shares WHERE id = ?3 AND owner_id <> ?2 AND kind = 'playlist'",
+                    &[s(key), s(user), s(id)]).await?;
+            } else if let Some((owner, id)) = key.strip_prefix("glyph:").and_then(|k| k.split_once(':')) {
+                self.run("INSERT OR IGNORE INTO playlist_saves(source, user_id)
+                    SELECT ?1, ?2 FROM public_playlists WHERE owner_id = ?3 AND playlist_id = ?4 AND owner_id <> ?2
+                    AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?2 AND other = ?3)",
+                    &[s(key), s(user), s(owner), s(id)]).await?;
+            } else {
+                self.run("INSERT OR IGNORE INTO playlist_saves(source, user_id) VALUES (?1, ?2)", &[s(key), s(user)]).await?;
+            }
+        }
+        #[derive(Deserialize)]
+        struct Count { source: String, saves: u64 }
+        let rows = self.all::<Count>("SELECT source, count(*) AS saves FROM playlist_saves
+            WHERE source IN (SELECT value FROM json_each(?1)) GROUP BY source",
+            &[s(&serde_json::json!(keys).to_string())]).await?;
+        Ok(rows.into_iter().map(|r| (r.source, r.saves)).collect())
     }
 
     async fn record_plugin_download(&self, user: &str, plugin: &str) -> StoreResult<()> {
@@ -1594,6 +1624,25 @@ impl AccountStore for D1Store {
              WHERE u.song_key IS NULL GROUP BY l.song_key
              ORDER BY total DESC, MAX(l.updated_at) DESC, l.song_key LIMIT ?1",
             &[n(limit as u64)],
+        ).await?;
+        Ok(rows.into_iter().map(|r| (r.track_json, r.total)).collect())
+    }
+
+    async fn community_hot(&self, cutoff: u64, day: u64, limit: usize) -> StoreResult<Vec<(String, u64)>> {
+        // One row per song, voter and day. Count each recent voter once across midnight.
+        let rows = self.all::<ChartRow>(
+            "SELECT t.track_json, r.total FROM (
+                SELECT p.song_key, COUNT(DISTINCT CASE WHEN p.updated_at >= ?1 THEN p.voter_hash END) AS total,
+                       SUM(CASE WHEN p.day_bucket < ?2 THEN 1 ELSE 0 END) AS baseline,
+                       MAX(p.updated_at) AS latest
+                FROM community_plays p
+                WHERE p.day_bucket >= ?3
+                GROUP BY p.song_key
+             ) r JOIN community_tracks t ON t.song_key = r.song_key
+             LEFT JOIN unavailable_tracks u ON u.song_key = r.song_key
+             WHERE u.song_key IS NULL AND r.total >= 2 AND r.total * 14 > r.baseline
+             ORDER BY r.total * 14 - r.baseline DESC, r.total DESC, r.latest DESC, r.song_key LIMIT ?4",
+            &[n(cutoff), n(day), n(day.saturating_sub(7)), n(limit as u64)],
         ).await?;
         Ok(rows.into_iter().map(|r| (r.track_json, r.total)).collect())
     }

@@ -383,6 +383,7 @@ pub(super) async fn dispatch(
             let mut resp = crate::community::charts(svc, server.accounts.as_deref(), limit).await;
             apply_track_image_quality(&mut resp.most_liked, data_saver);
             apply_track_image_quality(&mut resp.most_played, data_saver);
+            apply_track_image_quality(&mut resp.hot, data_saver);
             Ok(Response::json(200, &resp))
         }
         Route::CommunityLike => {
