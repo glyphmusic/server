@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
-    AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_profiles, rank_public, Share, StoreError,
+    AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, FollowActivity, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_profiles, rank_public, Share, StoreError,
     StoreResult, TasteMatch, User, UserSummary, Voter,
 };
 use glyph_server_core::accounts::Entropy;
@@ -692,7 +692,8 @@ impl AccountStore for D1Store {
             COALESCE(NULLIF(u.device_limit, 0), (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'default_device_limit'), 5) AS device_limit,
             u.device_limit AS device_limit_set,
             (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id) AS devices,
-            (SELECT MAX(d.last_seen) FROM devices d WHERE d.user_id = u.id) AS last_seen,
+            NULLIF(MAX(u.removed_device_last_seen,
+                COALESCE((SELECT MAX(d.last_seen) FROM devices d WHERE d.user_id = u.id), 0)), 0) AS last_seen,
             (SELECT SUM(LENGTH(CAST(si.value AS BLOB))) FROM sync_items si WHERE si.user_id = u.id AND si.deleted = 0) AS sync_bytes,
             p.avatar AS avatar,
             p.banner AS banner";
@@ -1349,6 +1350,20 @@ impl AccountStore for D1Store {
             self.run("DELETE FROM user_follows WHERE follower_id = ?1 AND followee_id = ?2", &[s(follower), s(followee)]).await?;
         }
         Ok(())
+    }
+
+    async fn follow_activity(&self, user_id: &str) -> StoreResult<Vec<FollowActivity>> {
+        self.all(
+            "SELECT u.id, u.handle, p.avatar, f.created_at AS at,
+                    MAX(f.created_at, back.created_at) AS mutual_at
+             FROM user_follows f JOIN users u ON u.id = f.follower_id
+             JOIN profiles p ON p.user_id = u.id AND p.public = 1
+             LEFT JOIN user_follows back ON back.follower_id = ?1 AND back.followee_id = u.id
+             WHERE f.followee_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = u.id)
+             ORDER BY COALESCE(MAX(f.created_at, back.created_at), f.created_at) DESC, u.id LIMIT 40",
+            &[s(user_id)],
+        ).await
     }
 
     async fn user_follow_stats(&self, user_id: &str, viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {

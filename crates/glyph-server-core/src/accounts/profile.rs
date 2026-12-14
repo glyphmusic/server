@@ -429,6 +429,12 @@ impl Accounts {
             return self.view(Some(&a.user), rest, svc.rt.now_ms()).await;
         }
         let a = self.auth(svc, req).await?;
+        if path == "/v1/profile/activity" && m == Method::Get {
+            self.limit(svc, &format!("prof-activity:{}", a.user.id), 90, 60).await?;
+            let now = svc.rt.now_ms();
+            let rows = self.store.follow_activity(&a.user.id).await.map_err(store_err)?;
+            return Ok(Response::json(200, &serde_json::json!({ "owner": a.user.id, "now": now, "rows": rows })));
+        }
         let now = svc.rt.now_ms();
         let mut p = self.profile_of(&a.user.id).await?;
         match (path, m) {
