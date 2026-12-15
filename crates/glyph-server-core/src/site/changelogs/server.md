@@ -3,6 +3,7 @@
 ## 0.17.7 - 2026-12-15
 
 - Badge pictures and avatar frames now load in the app and dashboard: `GET /v1/badges` and `GET /v1/badges/{sha256}` were not routed to the badge list and returned 404.
+- Taste Match no longer needs `show_top`: a public profile with `taste_match` set to everyone or mutual shares its match summary even with the Top songs card off, and `PUT /v1/profile/top` stores the summary without songs then. The match percent now comes only from the private taste summary, not from public song artists. Profile suggestions also list people who only share a match.
 
 ## 0.17.6 - 2026-12-15
 

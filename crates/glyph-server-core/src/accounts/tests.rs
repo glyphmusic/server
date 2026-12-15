@@ -1149,14 +1149,31 @@ fn profile_audience_and_blocks_follow_the_signed_in_viewer() {
     for feed in [alice(Method::Get, activity, Null).1, bob(Method::Get, activity).1] {
         assert!(feed["rows"][0]["mutual_at"].is_number());
     }
-    // No shared artists. Decades are missing on one side, so (45 * .75 + 25) / 85 rounds to 69%.
-    assert_eq!(view()["match_percent"], 69);
+    // Decades are missing on one side, so (45 * .75 + 25) / 70 rounds to 84%.
+    assert_eq!(view()["match_percent"], 84);
     assert_eq!(view()["match_summary"], Null);
-    assert_eq!(alice(Method::Get, "/v1/profiles/bobby", Null).1["match_percent"], 69);
+    assert_eq!(alice(Method::Get, "/v1/profiles/bobby", Null).1["match_percent"], 84);
+    for token in [&a.access_token, &b.access_token] {
+        assert_eq!(call(&t, Method::Patch, "/v1/profile", json!({"show_top":false}), Some(token)).0, 200);
+        assert_eq!(view()["match_percent"], 84);
+    }
+    assert_eq!(alice(Method::Put, "/v1/profile/top", top.clone()).1["stored"], true);
+    assert_eq!(view()["top"], json!([]));
+    assert_eq!(view()["match_summary"], Null);
+    assert_eq!(view()["match_percent"], 84);
+    let only_taste = json!({"tracks":[], "match_summary":summary});
+    assert_eq!(alice(Method::Put, "/v1/profile/top", only_taste).1["stored"], true);
+    let people = alice(Method::Post, "/v1/profile/discover", json!([{"artist":"Fern","title":"Else"}])).1;
+    assert_eq!(people[0]["match_percent"], 84);
+    assert_eq!(people[0]["fans"], json!([]));
+    assert_eq!(people[0]["song_fans"], json!([]));
+    assert_eq!(alice(Method::Patch, "/v1/profile", json!({"show_top":true})).0, 200);
+    assert_eq!(view()["top"], json!([]));
+    assert_eq!(alice(Method::Put, "/v1/profile/top", top.clone()).0, 200);
     assert_eq!(bob(Method::Delete, follow).1["match_percent"], Null);
     assert_eq!(view()["match_summary"], Null);
     assert_eq!(view()["match_percent"], Null);
-    assert_eq!(bob(Method::Put, follow).1["match_percent"], 69);
+    assert_eq!(bob(Method::Put, follow).1["match_percent"], 84);
     assert_eq!(alice(Method::Patch, "/v1/profile", json!({"taste_match":"everyone"})).0, 200);
     assert_eq!(view()["can_match"], true);
     assert_eq!(alice(Method::Patch, "/v1/profile", json!({"taste_match":"nobody"})).0, 200);

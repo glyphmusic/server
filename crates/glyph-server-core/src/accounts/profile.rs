@@ -9,8 +9,7 @@
 //! - `POST /v1/profile/discover`: signed-in profile suggestions and public fans.
 //! - `PUT /v1/profile/recent`: the songs played last (`{"tracks": [...]}`),
 //!   kept only while `show_recent` is on.
-//! - `PUT /v1/profile/top`: the most played songs and optional taste shares, kept only
-//!   while `show_top` is on.
+//! - `PUT /v1/profile/top`: public songs and private taste shares have independent visibility.
 //! - `PUT /v1/profile/now`: the song playing right now (`{"track": {...}}`,
 //!   `{"track": null}` when playback stops), kept a few minutes and only
 //!   while `show_now` is on.
@@ -204,8 +203,8 @@ impl MatchSummary {
                 .all(|(name, share)| label(name) && (1..=100).contains(share))
     }
 
-    fn percent(&self, other: &Self, mine: &[serde_json::Value], theirs: &[serde_json::Value]) -> Option<u8> {
-        use std::collections::{BTreeMap, HashSet};
+    fn percent(&self, other: &Self) -> Option<u8> {
+        use std::collections::BTreeMap;
         fn shares(tags: &[(String, u8)]) -> BTreeMap<String, f64> {
             let mut out = BTreeMap::new();
             let total: f64 = tags.iter().map(|(_, v)| f64::from(*v)).sum();
@@ -230,16 +229,6 @@ impl MatchSummary {
                 .map(|(k, v)| v.min(*right.get(&k).unwrap_or(&0.0))).sum();
             sum += weight * overlap;
             weights += weight;
-        }
-        let artists = |tracks: &[serde_json::Value]| -> HashSet<String> {
-            tracks.iter().filter_map(|t| t["artist"].as_str())
-                .map(crate::merge::normalize_artist).filter(|a| !a.is_empty()).collect()
-        };
-        let a = artists(mine);
-        let b = artists(theirs);
-        if !a.is_empty() && !b.is_empty() {
-            sum += 15.0 * a.intersection(&b).count() as f64 / a.union(&b).count() as f64;
-            weights += 15.0;
         }
         (weights > 0.0).then(|| (100.0 * sum / weights).round() as u8)
     }
@@ -331,7 +320,7 @@ pub struct PublicProfile {
 }
 
 fn can_match(p: &Profile, follows: bool, follows_back: bool) -> bool {
-    p.public && p.show_top && match p.taste_match {
+    p.public && match p.taste_match {
         TasteMatch::Everyone => true,
         TasteMatch::Mutual => follows && follows_back,
         TasteMatch::Nobody => false,
@@ -374,14 +363,14 @@ impl Accounts {
         Ok(self.store.profile(user_id).await.map_err(store_err)?.unwrap_or_default())
     }
 
-    async fn match_percent(&self, viewer: Option<&User>, top: &[serde_json::Value], summary: Option<&MatchSummary>) -> Result<Option<u8>, ApiErr> {
+    async fn match_percent(&self, viewer: Option<&User>, summary: Option<&MatchSummary>) -> Result<Option<u8>, ApiErr> {
         let (Some(viewer), Some(summary)) = (viewer, summary) else { return Ok(None) };
         let p = self.profile_of(&viewer.id).await?;
-        if !p.public || !p.show_top || p.taste_match == TasteMatch::Nobody {
+        if !p.public || p.taste_match == TasteMatch::Nobody {
             return Ok(None);
         }
-        let (mine, taste) = profile_top(&p);
-        Ok(taste.and_then(|taste| taste.percent(summary, &mine, top)))
+        let (_, taste) = profile_top(&p);
+        Ok(taste.and_then(|taste| taste.percent(summary)))
     }
 
     /// A shown playlist's synced value (`name`, `tracks`, `cover`), if it still exists.
@@ -531,7 +520,9 @@ impl Accounts {
                 if let Some(v) = r.show_top {
                     p.show_top = v;
                     if !v {
-                        p.top = None;
+                        p.top = profile_top(&p).1.map(|summary| {
+                            serde_json::json!(TopSnapshot { tracks: vec![], summary }).to_string()
+                        });
                     }
                 }
                 if let Some(ids) = r.playlists {
@@ -633,16 +624,22 @@ impl Accounts {
                 if !r.tracks.iter().all(|t| t.is_object()) {
                     return Err(ApiErr::bad_request("tracks must be song objects"));
                 }
-                if !(if top { p.show_top } else { p.show_recent }) {
+                let summary = r.match_summary.filter(|_| top && p.public && p.taste_match != TasteMatch::Nobody);
+                if (top && !p.show_top && summary.is_none()) || (!top && !p.show_recent) {
                     return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
                 }
-                let tracks: Vec<_> = r.tracks.into_iter().take(MAX_RECENT).collect();
-                // A device without listening stats yet (older apps send that) keeps the songs another device sent.
-                if top && tracks.is_empty() && p.top.is_some() {
-                    return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
-                }
+                let mut tracks: Vec<_> = r.tracks.into_iter().take(MAX_RECENT).collect();
                 if top {
-                    p.top = Some(match r.match_summary.filter(|_| p.public && p.taste_match != TasteMatch::Nobody && !tracks.is_empty()) {
+                    if !p.show_top {
+                        tracks.clear();
+                    } else if tracks.is_empty() {
+                        // A summary-only update must not erase songs sent by another device.
+                        if summary.is_none() {
+                            return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
+                        }
+                        tracks = profile_top(&p).0;
+                    }
+                    p.top = Some(match summary {
                         Some(summary) => {
                             if !summary.valid() {
                                 return Err(ApiErr::bad_request("invalid taste summary"));
@@ -728,8 +725,8 @@ impl Accounts {
         let (followers, following, follows, follows_back) = self.store.user_follow_stats(&user.id, Some(&me.id)).await.map_err(store_err)?;
         let allowed = can_match(&p, follows, follows_back);
         let percent = if allowed {
-            let (top, summary) = profile_top(&p);
-            self.match_percent(Some(me), &top, summary.as_ref()).await?
+            let (_, summary) = profile_top(&p);
+            self.match_percent(Some(me), summary.as_ref()).await?
         } else { None };
         Ok(Response::json(200, &serde_json::json!({ "followers": followers, "following": following,
             "follows": follows, "requested": requested, "can_match": allowed, "match_percent": percent })))
@@ -778,7 +775,8 @@ impl Accounts {
                     (Some(r), true) => serde_json::from_str(r).unwrap_or_default(),
                     _ => vec![],
                 };
-                let (top, summary) = if open && p.show_top { profile_top(&p) } else { (vec![], None) };
+                let (top, summary) = if open { profile_top(&p) } else { (vec![], None) };
+                let top = if p.show_top { top } else { vec![] };
                 let now = match open && p.show_now {
                     true => self.store.mcp_get(NOW_SCOPE, &user.id, now_ms).await.map_err(store_err)?.and_then(|v| serde_json::from_str(&v).ok()),
                     false => None,
@@ -803,7 +801,7 @@ impl Accounts {
                     200,
                     &PublicProfile {
                         can_match: allowed,
-                        match_percent: if allowed { self.match_percent(viewer, &top, summary.as_ref()).await? } else { None },
+                        match_percent: if allowed { self.match_percent(viewer, summary.as_ref()).await? } else { None },
                         handle: user.handle,
                         display_name: if open { p.display_name.clone() } else { None },
                         created_at: user.created_at,
