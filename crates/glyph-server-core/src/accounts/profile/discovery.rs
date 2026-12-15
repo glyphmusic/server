@@ -25,6 +25,7 @@ pub(super) struct Person {
     match_percent: Option<u8>,
     // Positions in the caller's chart, never a list of the owner's saved songs.
     fans: Vec<usize>,
+    song_fans: Vec<usize>,
     artists: Vec<String>,
 }
 
@@ -53,19 +54,22 @@ pub(super) fn people(me: &Profile, rows: Vec<DiscoveryCandidate>, targets: &[Tar
         let match_percent = if can_match(&p, follows, back) && can_match(me, back, follows) {
             summary.as_ref().zip(taste.as_ref()).and_then(|(a, b)| a.percent(b, &mine, &top))
         } else { None };
-        let fans = targets.iter().enumerate().filter_map(|(i, target)| {
+        // A song row also lists fans of its artist; `song_fans` marks the ones who
+        // have the song itself on their profile, so the app can show them first.
+        let (mut fans, mut song_fans) = (Vec::new(), Vec::new());
+        for (i, target) in targets.iter().enumerate() {
             let artist = key(&target.artist);
-            let found = match &target.title {
-                None => artists.iter().any(|name| key(name) == artist),
-                Some(title) => top.iter().any(|t| {
-                    t["artist"].as_str().is_some_and(|s| key(s) == artist)
-                        && t["title"].as_str().is_some_and(|s| key(s) == key(title))
-                }),
-            };
-            found.then_some(i)
-        }).collect();
+            let by_artist = |t: &serde_json::Value| t["artist"].as_str().is_some_and(|s| key(s) == artist);
+            let song = target.title.as_ref().is_some_and(|title| {
+                top.iter().any(|t| by_artist(t) && t["title"].as_str().is_some_and(|s| key(s) == key(title)))
+            });
+            let artist_fan = artists.iter().any(|name| key(name) == artist)
+                || (target.title.is_some() && top.iter().any(by_artist));
+            if song { song_fans.push(i); }
+            if song || artist_fan { fans.push(i); }
+        }
         people.push(Person {
-            handle: row.handle, avatar: row.avatar, follows, mutual, match_percent, fans,
+            handle: row.handle, avatar: row.avatar, follows, mutual, match_percent, fans, song_fans,
             artists: artists.into_iter().take(2).collect(),
         });
     }

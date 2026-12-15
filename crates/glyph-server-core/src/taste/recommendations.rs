@@ -5,9 +5,10 @@ use super::catalog::{
     fill_builtin_fallback, lookup_artist_tags,
 };
 use super::intent::{analyze_session_intent, bucket_aligned_moods};
+use super::misfits::{self, genre_place, place_key};
 use super::mixes::build_server_daily_mixes;
 use super::{
-    canonical_artist_key, canonical_song_key, collab, daily_jitter, primary_artist_display,
+    base_song_key, canonical_artist_key, canonical_song_key, collab, daily_jitter, primary_artist_display,
     soft_tag_vector_affinity, MAX_AVOIDED_TAGS, MAX_NEGATIVE_SIGNALS, MAX_POSITIVE_SIGNALS,
 };
 use crate::cache;
@@ -264,9 +265,10 @@ pub async fn recommend(
         limit: Some(15),
         contribute: req.contribute,
     };
-    let (live_tags, collab_res) = futures::join!(
+    let (live_tags, collab_res, ()) = futures::join!(
         futures::future::join_all(to_fetch_live.iter().map(|a| lookup_artist_tags(svc, a))),
         collab(svc, voter, collab_req),
+        misfits::record(svc, voter, req.contribute, &req.misfits),
     );
     for item in live_tags {
         let k = canonical_artist_key(&item.artist);
@@ -275,6 +277,27 @@ pub async fn recommend(
         }
     }
     let collab_resp = collab_res.unwrap_or_default();
+    // With only a few listeners, one person's taste fills the shared graph
+    // ("everyone ends up on what one friend plays"): trust it less until more
+    // people have added to it.
+    let collab_trust = ((collab_resp.contributors as f32) / 25.0).sqrt().clamp(0.35, 1.0);
+
+    // Places this answer fills, and what listeners said does not fit there.
+    let rec_places: Vec<String> = match req.purpose {
+        TastePurpose::Radio => radio_places(&req, &tags_by_artist),
+        TastePurpose::Home => vec!["mix:recs".to_string()],
+        TastePurpose::Discovery => vec!["mix:discovery".to_string()],
+    };
+    let mut all_places = rec_places.clone();
+    if req.purpose == TastePurpose::Home {
+        for p in ["mix:discovery", "mix:time", "mix:intent"] {
+            all_places.push(p.to_string());
+        }
+        let mut gs: Vec<&glyph_protocol::taste::TasteTagSignal> = req.genre_scores.iter().filter(|g| g.score > 0.12).collect();
+        gs.sort_by(|a, b| b.score.total_cmp(&a.score));
+        all_places.extend(gs.into_iter().take(6).filter_map(|g| genre_place(&g.tag)));
+    }
+    let misfit_book = misfits::for_places(svc, &all_places, &req.misfits).await;
 
     // 3. Analyze real-time user intention from session + tags + profile.
     let analysis = analyze_session_intent(&req, &tags_by_artist, &user_genres, &user_moods);
@@ -305,7 +328,7 @@ pub async fn recommend(
         .iter()
         .filter(|r| !analysis.repelled_artists.contains(&canonical_artist_key(&r.artist)))
         .take(5)
-        .map(|r| (r.artist.clone(), r.score.clamp(0.0, 2.5), r.because_of.clone()))
+        .map(|r| (r.artist.clone(), r.score.clamp(0.0, 2.5) * collab_trust, r.because_of.clone()))
         .collect();
 
     // For Radio, also pull related artists of the radio seed artists so Radio works
@@ -381,6 +404,9 @@ pub async fn recommend(
     );
 
     let mut pool: HashMap<String, CandidateTrack> = HashMap::new();
+    // Chart songs only go to the Discovery Mix, never into genre, time or
+    // session mixes (they are mostly the general chart, e.g. Christmas songs).
+    let chart_keys: HashSet<String> = chart_tracks.iter().map(|t| canonical_song_key(&t.title, &t.artist)).collect();
 
     for (idx, list) in sim_results.into_iter().enumerate() {
         let seed = seed_list[idx];
@@ -446,6 +472,9 @@ pub async fn recommend(
         }
         let ak = canonical_artist_key(&cand.track.artist);
         if ak.is_empty() || negative_set.contains(&ak) {
+            continue;
+        }
+        if misfit_book.is_out(&rec_places, &song_k, &ak) {
             continue;
         }
         let is_known = known_keys.contains(&song_k);
@@ -566,6 +595,8 @@ pub async fn recommend(
         sc += time_fit * 0.32;
         sc += ver_aff * 1.15;
 
+        sc -= misfit_book.penalty(&rec_places, &song_k);
+
         // Avoided tags penalty.
         if avoided_hits > 0 {
             sc -= avoided_hits as f32 * 1.65;
@@ -619,6 +650,9 @@ pub async fn recommend(
     }
 
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.track.id.cmp(&b.0.track.id)));
+    // Only the best version of each song (not normal + slowed + viral slowed).
+    let mut versions: HashSet<String> = HashSet::new();
+    scored.retain(|(c, _, _)| versions.insert(base_song_key(&c.track.title, &c.track.artist)));
 
     // 6. MMR Diversity Re-Ranking (Maximal Marginal Relevance).
     let max_per_artist = if req.purpose == TastePurpose::Radio { 3 } else { 2 };
@@ -640,6 +674,9 @@ pub async fn recommend(
             &user_moods,
             &collab_resp,
             &fresh_for_mixes,
+            &chart_keys,
+            &misfit_book,
+            collab_trust,
         )
     } else {
         Vec::new()
@@ -659,6 +696,24 @@ pub async fn recommend(
         intent: analysis.intent,
         engine: "server".to_string(),
     })
+}
+
+/// Places of a radio queue: each seed artist's radio and its main genre.
+fn radio_places(req: &TasteRecommendRequest, tags_by_artist: &HashMap<String, ArtistTags>) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in req.seed_tracks.iter().take(4) {
+        let a = primary_artist_display(&s.artist);
+        if let Some(p) = place_key(&format!("radio:{a}")) {
+            out.push(p);
+        }
+        if let Some(g) = tags_by_artist.get(&canonical_artist_key(&a)).and_then(|t| t.genres.first()) {
+            if let Some(p) = genre_place(g) {
+                out.push(p);
+            }
+        }
+    }
+    out.dedup();
+    out
 }
 
 /// Maximal Marginal Relevance (MMR) greedy re-ranker: balances raw taste score

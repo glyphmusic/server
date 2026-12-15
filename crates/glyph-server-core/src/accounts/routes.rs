@@ -161,7 +161,7 @@ impl Accounts {
         if let Some(name) = path.strip_prefix("/v1/sync/backgrounds/") {
             return self.own_background(svc, req, name).await;
         }
-        if path == "/v1/share" || path.starts_with("/v1/share/") || path.starts_with("/p/") || path.starts_with("/embed/p/") || path == "/oembed" {
+        if path == "/v1/share" || path.starts_with("/v1/share/") || path.starts_with("/p/") || path.starts_with("/m/") || path.starts_with("/embed/p/") || path == "/oembed" {
             return self.share(svc, req, path).await;
         }
 

@@ -65,7 +65,67 @@ pub struct SharedPlaylist {
 }
 
 pub fn max_body_bytes(path: &str) -> Option<usize> {
-    (path == "/v1/share").then_some(MAX_CODE_BYTES + 4096)
+    match path {
+        "/v1/share" => Some(MAX_CODE_BYTES + 4096),
+        "/v1/share/match" => Some(MATCH_UPLOAD_BYTES),
+        _ => None,
+    }
+}
+
+/// A Taste Match picture as sent by the app (PNG, 1200 x 630).
+pub const MATCH_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+/// The stored WebP of a Taste Match picture.
+pub const MATCH_IMAGE_BYTES: usize = 1024 * 1024;
+/// `kind` of a Taste Match link in the share store.
+pub const MATCH_KIND: &str = "match";
+
+/// `/m/<id>`: a shared Taste Match picture. Chat apps show the picture as a
+/// large card (`/m/<id>/image`); people see it with a button to the sharer's
+/// profile. `found` = (sharer handle, other handle, score in percent, link,
+/// picture address).
+pub fn match_page(found: Option<(&str, &str, u32, &str, &str)>, l: Lang) -> Response {
+    let de = l == Lang::De;
+    let Some((sharer, with, score, link, image)) = found else {
+        let (title, sub) = if de {
+            ("Link ungültig", "Diesen Taste Match gibt es nicht mehr, oder der Link stimmt nicht.")
+        } else {
+            ("Link not valid", "This Taste Match is gone, or the link is wrong.")
+        };
+        let html = state_html(l, &State { status: 404, tag: None, icon: "users", title, sub, actions: &[("house", tr(l, "what"), "/")] });
+        return localized(crate::site::html_response_csp(404, html, "no-store", PLAYER_CSP, false), l);
+    };
+    let title = format!("Taste Match: @{sharer} × @{with} · {score} %");
+    let sub = if de {
+        format!("So gut passt der Musikgeschmack von @{sharer} und @{with} zusammen.")
+    } else {
+        format!("How well the music taste of @{sharer} and @{with} fits together.")
+    };
+    let meta = format!(
+        r##"<meta property="og:type" content="website"><meta property="og:site_name" content="Glyph"><meta property="og:title" content="{t}"><meta property="og:description" content="{d}"><meta property="og:url" content="{u}">
+<meta property="og:image" content="{i}"><meta property="og:image:type" content="image/webp"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="{t}">
+<meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="{t}"><meta name="twitter:description" content="{d}"><meta name="twitter:image" content="{i}"><meta name="theme-color" content="#ff4fa3">"##,
+        t = escape(&title),
+        d = escape(&sub),
+        u = escape(link),
+        i = escape(image),
+    );
+    let open = if de { "Profil ansehen" } else { "View profile" };
+    let html = format!(
+        r#"{head}{BG}<header class="titlebar">{logo}<a class="backpill" href="/download">{dl_ic}{dl}</a></header>
+<main class="state"><div class="state-box match"><img class="match-img" src="{img}" alt="{alt}" width="1200" height="630"><div class="state-act"><a class="pill" href="/web/profile/{sharer_url}">{user_ic}{open}</a><a class="backpill" href="/download">{dl_ic}{dl}</a></div></div></main>
+<script>{GLOW_JS}
+glyphGlow(document.getElementById("glow"),document.getElementById("ascii"),44);
+</script></body></html>"#,
+        head = head(l, &format!("{} · Glyph", escape(&title)), &meta, "page"),
+        logo = crate::site::logo("/"),
+        dl_ic = ic("download"),
+        dl = tr(l, "download"),
+        img = escape(image),
+        alt = escape(&title),
+        sharer_url = escape(sharer),
+        user_ic = ic("user-round"),
+    );
+    localized(crate::site::html_response_csp(200, html, "public, max-age=300", PLAYER_CSP, false), l)
 }
 
 /// `true` for a short id: 8 or 12 of `[A-Za-z0-9]`.

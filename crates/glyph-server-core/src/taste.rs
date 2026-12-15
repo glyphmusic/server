@@ -19,6 +19,7 @@
 mod catalog;
 mod collaborative;
 mod intent;
+mod misfits;
 mod mixes;
 mod onboarding;
 mod recommendations;
@@ -50,6 +51,41 @@ fn canonical_artist_key(name: &str) -> String {
 
 fn canonical_song_key(title: &str, artist: &str) -> String {
     format!("{}|{}", normalize_title(title), canonical_artist_key(artist))
+}
+
+/// Words that only name a version of a song ("Slowed", "Hardstyle", "Edit").
+const VERSION_WORDS: &[&str] = &[
+    "slowed", "reverb", "sped", "up", "viral", "ultra", "super", "hardstyle", "nightcore", "remix",
+    "edit", "version", "deep", "bass", "boosted", "phonk", "extended", "radio", "mix", "remastered",
+    "instrumental", "acoustic", "live",
+];
+
+/// A song key that is the same for all versions of a song (normal, slowed,
+/// "viral slowed", hardstyle, an edit), so a mix shows only one of them.
+fn base_song_key(title: &str, artist: &str) -> String {
+    let mut t = title;
+    for sep in ['(', '[', '{'] {
+        if let Some(i) = t.find(sep) {
+            if i > 0 {
+                t = &t[..i];
+            }
+        }
+    }
+    if let Some(i) = t.find(" - ") {
+        if i > 0 {
+            t = &t[..i];
+        }
+    }
+    let mut words: Vec<&str> = Vec::new();
+    let plain = plain_words(t);
+    for w in plain.split_whitespace() {
+        words.push(w);
+    }
+    while words.len() > 1 && words.last().is_some_and(|w| VERSION_WORDS.contains(w)) {
+        words.pop();
+    }
+    let base = if words.is_empty() { normalize_title(title) } else { words.join(" ") };
+    format!("{base}|{}", canonical_artist_key(&primary_artist_display(artist)))
 }
 
 fn primary_artist_display(credit: &str) -> String {
@@ -116,8 +152,12 @@ fn soft_tag_vector_affinity(
                     best_score = us;
                 }
             }
+            // A neighbouring genre counts less than the same one (sim², not sim):
+            // otherwise wide hub genres like Electronic, which border almost
+            // everything, would pull every taste towards them.
             if best_sim >= 0.55 {
-                sum += best_score * best_sim;
+                let w = if best_sim >= 0.999 { 1.0 } else { best_sim * best_sim };
+                sum += best_score * w;
             }
         }
     }

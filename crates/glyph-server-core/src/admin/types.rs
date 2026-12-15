@@ -281,7 +281,7 @@ pub struct AdminAccount {
     /// sha256 of the profile banner (`/v1/profiles/{handle}/images/{sha}`), if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
-    /// Badges an admin gave (`team`, `plugin`, `supporter`).
+    /// Badges an admin gave (`team`, `plugin`, `supporter`, `bugcatcher`).
     #[serde(default)]
     pub badges: Vec<String>,
     /// No YouTube streams through the companion for this account.
@@ -449,7 +449,7 @@ pub struct RevokeRequest {
 }
 
 /// `POST /admin/v1/accounts/{handle}/badges`: replace the badges an admin
-/// gave (`team`, `plugin`, `supporter`; `early` comes from the account age).
+/// gave (`team`, `plugin`, `supporter`, `bugcatcher`; `early` comes from the account age).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountBadgesRequest {
     #[serde(default)]

@@ -14,8 +14,8 @@ ON CONFLICT(key) DO NOTHING RETURNING key"#;
 pub const CLAIM: &str = r#"UPDATE audio_cache SET state='deleting'
 WHERE key=(SELECT key FROM audio_cache WHERE state='ready'
 AND (key GLOB 'audio/*' OR key GLOB 'covers/*') AND
-(created<=?1 OR (SELECT COALESCE(SUM(size),0) FROM audio_cache)>?2)
-ORDER BY (created<=?1) DESC,hits,last_access,created,key LIMIT 1)
+(created<=?1 OR (hits=0 AND created<=?3 AND key GLOB 'audio/*') OR (SELECT COALESCE(SUM(size),0) FROM audio_cache)>?2)
+ORDER BY (created<=?1 OR (hits=0 AND created<=?3 AND key GLOB 'audio/*')) DESC,hits,last_access,created,key LIMIT 1)
 AND state='ready' RETURNING key,generation"#;
 pub const OBSERVE: &str = r#"INSERT INTO audio_cache(key,size,created,state,generation,seen)
 SELECT json_extract(value,'$.key'),json_extract(value,'$.size'),json_extract(value,'$.created'),'ready',COALESCE(json_extract(value,'$.generation'),'inventory'),?2
@@ -27,6 +27,9 @@ WHERE audio_cache.state='ready' OR (audio_cache.state='pending' AND audio_cache.
 fn n(v: u64) -> JsValue { JsValue::from_f64(v as f64) }
 fn s(v: &str) -> JsValue { JsValue::from_str(v) }
 fn now() -> u64 { worker::Date::now().as_millis() }
+/// Songs nobody fetched again (only preloaded or downloaded to a device)
+/// leave the cache after this many days; played songs stay `audio_cache_days`.
+pub const UNPLAYED_DAYS: u64 = 2;
 pub fn target(cap: u64) -> u64 { cap.saturating_sub(500_000_000.min(cap/2)) }
 #[derive(serde::Deserialize)]
 struct Entry { key: String, generation: String }
@@ -71,8 +74,9 @@ pub async fn touch(db: &D1Database, key: &str) {
 /// user uploads count toward the budget but can never be selected as victims.
 pub async fn trim(db: &D1Database, bucket: &Bucket, days: u32, max_bytes: u64) -> worker::Result<bool> {
     let cutoff = now().saturating_sub(u64::from(days)*86_400_000);
+    let unplayed = now().saturating_sub(UNPLAYED_DAYS.min(u64::from(days))*86_400_000);
     for _ in 0..10 {
-        let Some(old) = db.prepare(CLAIM).bind(&[n(cutoff), n(max_bytes)])?.first::<Entry>(None).await? else { return Ok(true); };
+        let Some(old) = db.prepare(CLAIM).bind(&[n(cutoff), n(max_bytes), n(unplayed)])?.first::<Entry>(None).await? else { return Ok(true); };
         if !(old.key.starts_with("audio/") || old.key.starts_with("covers/")) {
             return Err(worker::Error::RustError("invalid cache key".into()));
         }

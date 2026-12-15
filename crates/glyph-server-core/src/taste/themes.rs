@@ -1,6 +1,7 @@
 //! Shared search results for a musical theme and per-listener theme mixes.
 
 use super::catalog::{cached_or_builtin_tags, fetch_artist_top_tracks, DzTopTracksResp};
+use super::misfits::{self, genre_place, place_key, Misfits};
 use super::mixes::{mix_subtitle, spread_mix_artists};
 use super::onboarding::STARTER_ARTISTS;
 use super::{
@@ -409,6 +410,8 @@ fn personal_theme_mix(
     theme: &MixTheme,
     taste: &TasteRecommendRequest,
     hide_explicit: bool,
+    places: &[String],
+    misfits: &Misfits,
 ) -> Option<DailyMix> {
     let mut artist_aff: HashMap<String, f32> = HashMap::new();
     for sig in taste.positive_artists.iter().take(MAX_POSITIVE_SIGNALS) {
@@ -438,7 +441,7 @@ fn personal_theme_mix(
         }
         let ak = canonical_artist_key(&primary_artist_display(&t.artist));
         let sk = canonical_song_key(&t.title, &t.artist);
-        if ak.is_empty() || negative.contains(&ak) || disliked.contains(&sk) || !seen.insert(sk.clone()) {
+        if ak.is_empty() || negative.contains(&ak) || disliked.contains(&sk) || misfits.is_out(places, &sk, &ak) || !seen.insert(sk.clone()) {
             continue;
         }
         let tag_aff = tags
@@ -447,7 +450,8 @@ fn personal_theme_mix(
             .unwrap_or(0.0);
         let known_pen = if known.contains(&sk) { -0.45 } else { 0.0 };
         let taste_boost = if is_taste_extra { 0.25 } else { 0.0 };
-        let s = artist_aff.get(&ak).copied().unwrap_or(0.0) * 1.1 + tag_aff * 0.8 + taste_boost + known_pen + daily_jitter(&taste.date_key, &key, &t.id);
+        let s = artist_aff.get(&ak).copied().unwrap_or(0.0) * 1.1 + tag_aff * 0.8 + taste_boost + known_pen + daily_jitter(&taste.date_key, &key, &t.id)
+            - misfits.penalty(places, &sk);
         if s.is_finite() && s > -0.3 {
             scored.push((t.clone(), s));
         }
@@ -482,21 +486,35 @@ pub async fn theme(svc: &Services, voter: Option<&str>, req: TasteThemeRequest) 
     if theme.is_empty() {
         return Ok(TasteThemeResponse::default());
     }
-    let pool = theme_pool(svc, &theme).await;
+    let mut pool = theme_pool(svc, &theme).await;
+    // Songs listeners said do not fit this theme (or its genres) leave it.
+    let mut places: Vec<String> = place_key(&format!("theme:{}", theme.key())).into_iter().collect();
+    places.extend(theme.genres.iter().filter_map(|g| genre_place(g)));
+    let own: &[glyph_protocol::taste::MisfitSignal] = req.taste.as_ref().map_or(&[], |t| t.misfits.as_slice());
+    let (misfit_book, ()) = futures::join!(
+        misfits::for_places(svc, &places, own),
+        misfits::record(svc, voter, req.taste.as_ref().is_some_and(|t| t.contribute), own),
+    );
+    pool.tracks.retain(|t| {
+        !misfit_book.is_out(&places, &canonical_song_key(&t.title, &t.artist), &canonical_artist_key(&primary_artist_display(&t.artist)))
+    });
     let mix = match (&req.taste, voter) {
         (Some(taste), Some(v)) => {
+            // A new own removal or skip makes the mix again.
+            let own_fp = fnv1a(&own.iter().map(|m| format!("{}|{}|{}", m.title, m.artist, m.context)).collect::<Vec<_>>().join(";"));
             let mix_key = format!(
-                "tastetheme:mix:v3:{}:{}:{}:{}",
+                "tastetheme:mix:v4:{}:{}:{}:{}:{:x}",
                 voter_hash(v),
                 theme.key(),
                 plain_words(&taste.date_key),
-                u8::from(req.hide_explicit)
+                u8::from(req.hide_explicit),
+                own_fp
             );
             match cache::get_json::<Option<DailyMix>>(&*svc.cache, &mix_key).await {
                 Some(hit) => hit,
                 None => {
                     let (extra_tracks, extra_tags) = taste_theme_tracks(svc, &theme, taste).await;
-                    let m = personal_theme_mix(&pool, &extra_tracks, &extra_tags, &theme, taste, req.hide_explicit);
+                    let m = personal_theme_mix(&pool, &extra_tracks, &extra_tags, &theme, taste, req.hide_explicit, &places, &misfit_book);
                     cache::put_json(&*svc.cache, &mix_key, &m, THEME_MIX_TTL_S).await;
                     m
                 }
@@ -504,7 +522,7 @@ pub async fn theme(svc: &Services, voter: Option<&str>, req: TasteThemeRequest) 
         }
         (Some(taste), None) => {
             let (extra_tracks, extra_tags) = taste_theme_tracks(svc, &theme, taste).await;
-            personal_theme_mix(&pool, &extra_tracks, &extra_tags, &theme, taste, req.hide_explicit)
+            personal_theme_mix(&pool, &extra_tracks, &extra_tags, &theme, taste, req.hide_explicit, &places, &misfit_book)
         }
         _ => None,
     };

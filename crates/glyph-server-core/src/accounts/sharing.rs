@@ -12,7 +12,7 @@ impl Accounts {
         if !crate::share::valid_id(id) {
             return Err(missing());
         }
-        let s = self.store.share(id).await.map_err(store_err)?.ok_or_else(missing)?;
+        let s = self.store.share(id).await.map_err(store_err)?.filter(|s| s.kind != crate::share::MATCH_KIND).ok_or_else(missing)?;
         let author = if s.kind == "album" { None } else { self.store.user(&s.owner_id).await.map_err(store_err)?.map(|u| u.handle) };
         Ok(SharedPlaylist { code: s.code, name: s.name, songs: s.songs, kind: s.kind, author, has_cover: s.cover.is_some(), color: s.color })
     }
@@ -21,6 +21,9 @@ impl Accounts {
     /// its `/cover` and `/listen/<n>`, `/embed/p/<id>` and `/oembed`.
     pub(super) async fn share(&self, svc: &Services, req: &Request, path: &str) -> Result<Response, ApiErr> {
         let m = req.method;
+        if path == "/v1/share/match" || path.starts_with("/m/") {
+            return self.share_match(svc, req, path).await;
+        }
         if path == "/oembed" || path.starts_with("/embed/p/") || path.starts_with("/p/") {
             if m != Method::Get {
                 return Err(method());
@@ -114,6 +117,108 @@ impl Accounts {
         };
         self.store.put_share(&share).await.map_err(store_err)?;
         Ok(Response::json(200, &ShareResponse { url: self.share_link(svc, &id), id }))
+    }
+
+    /// Where a Taste Match link points: the share origin, else this server.
+    fn match_link(&self, svc: &Services, id: &str) -> String {
+        let origin = svc.config.share_origin.as_deref().unwrap_or(&self.origin);
+        format!("{}/m/{id}", origin.trim_end_matches('/'))
+    }
+
+    /// `PUT /v1/share/match?with=<handle>&score=<0..100>` (the picture as the
+    /// body) makes a link to a Taste Match picture; sharing again with the same
+    /// person replaces the picture and keeps the link. `GET /m/<id>` is its
+    /// page, `GET /m/<id>/image` the picture (link cards show it).
+    async fn share_match(&self, svc: &Services, req: &Request, path: &str) -> Result<Response, ApiErr> {
+        use crate::share::{MATCH_IMAGE_BYTES, MATCH_KIND};
+        let lang = crate::share::lang(req.header("accept-language"));
+        let blob_key = |owner: &str, sha: &str| format!("users/{owner}/match/{sha}");
+        if let Some(rest) = path.strip_prefix("/m/") {
+            if req.method != Method::Get {
+                return Err(method());
+            }
+            let (id, sub) = rest.split_once('/').unwrap_or((rest, ""));
+            let found = match crate::share::valid_id(id) {
+                true => self.store.share(id).await.map_err(store_err)?.filter(|s| s.kind == MATCH_KIND),
+                false => None,
+            };
+            let sharer = match &found {
+                Some(s) => self.store.user(&s.owner_id).await.map_err(store_err)?,
+                None => None,
+            };
+            if sub == "image" {
+                let ip = req.limit_ip().unwrap_or_else(|| "unknown".into());
+                self.limit(svc, &format!("cover:{ip}"), 1200, 3600).await?;
+                if let (Some(blobs), Some(s), Some(_)) = (&self.blobs, &found, &sharer) {
+                    if let Some(sha) = s.cover.as_deref().filter(|c| is_sha256_hex(c)) {
+                        if let Some((bytes, ct)) = blobs.get(&blob_key(&s.owner_id, sha)).await.map_err(store_err)? {
+                            return Ok(image(200, bytes, &ct, "public, max-age=3600"));
+                        }
+                    }
+                }
+                return Ok(redirect("/og.png", "public, max-age=300"));
+            }
+            if !sub.is_empty() {
+                return Err(ApiErr::not_found("unknown endpoint"));
+            }
+            return Ok(match (&found, &sharer) {
+                (Some(s), Some(u)) => {
+                    let link = self.match_link(svc, id);
+                    let version = s.cover.as_deref().unwrap_or_default().get(..12).unwrap_or_default();
+                    let picture = format!("{link}/image?v={version}");
+                    crate::share::match_page(Some((&u.handle, &s.name, s.songs.min(100), &link, &picture)), lang)
+                }
+                _ => crate::share::match_page(None, lang),
+            });
+        }
+        if req.method != Method::Put {
+            return Err(method());
+        }
+        let a = self.auth(svc, req).await?;
+        self.limit(svc, &format!("share:{}", a.user.id), crate::share::CREATES_PER_HOUR, 3600).await?;
+        let Some(blobs) = &self.blobs else { return Err(ApiErr::not_found("image storage disabled")) };
+        let gone = || ApiErr::not_found("no such profile");
+        let with = super::normalize_handle(req.query.get("with").unwrap_or_default()).map_err(|_| gone())?;
+        let other = self.store.user_by_handle(&with).await.map_err(store_err)?.ok_or_else(gone)?;
+        if other.id == a.user.id || self.store.blocked_pair(&a.user.id, &other.id).await.map_err(store_err)? {
+            return Err(gone());
+        }
+        let score: u32 = req.query.get("score").and_then(|s| s.parse().ok()).filter(|s| *s <= 100).ok_or_else(|| ApiErr::bad_request("score must be 0 to 100"))?;
+        let bytes = super::to_webp(&req.body, 1200, 630, MATCH_IMAGE_BYTES)?;
+        let sha = hex(&Sha256::digest(&bytes));
+        let now = svc.rt.now_ms();
+        let id = crate::share::id_for(&a.user.id, &format!("match:{}", other.id), 8);
+        self.storage_write(&a.user.id, now, async {
+            let old = self.store.share(&id).await.map_err(store_err)?;
+            if old.as_ref().is_some_and(|s| s.owner_id != a.user.id || s.kind != MATCH_KIND) {
+                return Err(ApiErr::new(409, "conflict", "link id taken"));
+            }
+            let old_sha = old.and_then(|s| s.cover).filter(|c| *c != sha);
+            if self.used_bytes(&a.user.id).await? + bytes.len() as u64 > super::routes::account_limit(svc) {
+                return Err(super::account_full());
+            }
+            blobs.put(&blob_key(&a.user.id, &sha), bytes, "image/webp").await.map_err(store_err)?;
+            self.store
+                .put_share(&Share {
+                    id: id.clone(),
+                    owner_id: a.user.id.clone(),
+                    code: format!("glyph:match:{}", other.id),
+                    name: other.handle.clone(),
+                    songs: score,
+                    kind: MATCH_KIND.to_string(),
+                    created_at: now,
+                    cover: Some(sha),
+                    color: None,
+                })
+                .await
+                .map_err(store_err)?;
+            if let Some(old) = old_sha {
+                blobs.delete_prefix(&blob_key(&a.user.id, &old)).await.map_err(store_err)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(Response::json(200, &ShareResponse { url: self.match_link(svc, &id), id }))
     }
 
     /// `GET /p/<id>/cover` (for link cards: the playlist's own picture, else

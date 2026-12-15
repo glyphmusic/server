@@ -125,7 +125,7 @@ pub fn owns(path: &str) -> bool {
         || jam::owns(path)
         || collab::owns(path)
         || supporter::owns(path)
-        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon", "/v1/services"]
+        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/m/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon", "/v1/services"]
             .iter()
             .any(|p| path == p.trim_end_matches('/') || path.starts_with(&format!("{}/", p.trim_end_matches('/'))))
 }
@@ -890,7 +890,7 @@ impl Accounts {
         now: u64,
     ) -> Result<crate::admin::types::AdminAccount, ApiErr> {
         if let Some(b) = badges.iter().find(|b| !profile::GRANTED_BADGES.contains(&b.as_str())) {
-            return Err(ApiErr::bad_request(format!("unknown badge '{b}' (use team, plugin, supporter)")));
+            return Err(ApiErr::bad_request(format!("unknown badge '{b}' (use {})", profile::GRANTED_BADGES.join(", "))));
         }
         let h = normalize_handle(handle).map_err(|_| ApiErr::not_found("no such account"))?;
         let u = self.store.user_by_handle(&h).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such account"))?;
