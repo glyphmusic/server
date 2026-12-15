@@ -88,6 +88,12 @@ pub async fn touch(db: &D1Database, key: &str) {
 
 const MATCH: &str = "key IN (SELECT json_extract(value,'$.key') FROM json_each(?1) WHERE json_extract(value,'$.generation')=audio_cache.generation) AND state='deleting'";
 
+/// Earlier evictions that stopped halfway (a Worker crash or a manual purge)
+/// are finished first; otherwise their bytes would stay charged forever.
+const RECLAIM: &str = r#"SELECT key,generation FROM audio_cache
+WHERE state='deleting' AND (key GLOB 'audio/*' OR key GLOB 'covers/*')
+ORDER BY created LIMIT ?1"#;
+
 /// Bounded eviction in batches: each batch is one D1 claim, one R2 call for
 /// up to 1000 keys and one D1 delete. Maintenance resumes until no victim
 /// remains. Protected user uploads count toward the budget but are never victims.
@@ -96,7 +102,10 @@ pub async fn trim(db: &D1Database, bucket: &Bucket, days: u32, max_bytes: u64, b
     let cutoff = now().saturating_sub(u64::from(days)*86_400_000);
     let unplayed = now().saturating_sub(UNPLAYED_DAYS.min(u64::from(days))*86_400_000);
     for _ in 0..batches.max(1) {
-        let old = db.prepare(CLAIM).bind(&[n(cutoff), n(max_bytes), n(unplayed), n(BATCH)])?.all().await?.results::<Entry>()?;
+        let old = db.prepare(RECLAIM).bind(&[n(BATCH)])?.all().await?.results::<Entry>()?;
+        let old = if old.is_empty() {
+            db.prepare(CLAIM).bind(&[n(cutoff), n(max_bytes), n(unplayed), n(BATCH)])?.all().await?.results::<Entry>()?
+        } else { old };
         if old.is_empty() { return Ok(true); }
         let claimed = serde_json::to_string(&old)?;
         let release = || async {
