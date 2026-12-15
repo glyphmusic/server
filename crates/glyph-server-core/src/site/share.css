@@ -258,3 +258,6 @@ body.embed { height: 100vh; display: flex; flex-direction: column; overflow: hid
 .embed .row { padding: 0 6px; gap: 12px; }
 .embed .al, .embed .like-space { display: none; }
 @media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
+/* Taste Match link (/m/<id>): the shared picture, then the buttons. */
+.state-box.match { max-width: 720px; width: 100%; align-items: center; }
+.match-img { display: block; width: 100%; height: auto; aspect-ratio: 1200 / 630; border-radius: 16px; background: #161618; }

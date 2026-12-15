@@ -67,7 +67,7 @@ pub fn clean_sections(order: &[String]) -> Vec<String> {
 }
 
 /// Badges an admin can give.
-pub const GRANTED_BADGES: [&str; 3] = ["team", "plugin", "supporter"];
+pub const GRANTED_BADGES: [&str; 4] = ["team", "plugin", "supporter", "bugcatcher"];
 /// Accounts made before this (2027-07-01 UTC) get the `early` badge.
 pub const EARLY_BEFORE: u64 = 1_814_486_400_000;
 
@@ -276,7 +276,7 @@ pub struct PublicProfile {
     /// The song playing now (`{"track": {...}, "at": ms}`), if shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<serde_json::Value>,
-    /// `team`, `plugin`, `supporter`, `early`, in this order.
+    /// `team`, `plugin`, `supporter`, `bugcatcher`, `early`, in this order.
     #[serde(default)]
     pub badges: Vec<String>,
     #[serde(default)]
@@ -592,6 +592,10 @@ impl Accounts {
                     return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
                 }
                 let tracks: Vec<_> = r.tracks.into_iter().take(MAX_RECENT).collect();
+                // A device without listening stats yet (older apps send that) keeps the songs another device sent.
+                if top && tracks.is_empty() && p.top.is_some() {
+                    return Ok(Response::json(200, &serde_json::json!({ "stored": false })));
+                }
                 if top {
                     p.top = Some(match r.match_summary.filter(|_| p.public && p.taste_match != TasteMatch::Nobody && !tracks.is_empty()) {
                         Some(summary) => {

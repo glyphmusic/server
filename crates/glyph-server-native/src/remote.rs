@@ -261,7 +261,7 @@ pub enum AccountsCmd {
         #[arg(long)]
         banner: bool,
     },
-    /// Set the badges shown on an account's profile (team, plugin, supporter; none = remove all)
+    /// Set the badges shown on an account's profile (team, plugin, supporter, bugcatcher; none = remove all)
     Badges {
         #[arg(value_parser = parse_handle)]
         handle: String,

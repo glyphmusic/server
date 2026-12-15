@@ -521,7 +521,10 @@ pub async fn handle(
     if req.method() == worker::Method::Head {
         return head(full);
     }
-    if !companion_audio && length.is_some_and(|n| n > 0 && n <= MAX_CACHE_BYTES) {
+    // Downloads land on the device: the server only passes them through and
+    // keeps nothing (a big playlist would push out songs people play). Songs
+    // already cached from playback are still served from there.
+    if !companion_audio && !is_download && length.is_some_and(|n| n > 0 && n <= MAX_CACHE_BYTES) {
         let cached = full.cloned()?;
         let key = key.to_string();
         ctx.wait_until(async move {
@@ -529,7 +532,7 @@ pub async fn handle(
         });
     }
     let mut stored_variant = false;
-    if let (Some((id,quality)), false)=(variant, from_r2) {
+    if let (Some((id,quality)), false, false)=(variant, from_r2, is_download) {
         if length.is_none_or(|n|n>0 && n<=MAX_CACHE_BYTES)
             && (quality != media::AudioVariant::High || content_type.starts_with("audio/mp4")) {
             if let (Ok(db),Ok(bucket))=(env.d1("GLYPH_DB"),env.bucket("GLYPH_CACHE").or_else(|_| env.bucket("GLYPH_COVERS"))) {
@@ -549,7 +552,7 @@ pub async fn handle(
             }
         }
     }
-    if let (Some(bucket), Some(k), false, false) = (audio_bucket, r2_key, from_r2, stored_variant) {
+    if let (Some(bucket), Some(k), false, false, false) = (audio_bucket, r2_key, from_r2, stored_variant, is_download) {
         if length.is_some_and(|n| n > 0 && n <= MAX_CACHE_BYTES) {
             let mut copy = full.cloned()?;
             let content_type = content_type.clone();

@@ -1,8 +1,9 @@
 //! Deterministic daily mixes and shared sequencing for themed mixes.
 
 use super::intent::{bucket_aligned_moods, hour_bucket_index, SessionAnalysis};
+use super::misfits::{genre_place, Misfits};
 use super::{
-    canonical_artist_key, canonical_song_key, daily_jitter, fnv1a, primary_artist_display,
+    base_song_key, canonical_artist_key, canonical_song_key, daily_jitter, fnv1a, primary_artist_display,
     soft_tag_vector_affinity,
 };
 use glyph_protocol::taste::{
@@ -12,9 +13,15 @@ use glyph_protocol::taste::{
 use glyph_protocol::Track;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Orders `tracks` so one artist does not play twice in a row, with at most
+/// `max_per_artist` songs each and only one version of each song.
 pub(super) fn spread_mix_artists(tracks: Vec<Track>, max_per_artist: usize, limit: usize) -> Vec<Track> {
     let mut by_artist: Vec<(String, VecDeque<Track>)> = Vec::new();
+    let mut versions: HashSet<String> = HashSet::new();
     for t in tracks {
+        if !versions.insert(base_song_key(&t.title, &t.artist)) {
+            continue;
+        }
         let a = canonical_artist_key(&t.artist);
         if let Some((_, q)) = by_artist.iter_mut().find(|(k, _)| *k == a) {
             if q.len() < max_per_artist {
@@ -74,6 +81,9 @@ pub(super) fn build_server_daily_mixes(
     user_moods: &HashMap<String, f32>,
     collab: &TasteCollabResponse,
     fresh_pool: &[Track],
+    chart_keys: &HashSet<String>,
+    misfits: &Misfits,
+    collab_trust: f32,
 ) -> Vec<DailyMix> {
     let negative_set: HashSet<String> = req
         .negative_artists
@@ -109,6 +119,15 @@ pub(super) fn build_server_daily_mixes(
     if familiar.is_empty() && fresh.is_empty() {
         return Vec::new();
     }
+    // Chart songs stay out of every mix but the Discovery Mix.
+    let not_chart = |t: &&Track| !chart_keys.contains(&canonical_song_key(&t.title, &t.artist));
+    // Songs listeners said do not fit `place`.
+    let fits = |place: &[String], t: &Track| -> bool {
+        !misfits.is_out(place, &canonical_song_key(&t.title, &t.artist), &canonical_artist_key(&t.artist))
+    };
+    let intent_place = vec!["mix:intent".to_string()];
+    let time_place = vec!["mix:time".to_string()];
+    let discovery_place = vec!["mix:discovery".to_string()];
 
     let genres_of = |t: &Track| -> Vec<String> {
         let ak = canonical_artist_key(&t.artist);
@@ -149,7 +168,8 @@ pub(super) fn build_server_daily_mixes(
         let mix_id = format!("daily-intent-{}", analysis.intent.mode.as_str());
         let mut candidates: Vec<(Track, f32)> = familiar
             .iter()
-            .chain(fresh.iter())
+            .chain(fresh.iter().filter(not_chart))
+            .filter(|t| fits(&intent_place, t))
             .filter(|t| {
                 let ak = canonical_artist_key(&t.artist);
                 !analysis.repelled_artists.contains(&ak)
@@ -176,7 +196,8 @@ pub(super) fn build_server_daily_mixes(
                 };
                 let e_fit = 1.0 - (e - analysis.intent.energy).abs() * 1.5;
                 let sk = canonical_song_key(&t.title, &t.artist);
-                let mut sc = sess_aff * 1.2 + focus_hit * 1.1 + e_fit * 0.55 + daily_jitter(date_key, &mix_id, &sk);
+                let mut sc = sess_aff * 1.2 + focus_hit * 1.1 + e_fit * 0.55 + daily_jitter(date_key, &mix_id, &sk)
+                    - misfits.penalty(&intent_place, &sk);
                 if analysis.intent.vibe_pivot && gs.iter().any(|g| analysis.repelled_genres.contains(g)) {
                     sc -= 1.5;
                 }
@@ -238,6 +259,7 @@ pub(super) fn build_server_daily_mixes(
             break;
         }
         let mix_id = format!("daily-genre-{}", cluster_idx + 1);
+        let genre_place: Vec<String> = genre_place(&genre).into_iter().collect();
         let genre_match_score = |t: &Track| -> f32 {
             genres_of(t)
                 .iter()
@@ -248,24 +270,25 @@ pub(super) fn build_server_daily_mixes(
             .iter()
             .filter_map(|t| {
                 let sk = canonical_song_key(&t.title, &t.artist);
-                if used_globally.contains(&sk) {
+                if used_globally.contains(&sk) || !fits(&genre_place, t) {
                     return None;
                 }
                 let gm = genre_match_score(t);
-                (gm >= 0.65).then(|| (t.clone(), gm * 1.4 + daily_jitter(date_key, &mix_id, &sk)))
+                (gm >= 0.65).then(|| (t.clone(), gm * 1.4 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&genre_place, &sk)))
             })
             .collect();
         fam_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut fresh_scored: Vec<(Track, f32)> = fresh
             .iter()
+            .filter(not_chart)
             .filter_map(|t| {
                 let sk = canonical_song_key(&t.title, &t.artist);
-                if used_globally.contains(&sk) {
+                if used_globally.contains(&sk) || !fits(&genre_place, t) {
                     return None;
                 }
                 let gm = genre_match_score(t);
-                (gm >= 0.65).then(|| (t.clone(), gm * 1.35 + daily_jitter(date_key, &mix_id, &sk)))
+                (gm >= 0.65).then(|| (t.clone(), gm * 1.35 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&genre_place, &sk)))
             })
             .collect();
         fresh_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -311,13 +334,14 @@ pub(super) fn build_server_daily_mixes(
         let aligned = bucket_aligned_moods(req.session.hour, req.session.is_weekend);
         let mut scored: Vec<(Track, f32)> = familiar
             .iter()
-            .chain(fresh.iter())
+            .chain(fresh.iter().filter(not_chart))
+            .filter(|t| fits(&time_place, t))
             .map(|t| {
                 let ms = moods_of(t);
                 let hits = ms.iter().filter(|m| aligned.contains(&m.as_str())).count() as f32;
                 let tag_aff = soft_tag_vector_affinity(&genres_of(t), &ms, user_genres, user_moods);
                 let sk = canonical_song_key(&t.title, &t.artist);
-                (t.clone(), hits * 0.7 + tag_aff * 0.8 + daily_jitter(date_key, &mix_id, &sk))
+                (t.clone(), hits * 0.7 + tag_aff * 0.8 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&time_place, &sk))
             })
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -341,17 +365,17 @@ pub(super) fn build_server_daily_mixes(
         let collab_map: HashMap<String, f32> = collab
             .recommendations
             .iter()
-            .map(|r| (canonical_artist_key(&r.artist), r.score.clamp(0.0, 2.5)))
+            .map(|r| (canonical_artist_key(&r.artist), r.score.clamp(0.0, 2.5) * collab_trust))
             .collect();
         let mut scored: Vec<(Track, f32)> = fresh
             .iter()
-            .filter(|t| !known.contains(&canonical_song_key(&t.title, &t.artist)))
+            .filter(|t| !known.contains(&canonical_song_key(&t.title, &t.artist)) && fits(&discovery_place, t))
             .map(|t| {
                 let ak = canonical_artist_key(&t.artist);
                 let cb = collab_map.get(&ak).copied().unwrap_or(0.0);
                 let tag_aff = soft_tag_vector_affinity(&genres_of(t), &moods_of(t), user_genres, user_moods);
                 let sk = canonical_song_key(&t.title, &t.artist);
-                (t.clone(), 0.7 + cb * 0.9 + tag_aff * 0.85 + daily_jitter(date_key, &mix_id, &sk))
+                (t.clone(), 0.7 + cb * 0.9 + tag_aff * 0.85 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&discovery_place, &sk))
             })
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));

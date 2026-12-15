@@ -2382,8 +2382,11 @@ fn discovery_never_attributes_hidden_sections_or_blocked_profiles() {
     alice(Method::Patch, "/v1/profile", json!({"show_artists":true}));
     alice(Method::Put, "/v1/profile/artists", json!({"names":["Band"]}));
     assert_eq!(discover()[0]["fans"], json!([0,1]));
+    assert_eq!(discover()[0]["song_fans"], json!([1]));
     alice(Method::Patch, "/v1/profile", json!({"show_top":false}));
-    assert_eq!(discover()[0]["fans"], json!([0]));
+    // Still a fan of the song's artist, but the hidden song itself is never attributed.
+    assert_eq!(discover()[0]["fans"], json!([0,1]));
+    assert_eq!(discover()[0]["song_fans"], json!([]));
     alice(Method::Patch, "/v1/profile", json!({"public":false}));
     assert_eq!(discover(), json!([]));
 

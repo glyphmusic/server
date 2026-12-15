@@ -5,7 +5,7 @@ use crate::error::ApiErr;
 use crate::testutil::*;
 use futures::executor::block_on;
 use glyph_protocol::taste::{
-    ListeningMode, MixTheme, SessionEventContext, SessionEventOutcome, SessionEventSignal,
+    ListeningMode, MisfitKind, MisfitSignal, MixTheme, SessionEventContext, SessionEventOutcome, SessionEventSignal,
     TasteArtistSignal, TasteCollabRequest, TastePurpose, TasteRecommendRequest, TasteSeedTrack,
     TasteSessionContext, TasteTagSignal, TasteTagsRequest, TasteThemeRequest, TasteThemeResponse,
 };
@@ -277,6 +277,27 @@ fn theme_songs_are_cached_for_everyone_and_mixes_per_user() {
     assert_eq!(block_on(super::theme(&h.svc, None, by_text)).unwrap().tracks.len(), 6);
     let artist = TasteThemeRequest { query: Some("Daft Punk".into()), ..Default::default() };
     assert!(block_on(super::theme(&h.svc, None, artist)).unwrap().tracks.is_empty());
+
+    // "Does not fit here": one person removing a song takes it out only for
+    // them; once a second person skips it early, it is out for everyone.
+    let has_feel_good = |r: &TasteThemeResponse| r.tracks.iter().any(|t| t.title == "Feel Good Inc.");
+    let misfit = |kind| MisfitSignal {
+        title: "Feel Good Inc.".into(),
+        artist: "Gorillaz".into(),
+        context: format!("theme:{}", theme.key()),
+        context_genres: vec!["Hip-Hop".into()],
+        kind,
+        age_days: 0,
+    };
+    let with = |kind| TasteRecommendRequest { misfits: vec![misfit(kind)], contribute: true, date_key: "2026-11-29".into(), ..Default::default() };
+    let b = block_on(theme_req(&h, Some("acc:user_b"), &theme, Some(with(MisfitKind::Removed)))).unwrap();
+    assert!(!has_feel_good(&b));
+    assert!(has_feel_good(&block_on(theme_req(&h, None, &theme, None)).unwrap()));
+    // The same person again does not count twice.
+    block_on(theme_req(&h, Some("acc:user_b"), &theme, Some(with(MisfitKind::SkippedEarly)))).unwrap();
+    assert!(has_feel_good(&block_on(theme_req(&h, None, &theme, None)).unwrap()));
+    block_on(theme_req(&h, Some("acc:user_c"), &theme, Some(with(MisfitKind::SkippedEarly)))).unwrap();
+    assert!(!has_feel_good(&block_on(theme_req(&h, None, &theme, None)).unwrap()));
 }
 
 async fn theme_req(
