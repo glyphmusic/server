@@ -45,6 +45,7 @@ pub struct FollowRequest {
 pub struct DiscoveryCandidate {
     pub handle: String,
     pub avatar: Option<String>,
+    pub show_top: u8,
     pub top: Option<String>,
     pub artists: Option<String>,
     pub taste_match: TasteMatch,
@@ -1259,7 +1260,7 @@ impl AccountStore for MemStore {
         let mut rows: Vec<_> = m.users.values().filter_map(|u| {
             let p = m.profiles.get(&u.id)?;
             if !p.public || u.id == viewer || m.blocked(viewer, &u.id) { return None; }
-            let top = p.top.as_ref().filter(|_| p.show_top);
+            let top = p.top.as_ref().filter(|_| p.show_top || p.taste_match != TasteMatch::Nobody);
             let artists = p.artists.as_ref().filter(|_| p.show_artists);
             if top.is_none() && artists.is_none() { return None; }
             Some((p.updated_at, u, p, top, artists))
@@ -1267,7 +1268,7 @@ impl AccountStore for MemStore {
         rows.sort_by_key(|r| (std::cmp::Reverse(r.0), &r.1.handle));
         Ok(rows.into_iter().take(limit as usize).map(|(_, u, p, top, artists)| DiscoveryCandidate {
             handle: u.handle.clone(), avatar: p.avatar.clone(), taste_match: p.taste_match,
-            top: top.cloned(), artists: artists.cloned(),
+            show_top: p.show_top as u8, top: top.cloned(), artists: artists.cloned(),
             follows: m.user_follows.contains_key(&(viewer.into(), u.id.clone())) as u8,
             follows_back: m.user_follows.contains_key(&(u.id.clone(), viewer.into())) as u8,
         }).collect())

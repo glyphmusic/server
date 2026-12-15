@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.17.7 - 2026-12-15
+
+- Badge pictures and avatar frames now load in the app and dashboard: `GET /v1/badges` and `GET /v1/badges/{sha256}` were not routed to the badge list and returned 404.
+- Taste Match no longer needs `show_top`: a public profile with `taste_match` set to everyone or mutual shares its match summary even with the Top songs card off, and `PUT /v1/profile/top` stores the summary without songs then. The match percent now comes only from the private taste summary, not from public song artists. Profile suggestions also list people who only share a match.
+
 ## 0.17.6 - 2026-12-15
 
 - Follow requests: with the new `follow_requests` profile setting on, `PUT /v1/profiles/{handle}/follow` only asks (`requested: true`) until the owner answers with `PUT|DELETE /v1/profile/requests/{handle}`. `GET /v1/profile/requests` lists `incoming` and `sent` requests; turning the setting off accepts everyone still waiting. Profiles now also send `requested`, `follow_requests`, `mutual_friends` (up to three people who are friends with both) and `mutual_count`. Needs D1 migration `0036_follow_requests.sql`.

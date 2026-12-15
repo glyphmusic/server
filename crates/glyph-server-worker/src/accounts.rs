@@ -1105,13 +1105,13 @@ impl AccountStore for D1Store {
     async fn discovery_candidates(&self, viewer: &str, limit: u32) -> StoreResult<Vec<DiscoveryCandidate>> {
         self.all(
             "SELECT u.handle, p.avatar, p.taste_match,
-                    CASE WHEN p.show_top = 1 THEN p.top END AS top,
+                    p.show_top, p.top,
                     CASE WHEN p.show_artists = 1 THEN p.artists END AS artists,
                     EXISTS(SELECT 1 FROM user_follows WHERE follower_id = ?1 AND followee_id = p.user_id) AS follows,
                     EXISTS(SELECT 1 FROM user_follows WHERE follower_id = p.user_id AND followee_id = ?1) AS follows_back
              FROM profiles p JOIN users u ON u.id = p.user_id
              WHERE p.public = 1 AND p.user_id <> ?1
-               AND ((p.show_top = 1 AND p.top IS NOT NULL) OR (p.show_artists = 1 AND p.artists IS NOT NULL))
+               AND (((p.show_top = 1 OR p.taste_match <> 'nobody') AND p.top IS NOT NULL) OR (p.show_artists = 1 AND p.artists IS NOT NULL))
                AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = p.user_id)
              ORDER BY p.updated_at DESC, u.handle LIMIT ?2",
             &[s(viewer), n(limit as u64)],

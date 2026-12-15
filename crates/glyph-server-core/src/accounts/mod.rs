@@ -128,7 +128,7 @@ pub fn owns(path: &str) -> bool {
         || jam::owns(path)
         || collab::owns(path)
         || supporter::owns(path)
-        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/m/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon", "/v1/services"]
+        || ["/v1/account", "/v1/devices", "/v1/sync", "/v1/covers/", "/account/", "/v1/share", "/p/", "/m/", "/embed/p/", "/oembed", "/v1/profile", "/v1/profiles/", "/v1/favicon", "/v1/services", "/v1/badges"]
             .iter()
             .any(|p| path == p.trim_end_matches('/') || path.starts_with(&format!("{}/", p.trim_end_matches('/'))))
 }
