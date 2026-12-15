@@ -636,7 +636,7 @@ impl Accounts {
 
         let admins = self.store.admins().await.unwrap_or_default();
         let is_admin = admins.iter().any(|id| id == &a.user.id);
-        let badges = badges_of(&a.user, &p, is_admin);
+        let badges = badges_of(&a.user, &p, is_admin, &self.badge_list(svc).await);
         let tier = tier_for(total.cents, total.member).unwrap_or(1);
 
         Ok(Response::json(

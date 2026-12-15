@@ -159,6 +159,13 @@ pub struct Limits {
     /// App release offered on the Latest update channel (`None` = newest).
     #[serde(default)]
     pub latest_app_version: Option<String>,
+    /// Cloudflare plan: `auto` (daily self check), `free` or `paid`. Paid
+    /// lets one request do more work (bigger imports, faster cleanup).
+    #[serde(default)]
+    pub cloudflare_plan: crate::config::CloudflarePlan,
+    /// Read-only, Worker only: what the self check found. Ignored on PUT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare: Option<crate::config::CloudflareInfo>,
 }
 
 impl Default for Limits {
@@ -182,6 +189,8 @@ impl Default for Limits {
             min_app_version: config.min_app_version,
             stable_app_version: config.stable_app_version,
             latest_app_version: config.latest_app_version,
+            cloudflare_plan: config.cloudflare_plan,
+            cloudflare: None,
         }
     }
 }
@@ -281,7 +290,7 @@ pub struct AdminAccount {
     /// sha256 of the profile banner (`/v1/profiles/{handle}/images/{sha}`), if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
-    /// Badges an admin gave (`team`, `plugin`, `supporter`, `bugcatcher`).
+    /// Badges an admin gave (built-in `team`, `plugin`, `supporter`, `bugcatcher`, or ids from the badge list).
     #[serde(default)]
     pub badges: Vec<String>,
     /// No YouTube streams through the companion for this account.
@@ -449,11 +458,15 @@ pub struct RevokeRequest {
 }
 
 /// `POST /admin/v1/accounts/{handle}/badges`: replace the badges an admin
-/// gave (`team`, `plugin`, `supporter`, `bugcatcher`; `early` comes from the account age).
+/// gave (any id from the badge list but `early`, which comes from the account age).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountBadgesRequest {
     #[serde(default)]
     pub badges: Vec<String>,
+    /// `badges` is the whole set. Without it (older admin apps and CLIs),
+    /// badges that are not built in stay as they were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
 }
 
 /// `POST /admin/v1/accounts/{handle}/profile/reset`: remove an account's

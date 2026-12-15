@@ -209,8 +209,8 @@ pub async fn recommend(
     let user_region = req.region.as_deref().map(str::to_ascii_uppercase);
 
     // 2. Bounded artist tag enrichment for top positive + session + seed artists.
-    // Cache hits cost 0 external requests; cap live upstream lookups at 4 per request
-    // so Workers subrequest budget stays comfortably low.
+    // Cache hits cost 0 external requests; live upstream lookups per request
+    // follow `svc.config.budget()` so the Cloudflare Free subrequest limit holds.
     let mut tag_targets: Vec<String> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
     for ev in req.session.recent_events.iter().take(8) {
@@ -247,7 +247,7 @@ pub async fn recommend(
             hit.artist = artist;
             fill_builtin_fallback(&k, &mut hit);
             tags_by_artist.insert(k, hit);
-        } else if to_fetch_live.len() < 4 {
+        } else if to_fetch_live.len() < svc.config.budget().live_tag_lookups() {
             to_fetch_live.push(artist);
         } else if let Some(builtin) = cached_or_builtin_tags(svc, &artist).await {
             tags_by_artist.insert(k, builtin);

@@ -200,6 +200,80 @@ pub struct Config {
     pub latest_app_version: Option<String>,
     /// Buy Me a Coffee webhook and Resend email settings for supporter codes.
     pub supporter: SupporterConfig,
+    /// Cloudflare plan chosen by the operator (`auto` follows the check).
+    pub cloudflare_plan: CloudflarePlan,
+    /// Set only on Cloudflare Workers: what the daily self check found
+    /// (`None` = not checked yet, treated as Free).
+    pub cloudflare: Option<CloudflareInfo>,
+}
+
+/// Cloudflare Workers plan setting. Free allows 50 subrequests (and D1
+/// queries) per invocation and 10 ms CPU, Workers Paid 1000+ and 30 s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudflarePlan {
+    #[default]
+    Auto,
+    Free,
+    Paid,
+}
+
+/// What the Worker found about its own plan (read-only in `/admin/v1/limits`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CloudflareInfo {
+    /// `free` or `paid`; `None` until the first check ran.
+    #[serde(default)]
+    pub detected: Option<CloudflarePlan>,
+    /// Unix milliseconds of the last check.
+    #[serde(default)]
+    pub checked_at: Option<u64>,
+    /// Set while a check runs; a check that never finished means Free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_started: Option<u64>,
+}
+
+/// Per-request work bounds that depend on the Cloudflare plan. Free keeps
+/// every request inside 50 subrequests and 10 ms CPU; Paid (and the native
+/// server, which has no such limits) may do much more in one go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub paid: bool,
+}
+
+impl Budget {
+    fn pick<T>(&self, free: T, paid: T) -> T { if self.paid { paid } else { free } }
+    /// Album tracklists indexed per artist request.
+    pub fn albums_per_call(&self) -> usize { self.pick(14, 50) }
+    /// Deezer album pages (100 releases each) fetched per artist.
+    pub fn album_pages(&self) -> usize { self.pick(2, 4) }
+    /// Uncached artists resolved per `POST /v1/artists/meta` batch.
+    pub fn meta_uncached(&self) -> usize { self.pick(10, 25) }
+    /// Uncached explicit-rating lookups per track list.
+    pub fn rating_lookups(&self) -> usize { self.pick(10, 20) }
+    /// Live artist tag lookups per recommendation request.
+    pub fn live_tag_lookups(&self) -> usize { self.pick(4, 12) }
+    /// Cache cleanup batches (up to 1000 files each) per run.
+    pub fn trim_batches(&self) -> u32 { self.pick(3, 20) }
+    /// R2 inventory pages (1000 objects each) per maintenance tick.
+    pub fn inventory_pages(&self) -> u32 { self.pick(2, 10) }
+}
+
+impl Config {
+    /// True when the larger Workers Paid budget applies. The native server
+    /// is not on Cloudflare and always gets it.
+    pub fn paid_plan(&self) -> bool {
+        match self.cloudflare_plan {
+            CloudflarePlan::Paid => true,
+            CloudflarePlan::Free => false,
+            CloudflarePlan::Auto => match &self.cloudflare {
+                None => true,
+                Some(info) => info.detected == Some(CloudflarePlan::Paid),
+            },
+        }
+    }
+    pub fn budget(&self) -> Budget {
+        Budget { paid: self.paid_plan() }
+    }
 }
 
 impl Config {
@@ -235,6 +309,8 @@ impl Config {
             stable_app_version: None,
             latest_app_version: None,
             supporter: SupporterConfig::default(),
+            cloudflare_plan: CloudflarePlan::Auto,
+            cloudflare: None,
         }
     }
 

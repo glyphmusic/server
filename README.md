@@ -146,6 +146,14 @@ request (the playlist import is capped at `import_max_pages` = 5 pages for that 
 lyrics, 1 h or more) are written to KV; short-lived metadata uses
 the free Cache API, which is per data center. Rate limits are therefore approximate.
 
+Workers Paid: the Worker finds its plan by itself. Once a day the scheduled run sends 60 tiny
+D1 queries in one go; Free stops after 50, Paid answers all of them. On Paid one request may do
+more work: more album tracklists per artist page, more rating lookups, more live tag lookups
+for recommendations, and cache cleanup deletes up to 20,000 files a minute (Free: 3,000).
+Override the check with `glyph remote limits --cloudflare-plan free|paid` (back with `auto`)
+or in the app under Server, Limits. The check needs saved limits; until then the Worker uses
+the Free budget. The native server has no such limits and always uses the larger budget.
+
 ### YouTube companion for the Worker
 
 1. On a host with process support, install `glyph-server`, current yt-dlp and a

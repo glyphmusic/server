@@ -92,6 +92,9 @@ pub enum RemoteCmd {
         /// Days companion audio stays in R2 (Worker)
         #[arg(long)]
         audio_days: Option<u32>,
+        /// Cloudflare plan: auto (daily self check), free or paid (Worker)
+        #[arg(long, value_parser = ["auto", "free", "paid"])]
+        cloudflare_plan: Option<String>,
         /// Total R2 storage ceiling in GB (Worker)
         #[arg(long = "r2-max-gb", visible_alias = "audio-max-gb")]
         audio_max_gb: Option<u32>,
@@ -261,7 +264,7 @@ pub enum AccountsCmd {
         #[arg(long)]
         banner: bool,
     },
-    /// Set the badges shown on an account's profile (team, plugin, supporter, bugcatcher; none = remove all)
+    /// Set the badges shown on an account's profile (team, plugin, supporter, bugcatcher or any id from the badge list; none = remove all)
     Badges {
         #[arg(value_parser = parse_handle)]
         handle: String,
@@ -765,7 +768,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             }
             Ok(())
         }
-        RemoteCmd::Limits { require_account, rate, youtube_budget, youtube_per_day, youtube_require_account, import_pages, playlist_max_tracks, audio_days, audio_max_gb, d1_max_mb, account_max_mb, max_accounts, min_app_version, stable_version, latest_version } => {
+        RemoteCmd::Limits { require_account, rate, youtube_budget, youtube_per_day, youtube_require_account, import_pages, playlist_max_tracks, audio_days, cloudflare_plan, audio_max_gb, d1_max_mb, account_max_mb, max_accounts, min_app_version, stable_version, latest_version } => {
             let c = Client::connect(a.server).await?;
             let old: Limits = c.get("limits").await?;
             let mut l = old.clone();
@@ -777,6 +780,9 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             if let Some(v) = import_pages { l.import_max_pages = v; }
             if let Some(v) = playlist_max_tracks { l.playlist_max_tracks = v; }
             if let Some(v) = audio_days { l.audio_cache_days = v; }
+            if let Some(v) = cloudflare_plan {
+                l.cloudflare_plan = serde_json::from_value(serde_json::Value::String(v)).unwrap_or_default();
+            }
             if let Some(v) = audio_max_gb { l.audio_cache_max_gb = v; }
             if let Some(v) = d1_max_mb { l.d1_max_mb = v; }
             if let Some(v) = account_max_mb { l.account_max_mb = v; }
@@ -897,7 +903,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                         return Ok(());
                     }
                     if !confirm(o, &what, "")? { return Ok(()); }
-                    let acc: AdminAccount = c.post(&format!("accounts/{handle}/badges"), &AccountBadgesRequest { badges }).await?;
+                    let acc: AdminAccount = c.post(&format!("accounts/{handle}/badges"), &AccountBadgesRequest { badges, all: true }).await?;
                     emit(o, &acc, || print_account(&acc, None));
                 }
             }
@@ -1184,6 +1190,12 @@ fn print_limits(l: &Limits) {
     println!("R2 working target (GB)         {:.3}", f64::from(l.audio_cache_max_gb) - 0.5);
     println!("D1 database ceiling (MB)       {}", l.d1_max_mb);
     println!("D1 working target (MB)         {}", l.d1_max_mb - 50.min(l.d1_max_mb/10));
+    if let Some(cf) = &l.cloudflare {
+        use glyph_server_core::config::CloudflarePlan as P;
+        let found = match cf.detected { Some(P::Paid) => "Paid", Some(P::Free) => "Free", _ => "not checked yet" };
+        let set = match l.cloudflare_plan { P::Auto => format!("auto (found: {found})"), P::Free => "free".into(), P::Paid => "paid".into() };
+        println!("Cloudflare plan                 {set}");
+    }
 }
 
 fn print_bans(bans: &[Ban]) {

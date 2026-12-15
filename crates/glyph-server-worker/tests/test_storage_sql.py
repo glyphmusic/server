@@ -41,16 +41,23 @@ class Storage(unittest.TestCase):
         self.add("users/private/avatar", 400_000_000)
         self.add("audio/hot", 100_000_000, 100)
         self.add("covers/cold", 100_000_000, 1)
-        row = self.db.execute(sql("audio_cache.rs", "CLAIM"), (0,500_000_000)).fetchone()
-        self.assertEqual(row[0], "covers/cold")
+        rows = self.db.execute(sql("audio_cache.rs", "CLAIM"), (0,500_000_000,0,1000)).fetchall()
+        # The batch stops once the bytes left fit the budget.
+        self.assertEqual([r[0] for r in rows], ["covers/cold"])
         # Claiming/deletion failure never releases charged storage.
         self.assertEqual(self.db.execute("SELECT SUM(size) FROM audio_cache").fetchone()[0], 600_000_000)
         self.db.execute("DELETE FROM audio_cache WHERE key NOT GLOB 'users/*'")
-        self.assertIsNone(self.db.execute(sql("audio_cache.rs", "CLAIM"), (999999,1)).fetchone())
+        self.assertIsNone(self.db.execute(sql("audio_cache.rs", "CLAIM"), (999999,1,999999,1000)).fetchone())
     def test_expiry_before_popularity_and_lru_tiebreak(self):
         self.add("audio/expired", 10, 10000, 1)
         self.add("audio/cold", 10, 0, 1000)
-        self.assertEqual(self.db.execute(sql("audio_cache.rs", "CLAIM"), (100,0)).fetchone()[0], "audio/expired")
+        self.assertEqual(self.db.execute(sql("audio_cache.rs", "CLAIM"), (100,0,0,1)).fetchone()[0], "audio/expired")
+    def test_batch_takes_every_expired_and_unplayed_song(self):
+        for i in range(5): self.add(f"audio/unplayed{i}", 10, 0, 500)
+        self.add("audio/played", 10, 3, 500)
+        self.add("covers/new", 10, 0, 500)
+        rows = self.db.execute(sql("audio_cache.rs", "CLAIM"), (100,10_000,600,1000)).fetchall()
+        self.assertEqual(sorted(r[0] for r in rows), [f"audio/unplayed{i}" for i in range(5)])
     def test_inventory_accounts_for_unknown_and_protected_files(self):
         self.add("audio/old", 100, 42)
         payload = json.dumps([{"key":"audio/old","size":150,"created":1000},{"key":"users/image","size":200,"created":1000}])

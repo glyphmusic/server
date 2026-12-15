@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use glyph_server_core::accounts::store::{
-    AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, FollowActivity, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_profiles, rank_public, Share, StoreError,
+    AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, FollowActivity, FollowRequest, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_profiles, rank_public, Share, StoreError,
     StoreResult, TasteMatch, User, UserSummary, Voter,
 };
 use glyph_server_core::accounts::Entropy;
@@ -416,6 +416,7 @@ impl AccountStore for D1Store {
             by_id("DELETE FROM playlist_saves WHERE source GLOB 'glyph:' || ?1 || ':*'")?,
             by_id("DELETE FROM public_playlists WHERE owner_id = ?1")?,
             by_id("DELETE FROM user_follows WHERE follower_id = ?1 OR followee_id = ?1")?,
+            by_id("DELETE FROM user_follow_requests WHERE requester_id = ?1 OR target_id = ?1")?,
             by_voter("DELETE FROM artist_follows WHERE voter_hash = ?1")?,
             by_voter("DELETE FROM playlist_check_votes WHERE voter_hash = ?1")?,
             by_voter("DELETE FROM community_likes WHERE voter_hash = ?1")?,
@@ -887,13 +888,15 @@ impl AccountStore for D1Store {
             setup_done: u8,
             taste_match: TasteMatch,
             #[serde(default)]
+            follow_requests: u8,
+            #[serde(default)]
             artists: Option<String>,
             #[serde(default)]
             sections: Option<String>,
             updated_at: u64,
         }
         let r = self
-            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match, display_name, setup_done FROM profiles WHERE user_id = ?1", &[s(user_id)])
+            .first::<Row>("SELECT public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match, display_name, setup_done, follow_requests FROM profiles WHERE user_id = ?1", &[s(user_id)])
             .await?;
         Ok(r.map(|r| Profile {
             public: r.public != 0,
@@ -912,6 +915,7 @@ impl AccountStore for D1Store {
             display_name: r.display_name,
             setup_done: r.setup_done != 0,
             taste_match: r.taste_match,
+            follow_requests: r.follow_requests != 0,
             artists: r.artists,
             sections: r.sections.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default(),
             updated_at: r.updated_at,
@@ -930,11 +934,11 @@ impl AccountStore for D1Store {
         let links = serde_json::to_string(&p.links).unwrap_or_else(|_| "[]".into());
         let sections = serde_json::to_string(&p.sections).unwrap_or_else(|_| "[]".into());
         self.run(
-            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match, display_name, setup_done)
+            "INSERT OR REPLACE INTO profiles (user_id, public, show_recent, playlists, avatar, banner, recent, show_top, top, badges, links, color, show_now, show_artists, artists, sections, updated_at, taste_match, display_name, setup_done, follow_requests)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                    COALESCE(?18, (SELECT taste_match FROM profiles WHERE user_id = ?1), 'mutual'), ?19, ?20
+                    COALESCE(?18, (SELECT taste_match FROM profiles WHERE user_id = ?1), 'mutual'), ?19, ?20, ?21
              WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.show_now as u64), n(p.show_artists as u64), opt(&p.artists), s(&sections), n(p.updated_at), audience, opt(&p.display_name), n(p.setup_done as u64)],
+            &[s(user_id), n(p.public as u64), n(p.show_recent as u64), s(&playlists), opt(&p.avatar), opt(&p.banner), opt(&p.recent), n(p.show_top as u64), opt(&p.top), s(&badges), s(&links), opt(&p.color), n(p.show_now as u64), n(p.show_artists as u64), opt(&p.artists), s(&sections), n(p.updated_at), audience, opt(&p.display_name), n(p.setup_done as u64), n(p.follow_requests as u64)],
         )
         .await
         .map(|_| ())
@@ -1327,6 +1331,8 @@ impl AccountStore for D1Store {
                 self.stmt("INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id) VALUES (?1, ?2)", &args)?,
                 self.stmt("DELETE FROM user_follows WHERE (follower_id = ?1 AND followee_id = ?2)
                     OR (follower_id = ?2 AND followee_id = ?1)", &args)?,
+                self.stmt("DELETE FROM user_follow_requests WHERE (requester_id = ?1 AND target_id = ?2)
+                    OR (requester_id = ?2 AND target_id = ?1)", &args)?,
                 self.stmt("DELETE FROM playlist_invites WHERE (owner_id = ?1 AND invitee_id = ?2)
                     OR (owner_id = ?2 AND invitee_id = ?1)", &args)?,
             ]).await?;
@@ -1384,6 +1390,68 @@ impl AccountStore for D1Store {
             )
             .await?;
         Ok(r.map_or((0, 0, false, false), |r| (r.followers, r.following, r.follows > 0, r.follows_back > 0)))
+    }
+
+    async fn set_follow_request(&self, requester: &str, target: &str, on: bool, now: u64) -> StoreResult<()> {
+        if on {
+            self.run(
+                "INSERT OR IGNORE INTO user_follow_requests (requester_id, target_id, created_at)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)
+                 AND EXISTS (SELECT 1 FROM users WHERE id = ?2)
+                 AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = ?2)",
+                &[s(requester), s(target), n(now)],
+            )
+            .await?;
+        } else {
+            self.run("DELETE FROM user_follow_requests WHERE requester_id = ?1 AND target_id = ?2", &[s(requester), s(target)]).await?;
+        }
+        Ok(())
+    }
+
+    async fn follow_requested(&self, requester: &str, target: &str) -> StoreResult<bool> {
+        #[derive(Deserialize)]
+        struct Hit { present: u8 }
+        let row = self.first::<Hit>("SELECT EXISTS (SELECT 1 FROM user_follow_requests WHERE requester_id = ?1 AND target_id = ?2) AS present",
+            &[s(requester), s(target)]).await?;
+        Ok(row.is_some_and(|r| r.present != 0))
+    }
+
+    async fn follow_requests(&self, user_id: &str, incoming: bool) -> StoreResult<Vec<FollowRequest>> {
+        let (me, other) = if incoming { ("target_id", "requester_id") } else { ("requester_id", "target_id") };
+        self.all(
+            &format!("SELECT u.handle, p.avatar, r.created_at AS at
+             FROM user_follow_requests r JOIN users u ON u.id = r.{other}
+             LEFT JOIN profiles p ON p.user_id = u.id
+             WHERE r.{me} = ?1 ORDER BY r.created_at DESC, u.handle LIMIT 200"),
+            &[s(user_id)],
+        ).await
+    }
+
+    async fn accept_follow_requests(&self, target: &str, requester: Option<&str>, now: u64) -> StoreResult<()> {
+        let args = [s(target), s(requester.unwrap_or("")), n(now)];
+        self.batch(vec![
+            self.stmt("INSERT OR IGNORE INTO user_follows (follower_id, followee_id, created_at)
+                SELECT requester_id, target_id, ?3 FROM user_follow_requests
+                WHERE target_id = ?1 AND (?2 = '' OR requester_id = ?2)", &args)?,
+            self.stmt("DELETE FROM user_follow_requests WHERE target_id = ?1 AND (?2 = '' OR requester_id = ?2)", &args)?,
+        ]).await?;
+        Ok(())
+    }
+
+    async fn mutual_friends(&self, viewer: &str, user_id: &str) -> StoreResult<Vec<ProfileHit>> {
+        self.all(
+            "SELECT u.handle, p.avatar
+             FROM user_follows a
+             JOIN user_follows a2 ON a2.follower_id = a.followee_id AND a2.followee_id = ?1
+             JOIN user_follows b ON b.follower_id = ?2 AND b.followee_id = a.followee_id
+             JOIN user_follows b2 ON b2.follower_id = a.followee_id AND b2.followee_id = ?2
+             JOIN users u ON u.id = a.followee_id
+             LEFT JOIN profiles p ON p.user_id = u.id
+             WHERE a.follower_id = ?1 AND u.id <> ?2
+               AND NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?1 AND other = u.id)
+             ORDER BY u.handle LIMIT 100",
+            &[s(viewer), s(user_id)],
+        ).await
     }
 
     async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {

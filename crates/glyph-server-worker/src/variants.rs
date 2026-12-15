@@ -78,7 +78,7 @@ pub async fn store(db:&D1Database,bucket:&Bucket,id:&str,quality:AudioVariant,by
     let Some(manifest)=Manifest::build(id,quality,&bytes) else{return Ok(())};
     let target = super::audio_cache::target(cap).saturating_sub(manifest.total);
     if cur_usage.is_none_or(|u| u > target) {
-        super::audio_cache::trim(db,bucket,days,target).await?;
+        super::audio_cache::trim(db,bucket,days,target,super::audio_cache::STORE_BATCHES).await?;
     }
     let mut entropy=[0u8;16];getrandom::getrandom(&mut entropy).map_err(|_|worker::Error::RustError("audio entropy unavailable".into()))?;
     let token:String=entropy.iter().map(|b|format!("{b:02x}")).collect();

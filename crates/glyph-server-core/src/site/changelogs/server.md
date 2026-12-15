@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.6 - 2026-12-15
+
+- Follow requests: with the new `follow_requests` profile setting on, `PUT /v1/profiles/{handle}/follow` only asks (`requested: true`) until the owner answers with `PUT|DELETE /v1/profile/requests/{handle}`. `GET /v1/profile/requests` lists `incoming` and `sent` requests; turning the setting off accepts everyone still waiting. Profiles now also send `requested`, `follow_requests`, `mutual_friends` (up to three people who are friends with both) and `mutual_count`. Needs D1 migration `0036_follow_requests.sql`.
+- The `early` badge now only goes to accounts made before 16 December 2026 (before: 1 July 2027).
+- Profile badges come from a list the server keeps. Admins add badges with their own picture and an optional avatar frame (`/admin/v1/badges`), so they show in the app without an update. Profiles send `badge_info` next to `badges`; `badges` keeps the old ids and order, so older apps keep working and skip unknown ones. `GET /v1/badges` lists them, `GET /v1/badges/{sha256}` serves the pictures. Older admin apps that set an account's badges no longer remove badges they do not know.
+- Cache cleanup on Cloudflare deletes up to 1000 songs at once instead of one by one, so a large pile of old songs is gone within minutes instead of hours.
+- The Worker now finds out once a day whether it runs on the Cloudflare Free or Workers Paid plan. On Paid, artist pages index more albums, searches check more ratings, recommendations look up more artists live and cache cleanup removes up to 20,000 files a minute. Override it with `remote limits --cloudflare-plan auto|free|paid` or in the app's server limits; `/admin/v1/limits` reports the plan as `cloudflare_plan` and the check's result as `cloudflare`.
+
 ## 0.17.5 - 2026-12-15
 
 - Admins can grant or remove the Bugcatcher profile badge in the dashboard or with the remote CLI.

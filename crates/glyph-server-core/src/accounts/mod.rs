@@ -6,6 +6,7 @@
 //! behind [`Entropy`] (this crate has no RNG of its own). Hosts enable accounts
 //! with [`crate::Server::with_accounts`]; without it every route here is a 404.
 
+pub mod badges;
 pub mod collab;
 pub mod favicon;
 pub mod jam;
@@ -111,6 +112,8 @@ pub fn max_body_bytes(path: &str) -> Option<usize> {
         Some(MAX_OWN_COVER)
     } else if path.starts_with("/v1/sync/backgrounds/") {
         Some(MAX_BACKGROUND)
+    } else if path.starts_with("/admin/v1/badges/") && (path.ends_with("/icon") || path.ends_with("/frame")) {
+        Some(badges::MAX_UPLOAD / 3 * 4 + 1024)
     } else if path == "/v1/profile/banner" {
         Some(profile::MAX_BANNER)
     } else {
@@ -881,21 +884,27 @@ impl Accounts {
         self.admin_account(handle, bans, now).await
     }
 
-    /// Replaces the badges an admin gave an account.
+    /// Replaces the badges an admin gave an account. With `all` false (older
+    /// admin apps and CLIs, which only know the built-in badges), badges from
+    /// the server's list that are not built in stay as they were.
     pub async fn admin_set_badges(
         &self,
+        svc: &Services,
         handle: &str,
         badges: &[String],
+        all: bool,
         bans: &crate::bans::BanList,
         now: u64,
     ) -> Result<crate::admin::types::AdminAccount, ApiErr> {
-        if let Some(b) = badges.iter().find(|b| !profile::GRANTED_BADGES.contains(&b.as_str())) {
-            return Err(ApiErr::bad_request(format!("unknown badge '{b}' (use {})", profile::GRANTED_BADGES.join(", "))));
+        let grantable = self.grantable_badges(svc).await;
+        if let Some(b) = badges.iter().find(|b| !grantable.contains(b)) {
+            return Err(ApiErr::bad_request(format!("unknown badge '{b}' (use {})", grantable.join(", "))));
         }
         let h = normalize_handle(handle).map_err(|_| ApiErr::not_found("no such account"))?;
         let u = self.store.user_by_handle(&h).await.map_err(store_err)?.ok_or_else(|| ApiErr::not_found("no such account"))?;
         let mut p = self.store.profile(&u.id).await.map_err(store_err)?.unwrap_or_default();
-        p.badges = profile::GRANTED_BADGES.iter().filter(|g| badges.iter().any(|b| b == *g)).map(|g| g.to_string()).collect();
+        let kept: Vec<String> = if all { vec![] } else { p.badges.iter().filter(|b| !badges::BUILTIN.contains(&b.as_str())).cloned().collect() };
+        p.badges = grantable.into_iter().filter(|g| badges.contains(g) || kept.contains(g)).collect();
         p.updated_at = now;
         self.store.put_profile(&u.id, &p).await.map_err(store_err)?;
         self.admin_account(handle, bans, now).await

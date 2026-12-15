@@ -16,7 +16,7 @@ impl std::fmt::Display for StoreError {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProfileHit {
     pub handle: String,
     pub avatar: Option<String>,
@@ -30,6 +30,14 @@ pub struct FollowActivity {
     pub avatar: Option<String>,
     pub at: u64,
     pub mutual_at: Option<u64>,
+}
+
+/// A follow request: who asked (incoming) or whom the user asked (sent).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FollowRequest {
+    pub handle: String,
+    pub avatar: Option<String>,
+    pub at: u64,
 }
 
 /// Internal projection only. Never serialize top snapshots or match summaries to clients.
@@ -316,6 +324,8 @@ pub struct Profile {
     /// The top artists are shown.
     pub show_artists: bool,
     pub taste_match: TasteMatch,
+    /// New followers must ask first and wait until the owner accepts.
+    pub follow_requests: bool,
     /// JSON array of the top artist names.
     pub artists: Option<String>,
     /// Section order the owner picked (`now`, `playlists`, `top`, `recent`, `artists`).
@@ -562,6 +572,26 @@ pub trait AccountStore: MaybeSendSync {
     async fn user_follow_stats(&self, _user_id: &str, _viewer: Option<&str>) -> StoreResult<(u64, u64, bool, bool)> {
         Ok((0, 0, false, false))
     }
+    /// `requester` asks to follow `target` (`on`) or takes the request back.
+    async fn set_follow_request(&self, _requester: &str, _target: &str, _on: bool, _now: u64) -> StoreResult<()> {
+        Ok(())
+    }
+    /// `requester` has an open request to follow `target`.
+    async fn follow_requested(&self, _requester: &str, _target: &str) -> StoreResult<bool> {
+        Ok(false)
+    }
+    /// Open requests to the user (`incoming`) or sent by the user, newest first.
+    async fn follow_requests(&self, _user_id: &str, _incoming: bool) -> StoreResult<Vec<FollowRequest>> {
+        Ok(Vec::new())
+    }
+    /// Turns `requester`'s open request (or all requests when `None`) into follows of `target`.
+    async fn accept_follow_requests(&self, _target: &str, _requester: Option<&str>, _now: u64) -> StoreResult<()> {
+        Ok(())
+    }
+    /// People who are friends (follow each other) with both `viewer` and `user_id`, by handle.
+    async fn mutual_friends(&self, _viewer: &str, _user_id: &str) -> StoreResult<Vec<ProfileHit>> {
+        Ok(Vec::new())
+    }
 
     // ---- Shared unavailable-track registry (visible to all clients).
 
@@ -690,6 +720,8 @@ struct Mem {
     user_blocks: std::collections::BTreeSet<(String, String)>,
     /// (follower, followee) -> since.
     user_follows: BTreeMap<(String, String), u64>,
+    /// (requester, target) -> asked at.
+    follow_requests: BTreeMap<(String, String), u64>,
     unavailable_tracks: BTreeMap<String, (Option<String>, u64)>,
     community_tracks: BTreeMap<String, (String, u64)>,
     check_votes: BTreeMap<(String, String), (i8, u64)>,
@@ -885,6 +917,7 @@ impl AccountStore for MemStore {
         m.public_playlists.retain(|(o, _), _| o != user_id);
         m.user_blocks.retain(|(a, b)| a != user_id && b != user_id);
         m.user_follows.retain(|(a, b), _| a != user_id && b != user_id);
+        m.follow_requests.retain(|(a, b), _| a != user_id && b != user_id);
         let voter = crate::artist::account_voter_hash(user_id);
         m.artist_follows.retain(|(_, v), _| v != &voter);
         m.check_votes.retain(|(_, v), _| v != &voter);
@@ -1374,6 +1407,8 @@ impl AccountStore for MemStore {
         if on {
             m.user_follows.remove(&pair);
             m.user_follows.remove(&(other.into(), me.into()));
+            m.follow_requests.remove(&pair);
+            m.follow_requests.remove(&(other.into(), me.into()));
             m.invites.retain(|_, i| !((i.owner_id == me && i.invitee_id.as_deref() == Some(other))
                 || (i.owner_id == other && i.invitee_id.as_deref() == Some(me))));
             m.user_blocks.insert(pair);
@@ -1415,6 +1450,55 @@ impl AccountStore for MemStore {
         let follows = viewer.is_some_and(|v| m.user_follows.contains_key(&(v.to_string(), user_id.to_string())));
         let follows_back = viewer.is_some_and(|v| m.user_follows.contains_key(&(user_id.into(), v.into())));
         Ok((followers, following, follows, follows_back))
+    }
+
+    async fn set_follow_request(&self, requester: &str, target: &str, on: bool, now: u64) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        let k = (requester.to_string(), target.to_string());
+        if on && m.users.contains_key(requester) && m.users.contains_key(target) && !m.blocked(requester, target) {
+            m.follow_requests.entry(k).or_insert(now);
+        } else {
+            m.follow_requests.remove(&k);
+        }
+        Ok(())
+    }
+
+    async fn follow_requested(&self, requester: &str, target: &str) -> StoreResult<bool> {
+        Ok(self.m.lock().unwrap().follow_requests.contains_key(&(requester.to_string(), target.to_string())))
+    }
+
+    async fn follow_requests(&self, user_id: &str, incoming: bool) -> StoreResult<Vec<FollowRequest>> {
+        let m = self.m.lock().unwrap();
+        let mut rows: Vec<_> = m.follow_requests.iter().filter_map(|((from, to), &at)| {
+            let other = if incoming { (to == user_id).then_some(from) } else { (from == user_id).then_some(to) }?;
+            let u = m.users.get(other)?;
+            Some(FollowRequest { handle: u.handle.clone(), avatar: m.profiles.get(other).and_then(|p| p.avatar.clone()), at })
+        }).collect();
+        rows.sort_by(|a, b| b.at.cmp(&a.at).then(a.handle.cmp(&b.handle)));
+        rows.truncate(200);
+        Ok(rows)
+    }
+
+    async fn accept_follow_requests(&self, target: &str, requester: Option<&str>, now: u64) -> StoreResult<()> {
+        let mut m = self.m.lock().unwrap();
+        let keys: Vec<_> = m.follow_requests.keys().filter(|(a, b)| b == target && requester.is_none_or(|r| r == a)).cloned().collect();
+        for k in keys {
+            m.follow_requests.remove(&k);
+            m.user_follows.entry(k).or_insert(now);
+        }
+        Ok(())
+    }
+
+    async fn mutual_friends(&self, viewer: &str, user_id: &str) -> StoreResult<Vec<ProfileHit>> {
+        let m = self.m.lock().unwrap();
+        let friends = |a: &str, b: &str| m.user_follows.contains_key(&(a.into(), b.into())) && m.user_follows.contains_key(&(b.into(), a.into()));
+        let mut rows: Vec<_> = m.users.values()
+            .filter(|u| u.id != viewer && u.id != user_id && !m.blocked(viewer, &u.id) && friends(viewer, &u.id) && friends(user_id, &u.id))
+            .map(|u| ProfileHit { handle: u.handle.clone(), avatar: m.profiles.get(&u.id).and_then(|p| p.avatar.clone()) })
+            .collect();
+        rows.sort_by(|a, b| a.handle.cmp(&b.handle));
+        rows.truncate(100);
+        Ok(rows)
     }
 
     async fn artist_follow_count(&self, artist_key: &str) -> StoreResult<u64> {
