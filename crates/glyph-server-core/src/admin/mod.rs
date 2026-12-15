@@ -70,6 +70,10 @@ enum R {
     AppReleases,
     SupportersGet,
     SupportersGoalPut,
+    BadgesList,
+    BadgePut,
+    BadgeDelete,
+    BadgeImagePut,
 }
 
 impl R {
@@ -138,6 +142,10 @@ fn route(sub: &str, m: Method) -> Result<R, ApiErr> {
         "app-releases" => (R::AppReleases, Get),
         "supporters" => (R::SupportersGet, Get),
         "supporters/goal" => (R::SupportersGoalPut, Put),
+        "badges" => (R::BadgesList, Get),
+        s if s.strip_prefix("badges/").is_some_and(|r| r.ends_with("/icon") || r.ends_with("/frame")) => (R::BadgeImagePut, Put),
+        s if s.strip_prefix("badges/").is_some_and(|r| r.ends_with("/delete")) => (R::BadgeDelete, Post),
+        s if s.strip_prefix("badges/").is_some_and(|r| !r.is_empty() && !r.contains('/')) => (R::BadgePut, Put),
         "accounts" => (R::AccountsList, Get),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/profile/reset")) => (R::AccountProfileReset, Post),
         s if s.strip_prefix("accounts/").is_some_and(|h| h.ends_with("/badges")) => (R::AccountBadges, Post),
@@ -192,6 +200,8 @@ fn limits_of(svc: &Services) -> Limits {
         min_app_version: svc.config.min_app_version.clone(),
         stable_app_version: svc.config.stable_app_version.clone(),
         latest_app_version: svc.config.latest_app_version.clone(),
+        cloudflare_plan: svc.config.cloudflare_plan,
+        cloudflare: svc.config.cloudflare.clone(),
     }
 }
 
@@ -393,6 +403,8 @@ impl Server {
             R::LimitsGet => Ok(Response::json(200, &limits_of(svc))),
             R::LimitsPut => {
                 let mut l: Limits = parse_body(&req)?;
+                // Read-only: only the Worker's own plan check writes this.
+                l.cloudflare = svc.config.cloudflare.clone();
                 // Older admin clients must not silently reopen a protected API.
                 let body: serde_json::Value = parse_body(&req)?;
                 if body.get("require_account").is_none() { l.require_account = svc.config.require_account; }
@@ -481,6 +493,7 @@ impl Server {
                     c.min_app_version = l.min_app_version.clone();
                     c.stable_app_version = l.stable_app_version.clone();
                     c.latest_app_version = l.latest_app_version.clone();
+                    c.cloudflare_plan = l.cloudflare_plan;
                 });
                 Ok(Response::json(200, &l))
             }
@@ -519,7 +532,7 @@ impl Server {
                     }
                     R::AccountBadges => {
                         let b: AccountBadgesRequest = parse_body(&req)?;
-                        Ok(Response::json(200, &acc.admin_set_badges(target, &b.badges, &svc.config.bans, now).await?))
+                        Ok(Response::json(200, &acc.admin_set_badges(svc, target, &b.badges, b.all, &svc.config.bans, now).await?))
                     }
                     R::AccountCompanion => {
                         let b: AccountCompanionRequest = parse_body(&req)?;
@@ -574,6 +587,33 @@ impl Server {
                     None => AdminJamsResponse::default(),
                 };
                 Ok(Response::json(200, &res))
+            }
+            R::BadgesList | R::BadgePut | R::BadgeDelete | R::BadgeImagePut => {
+                let acc = self.accounts.as_ref().ok_or_else(|| ApiErr::new(501, "not_supported", "accounts are not enabled on this server"))?;
+                let rest = sub.strip_prefix("badges/").unwrap_or("");
+                let (id, frame) = match rest.rsplit_once('/') {
+                    Some((id, kind)) => (id, kind == "frame"),
+                    None => (rest, false),
+                };
+                let list = match route {
+                    R::BadgesList => acc.admin_badges(svc).await,
+                    R::BadgePut => acc.admin_put_badge(svc, id, &parse_body(&req)?).await?,
+                    R::BadgeDelete => acc.admin_delete_badge(svc, id).await?,
+                    _ => {
+                        // `{"image": "<base64>"}` sets the picture, `{"image": null}` removes it.
+                        #[derive(serde::Deserialize)]
+                        struct Img {
+                            image: Option<String>,
+                        }
+                        let b: Img = serde_json::from_slice(&req.body).map_err(|_| ApiErr::bad_request("body: {\"image\": base64 or null}"))?;
+                        let raw = match b.image.as_deref() {
+                            Some(s) => Some(crate::accounts::badges::decode_image(s)?),
+                            None => None,
+                        };
+                        acc.admin_badge_image(svc, id, frame, raw.as_deref()).await?
+                    }
+                };
+                Ok(Response::json(200, &list))
             }
             R::SupportersGet => {
                 let Some(a) = &self.accounts else {

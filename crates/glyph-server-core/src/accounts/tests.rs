@@ -1077,6 +1077,43 @@ fn share_links_need_an_account_and_die_with_it() {
 }
 
 #[test]
+fn follow_requests_wait_for_the_owner_and_mutual_friends_show() {
+    use serde_json::{json, Value::Null};
+    let t = setup();
+    let users: Vec<_> = ["alice", "bobby", "carla"].iter().map(|h| sign_up(&t, h).0.access_token).collect();
+    let as_ = |i: usize, m, path: &str, body| call(&t, m, path, body, Some(&users[i]));
+    for i in 0..3 {
+        assert_eq!(as_(i, Method::Patch, "/v1/profile", json!({"public":true})).0, 200);
+    }
+    assert_eq!(as_(0, Method::Patch, "/v1/profile", json!({"follow_requests":true})).1["follow_requests"], true);
+    // Bob only asks; nothing changes until Alice answers.
+    let r = as_(1, Method::Put, "/v1/profiles/alice/follow", Null).1;
+    assert_eq!((r["follows"].clone(), r["requested"].clone(), r["followers"].clone()), (json!(false), json!(true), json!(0)));
+    assert_eq!(as_(1, Method::Get, "/v1/profile/requests", Null).1["sent"][0]["handle"], "alice");
+    assert_eq!(as_(0, Method::Get, "/v1/profile/requests", Null).1["incoming"][0]["handle"], "bobby");
+    // Taking it back, then declining, leaves no request.
+    assert_eq!(as_(1, Method::Delete, "/v1/profiles/alice/follow", Null).1["requested"], false);
+    as_(1, Method::Put, "/v1/profiles/alice/follow", Null);
+    assert_eq!(as_(0, Method::Delete, "/v1/profile/requests/bobby", Null).0, 200);
+    assert_eq!(as_(0, Method::Delete, "/v1/profile/requests/bobby", Null).0, 404);
+    assert_eq!(as_(1, Method::Get, "/v1/profiles/alice", Null).1["requested"], false);
+    // Accepting makes it a follow.
+    as_(1, Method::Put, "/v1/profiles/alice/follow", Null);
+    assert_eq!(as_(0, Method::Put, "/v1/profile/requests/bobby", Null).0, 200);
+    assert_eq!(as_(1, Method::Get, "/v1/profiles/alice", Null).1["follows"], true);
+    // Turning requests off accepts the rest.
+    as_(2, Method::Put, "/v1/profiles/alice/follow", Null);
+    as_(0, Method::Patch, "/v1/profile", json!({"follow_requests":false}));
+    assert_eq!(as_(0, Method::Get, "/v1/profile/requests", Null).1["incoming"], json!([]));
+    // Alice is friends with both; Bob sees her as a mutual friend on Carla's profile.
+    as_(0, Method::Put, "/v1/profiles/bobby/follow", Null);
+    as_(0, Method::Put, "/v1/profiles/carla/follow", Null);
+    as_(2, Method::Put, "/v1/profiles/bobby/follow", Null);
+    let carla = as_(1, Method::Get, "/v1/profiles/carla", Null).1;
+    assert_eq!((carla["mutual_count"].clone(), carla["mutual_friends"][0]["handle"].clone()), (json!(1), json!("alice")));
+}
+
+#[test]
 fn profile_audience_and_blocks_follow_the_signed_in_viewer() {
     use serde_json::{json, Value::Null};
     let t = setup();

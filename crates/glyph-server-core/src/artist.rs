@@ -38,23 +38,8 @@ const INDEX_COOLDOWN_MS: u64 = 15_000;
 /// artists' badges (about 120 cache reads), instead of on every request.
 const HYDRATE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
 
-/// Per-request album tracklist indexing cap (Worker stays well inside 50 subrequests).
-#[cfg(target_arch = "wasm32")]
-const MAX_ALBUMS_PER_CALL: usize = 14;
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_ALBUMS_PER_CALL: usize = 50;
-
-/// Max album pages fetched per artist (100 releases/page).
-#[cfg(target_arch = "wasm32")]
-const MAX_ALBUM_PAGES: usize = 2;
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_ALBUM_PAGES: usize = 4;
-
-/// Max uncached artists resolved in a single `POST /v1/artists/meta` batch.
-#[cfg(target_arch = "wasm32")]
-const MAX_META_UNCACHED: usize = 10;
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_META_UNCACHED: usize = 25;
+// Per-request bounds (albums indexed, album pages, uncached meta) come from
+// `svc.config.budget()`: smaller on the Cloudflare Free plan.
 
 const MAX_META_BATCH: usize = 25;
 const VERIFY_TIMEOUT_MS: u64 = 3_500;
@@ -1048,7 +1033,7 @@ pub async fn lookup_with_follows(
                 Some(id) => futures::join!(
                     fetch_deezer_top(svc, id),
                     fetch_deezer_related(svc, id),
-                    fetch_deezer_albums(svc, id, MAX_ALBUM_PAGES),
+                    fetch_deezer_albums(svc, id, svc.config.budget().album_pages()),
                 ),
                 None => (Vec::new(), Vec::new(), Vec::new()),
             }
@@ -1060,7 +1045,7 @@ pub async fn lookup_with_follows(
     let known_release_ids: Vec<String> = releases.iter().map(|r| r.id.clone()).collect();
     let mut indexed_release_ids: Vec<String> = Vec::new();
     let catalog_complete = if !releases.is_empty() {
-        index_releases(svc, &mut releases, &mut indexed_release_ids, &mut top, MAX_ALBUMS_PER_CALL).await
+        index_releases(svc, &mut releases, &mut indexed_release_ids, &mut top, svc.config.budget().albums_per_call()).await
     } else {
         true
     };
@@ -1381,7 +1366,7 @@ async fn refresh_cached(
                 &mut cached.response.releases,
                 &mut cached.indexed_release_ids,
                 &mut cached.response.top,
-                MAX_ALBUMS_PER_CALL,
+                svc.config.budget().albums_per_call(),
             )
             .await;
             cached.last_index_ms = now;
@@ -1394,7 +1379,7 @@ async fn refresh_cached(
             &mut cached.response.releases,
             &mut cached.indexed_release_ids,
             &mut cached.response.top,
-            MAX_ALBUMS_PER_CALL,
+            svc.config.budget().albums_per_call(),
         )
         .await;
         cached.last_index_ms = now;
@@ -1578,7 +1563,7 @@ pub async fn batch_meta(svc: &Arc<Services>, req: ArtistsMetaRequest) -> Result<
             let photo_low = m.photo_low.or_else(|| photo.as_deref().map(glyph_protocol::images::low_quality_url));
             let photo_medium = m.photo_medium.or_else(|| photo.as_deref().map(glyph_protocol::images::medium_quality_url));
             out[i] = Some(ArtistMetaItem { name, photo, photo_low, photo_medium, verified: Some(m.verified) });
-        } else if todo.len() < MAX_META_UNCACHED {
+        } else if todo.len() < svc.config.budget().meta_uncached() {
             todo.push((i, name));
         } else {
             out[i] = Some(ArtistMetaItem { name, photo: None, photo_low: None, photo_medium: None, verified: None });

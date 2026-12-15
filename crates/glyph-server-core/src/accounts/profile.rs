@@ -18,14 +18,18 @@
 //!   kept only while `show_artists` is on.
 //! - `PUT|DELETE /v1/profiles/{handle}/block`: block or unblock an account.
 //! - `GET /v1/profiles/{handle}`: [`PublicProfile`].
-//! - `PUT|DELETE /v1/profiles/{handle}/follow`: follow a person or stop.
+//! - `PUT|DELETE /v1/profiles/{handle}/follow`: follow a person or stop. When the
+//!   person has `follow_requests` on, `PUT` only asks (`requested`); `DELETE` also
+//!   takes an open request back.
+//! - `GET /v1/profile/requests`: open follow requests, `{incoming, sent}`.
+//! - `PUT|DELETE /v1/profile/requests/{handle}`: accept or decline one request.
 //! - `GET /v1/profiles/{handle}/playlists/{id}`: one shown playlist with its songs.
 //! - `GET /v1/profiles/{handle}/images/{sha256}`: picture, banner, a shown
 //!   playlist's cover or the cover of a shared playlist (see `collab`).
 
 mod discovery;
 
-use super::store::{Profile, ProfileLink, TasteMatch, User};
+use super::store::{Profile, ProfileHit, ProfileLink, TasteMatch, User};
 use super::{hex, image, is_sha256_hex, json_body, method, store_err, to_webp, Accounts};
 use crate::error::ApiErr;
 use crate::server::{Request, Response};
@@ -66,10 +70,7 @@ pub fn clean_sections(order: &[String]) -> Vec<String> {
     out
 }
 
-/// Badges an admin can give.
-pub const GRANTED_BADGES: [&str; 4] = ["team", "plugin", "supporter", "bugcatcher"];
-/// Accounts made before this (2027-07-01 UTC) get the `early` badge.
-pub const EARLY_BEFORE: u64 = 1_814_486_400_000;
+pub use super::badges::{badges_of, EARLY_BEFORE};
 
 /// The owner's view (`GET|PATCH /v1/profile`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +90,9 @@ pub struct ProfileSettings {
     #[serde(default)]
     pub show_artists: bool,
     pub taste_match: TasteMatch,
+    /// New followers must ask first.
+    #[serde(default)]
+    pub follow_requests: bool,
     pub blocked: Vec<String>,
     /// Order of the sections on the profile.
     #[serde(default)]
@@ -123,6 +127,8 @@ pub struct ProfilePatch {
     pub show_now: Option<bool>,
     pub show_artists: Option<bool>,
     pub taste_match: Option<TasteMatch>,
+    /// Turning it off accepts every open request.
+    pub follow_requests: Option<bool>,
     pub sections: Option<Vec<String>>,
     pub playlists: Option<Vec<String>>,
     /// Replaces all links (empty values are dropped).
@@ -276,9 +282,15 @@ pub struct PublicProfile {
     /// The song playing now (`{"track": {...}, "at": ms}`), if shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<serde_json::Value>,
-    /// `team`, `plugin`, `supporter`, `bugcatcher`, `early`, in this order.
+    /// Badge ids in list order: built-in ones (`team`, `plugin`, `supporter`,
+    /// `bugcatcher`, `early`) keep this order for older apps, which skip ids
+    /// they do not know.
     #[serde(default)]
     pub badges: Vec<String>,
+    /// The same badges with names, picture and avatar frame from the server's
+    /// list (see `accounts::badges`), for apps that draw them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badge_info: Vec<super::badges::BadgeView>,
     #[serde(default)]
     pub followers: u64,
     #[serde(default)]
@@ -286,6 +298,18 @@ pub struct PublicProfile {
     /// The viewer follows this person.
     #[serde(default)]
     pub follows: bool,
+    /// The viewer asked to follow and waits for an answer.
+    #[serde(default)]
+    pub requested: bool,
+    /// New followers must ask first.
+    #[serde(default)]
+    pub follow_requests: bool,
+    /// The first few people who are friends with both the viewer and this person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutual_friends: Vec<ProfileHit>,
+    /// How many such people there are.
+    #[serde(default)]
+    pub mutual_count: u64,
     pub can_match: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_percent: Option<u8>,
@@ -306,20 +330,6 @@ pub struct PublicProfile {
     pub supporter_tier: Option<u8>,
 }
 
-/// Badges shown on a profile, in a fixed order.
-pub fn badges_of(user: &User, p: &Profile, admin: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    for b in GRANTED_BADGES {
-        if p.badges.iter().any(|x| x == b) || (b == "team" && admin) {
-            out.push(b.to_string());
-        }
-    }
-    if user.created_at > 0 && user.created_at < EARLY_BEFORE {
-        out.push("early".to_string());
-    }
-    out
-}
-
 fn can_match(p: &Profile, follows: bool, follows_back: bool) -> bool {
     p.public && p.show_top && match p.taste_match {
         TasteMatch::Everyone => true,
@@ -338,6 +348,7 @@ fn settings_of(p: &Profile, blocked: Vec<String>, collab: Vec<String>, supporter
         show_now: p.show_now,
         show_artists: p.show_artists,
         taste_match: p.taste_match,
+        follow_requests: p.follow_requests,
         blocked,
         sections: clean_sections(&p.sections),
         playlists: p.playlists.clone(),
@@ -422,11 +433,11 @@ impl Accounts {
                     None => format!("prof-img:{}", req.limit_ip().unwrap_or_else(|| "unknown".into())),
                 };
                 self.limit(svc, &limit_key, 240, 60).await?;
-                return self.view(viewer.as_ref(), rest, svc.rt.now_ms()).await;
+                return self.view(svc, viewer.as_ref(), rest, svc.rt.now_ms()).await;
             }
             let a = self.auth(svc, req).await?;
             self.limit(svc, &format!("prof-view:{}", a.user.id), 240, 60).await?;
-            return self.view(Some(&a.user), rest, svc.rt.now_ms()).await;
+            return self.view(svc, Some(&a.user), rest, svc.rt.now_ms()).await;
         }
         let a = self.auth(svc, req).await?;
         if path == "/v1/profile/activity" && m == Method::Get {
@@ -434,6 +445,33 @@ impl Accounts {
             let now = svc.rt.now_ms();
             let rows = self.store.follow_activity(&a.user.id).await.map_err(store_err)?;
             return Ok(Response::json(200, &serde_json::json!({ "owner": a.user.id, "now": now, "rows": rows })));
+        }
+        if path == "/v1/profile/requests" {
+            if m != Method::Get {
+                return Err(method());
+            }
+            self.limit(svc, &format!("prof-requests:{}", a.user.id), 90, 60).await?;
+            let incoming = self.store.follow_requests(&a.user.id, true).await.map_err(store_err)?;
+            let sent = self.store.follow_requests(&a.user.id, false).await.map_err(store_err)?;
+            return Ok(Response::json(200, &serde_json::json!({ "incoming": incoming, "sent": sent })));
+        }
+        if let Some(handle) = path.strip_prefix("/v1/profile/requests/") {
+            if !matches!(m, Method::Put | Method::Delete) {
+                return Err(method());
+            }
+            self.limit(svc, &format!("prof-follow:{}", a.user.id), 60, 60).await?;
+            let gone = || ApiErr::not_found("no such request");
+            let handle = super::normalize_handle(handle).map_err(|_| gone())?;
+            let other = self.store.user_by_handle(&handle).await.map_err(store_err)?.ok_or_else(gone)?;
+            if !self.store.follow_requested(&other.id, &a.user.id).await.map_err(store_err)? {
+                return Err(gone());
+            }
+            if m == Method::Put {
+                self.store.accept_follow_requests(&a.user.id, Some(&other.id), svc.rt.now_ms()).await.map_err(store_err)?;
+            } else {
+                self.store.set_follow_request(&other.id, &a.user.id, false, 0).await.map_err(store_err)?;
+            }
+            return Ok(Response::json(200, &serde_json::json!({})));
         }
         let now = svc.rt.now_ms();
         let mut p = self.profile_of(&a.user.id).await?;
@@ -526,6 +564,10 @@ impl Accounts {
                 if let Some(audience) = r.taste_match {
                     p.taste_match = audience;
                 }
+                let accept_all = r.follow_requests == Some(false) && p.follow_requests;
+                if let Some(v) = r.follow_requests {
+                    p.follow_requests = v;
+                }
                 if !p.public || p.taste_match == TasteMatch::Nobody {
                     let (tracks, summary) = profile_top(&p);
                     if summary.is_some() {
@@ -533,6 +575,9 @@ impl Accounts {
                     }
                 }
                 self.store.save_profile(&a.user.id, &p, r.taste_match).await.map_err(store_err)?;
+                if accept_all {
+                    self.store.accept_follow_requests(&a.user.id, None, now).await.map_err(store_err)?;
+                }
                 if rebuild {
                     self.public_rebuild(&a.user.id, &p).await?;
                 }
@@ -671,7 +716,15 @@ impl Accounts {
         if (on && !p.public) || self.store.blocked_pair(&me.id, &user.id).await.map_err(store_err)? {
             return Err(gone());
         }
-        self.store.set_user_follow(&me.id, &user.id, on, now).await.map_err(store_err)?;
+        let (_, _, already, _) = self.store.user_follow_stats(&user.id, Some(&me.id)).await.map_err(store_err)?;
+        if on && p.follow_requests && !already {
+            // Ask first: the follow starts once the owner accepts.
+            self.store.set_follow_request(&me.id, &user.id, true, now).await.map_err(store_err)?;
+        } else {
+            self.store.set_user_follow(&me.id, &user.id, on, now).await.map_err(store_err)?;
+            self.store.set_follow_request(&me.id, &user.id, false, now).await.map_err(store_err)?;
+        }
+        let requested = self.store.follow_requested(&me.id, &user.id).await.map_err(store_err)?;
         let (followers, following, follows, follows_back) = self.store.user_follow_stats(&user.id, Some(&me.id)).await.map_err(store_err)?;
         let allowed = can_match(&p, follows, follows_back);
         let percent = if allowed {
@@ -679,10 +732,10 @@ impl Accounts {
             self.match_percent(Some(me), &top, summary.as_ref()).await?
         } else { None };
         Ok(Response::json(200, &serde_json::json!({ "followers": followers, "following": following,
-            "follows": follows, "can_match": allowed, "match_percent": percent })))
+            "follows": follows, "requested": requested, "can_match": allowed, "match_percent": percent })))
     }
 
-    async fn view(&self, viewer: Option<&User>, rest: &str, now_ms: u64) -> Result<Response, ApiErr> {
+    async fn view(&self, svc: &Services, viewer: Option<&User>, rest: &str, now_ms: u64) -> Result<Response, ApiErr> {
         let mut parts = rest.splitn(3, '/');
         let raw = parts.next().unwrap_or_default();
         let gone = || ApiErr::not_found("no such profile");
@@ -731,10 +784,21 @@ impl Accounts {
                     false => None,
                 };
                 let admin = self.store.admins().await.map_err(store_err)?.contains(&user.id);
-                let badges = badges_of(&user, &p, admin);
+                let badge_list = self.badge_list(svc).await;
+                let badges = badges_of(&user, &p, admin, &badge_list);
+                let badge_info = self.badge_views(&badges, &badge_list);
                 let supporter_tier = self.supporter_tier(&user.id, &p, now_ms).await;
                 let (followers, following, follows, follows_back) = self.store.user_follow_stats(&user.id, viewer.map(|v| v.id.as_str())).await.map_err(store_err)?;
                 let allowed = !own && can_match(&p, follows, follows_back);
+                let (requested, mut mutual_friends) = match viewer.filter(|_| !own) {
+                    Some(v) => (
+                        self.store.follow_requested(&v.id, &user.id).await.map_err(store_err)?,
+                        if open { self.store.mutual_friends(&v.id, &user.id).await.map_err(store_err)? } else { vec![] },
+                    ),
+                    None => (false, vec![]),
+                };
+                let mutual_count = mutual_friends.len() as u64;
+                mutual_friends.truncate(3);
                 Ok(Response::json(
                     200,
                     &PublicProfile {
@@ -752,9 +816,14 @@ impl Accounts {
                         top,
                         now,
                         badges,
+                        badge_info,
                         followers,
                         following,
                         follows,
+                        requested,
+                        follow_requests: p.follow_requests,
+                        mutual_friends,
+                        mutual_count,
                         links: if open { p.links.clone() } else { vec![] },
                         color: p.color.clone(),
                         artists: match (&p.artists, open && p.show_artists) {

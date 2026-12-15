@@ -21,11 +21,6 @@ use glyph_protocol::{ExplicitRating, LyricsResponse, ProviderId, Track};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Uncached lookups per search (bounded for Cloudflare Workers subrequest limits).
-#[cfg(target_arch = "wasm32")]
-const MAX_LOOKUPS: usize = 10;
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_LOOKUPS: usize = 20;
 
 const PARALLEL: usize = 8;
 /// The search only ends after the lookups: all of them together.
@@ -515,8 +510,10 @@ pub async fn rate_unknown(svc: &Arc<Services>, tracks: &[Track]) -> Vec<Track> {
 
     // 2. Spend lookup budget on unrated tracks first, then cross-check unverified
     //    catalog-clean tracks (catches mislabeled explicit songs via iTunes/lyrics).
-    let mut todo: Vec<Track> = uncached_unknown.into_iter().take(MAX_LOOKUPS).cloned().collect();
-    let remaining = MAX_LOOKUPS.saturating_sub(todo.len());
+    // Uncached lookups per list: `svc.config.budget()` (smaller on Cloudflare Free).
+    let max_lookups = svc.config.budget().rating_lookups();
+    let mut todo: Vec<Track> = uncached_unknown.into_iter().take(max_lookups).cloned().collect();
+    let remaining = max_lookups.saturating_sub(todo.len());
     if remaining > 0 {
         todo.extend(uncached_clean.into_iter().take(remaining).cloned());
     }

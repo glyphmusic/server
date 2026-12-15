@@ -11,12 +11,28 @@ SELECT ?1,?2,?3,'pending',?4 FROM budget
 WHERE (SELECT ready FROM audio_cache_inventory WHERE id=1)=1
 AND COALESCE((SELECT SUM(size) FROM audio_cache),0)+?2 <= cap-MIN(500000000,cap/2)
 ON CONFLICT(key) DO NOTHING RETURNING key"#;
-pub const CLAIM: &str = r#"UPDATE audio_cache SET state='deleting'
-WHERE key=(SELECT key FROM audio_cache WHERE state='ready'
-AND (key GLOB 'audio/*' OR key GLOB 'covers/*') AND
-(created<=?1 OR (hits=0 AND created<=?3 AND key GLOB 'audio/*') OR (SELECT COALESCE(SUM(size),0) FROM audio_cache)>?2)
-ORDER BY (created<=?1 OR (hits=0 AND created<=?3 AND key GLOB 'audio/*')) DESC,hits,last_access,created,key LIMIT 1)
+/// Claims up to ?4 victims at once: every expired object, then the least used
+/// ones while the bytes left would still be over ?2. `freed` counts the bytes
+/// of the victims ordered before a row, so the batch stops at the budget.
+pub const CLAIM: &str = r#"WITH cand AS (
+ SELECT key,size,hits,last_access,created,
+ (created<=?1 OR (hits=0 AND created<=?3 AND key GLOB 'audio/*')) AS expired
+ FROM audio_cache WHERE state='ready' AND (key GLOB 'audio/*' OR key GLOB 'covers/*')
+), ranked AS (
+ SELECT key,expired,
+ SUM(size) OVER (ORDER BY expired DESC,hits,last_access,created,key ROWS UNBOUNDED PRECEDING)-size AS freed
+ FROM cand
+)
+UPDATE audio_cache SET state='deleting'
+WHERE key IN (SELECT key FROM ranked
+ WHERE expired OR freed<(SELECT COALESCE(SUM(size),0) FROM audio_cache)-?2
+ ORDER BY expired DESC,freed LIMIT ?4)
 AND state='ready' RETURNING key,generation"#;
+/// R2 deletes at most 1000 keys per call.
+const BATCH: u64 = 1000;
+/// Batches a write may evict to make room for itself (one batch frees far
+/// more than one file needs; scheduled maintenance does the rest).
+pub const STORE_BATCHES: u32 = 1;
 pub const OBSERVE: &str = r#"INSERT INTO audio_cache(key,size,created,state,generation,seen)
 SELECT json_extract(value,'$.key'),json_extract(value,'$.size'),json_extract(value,'$.created'),'ready',COALESCE(json_extract(value,'$.generation'),'inventory'),?2
 FROM json_each(?1) WHERE 1
@@ -31,7 +47,7 @@ fn now() -> u64 { worker::Date::now().as_millis() }
 /// leave the cache after this many days; played songs stay `audio_cache_days`.
 pub const UNPLAYED_DAYS: u64 = 2;
 pub fn target(cap: u64) -> u64 { cap.saturating_sub(500_000_000.min(cap/2)) }
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Entry { key: String, generation: String }
 #[derive(serde::Deserialize)]
 struct Inventory { cursor: Option<String>, ready: u32, scan_id: u64 }
@@ -70,23 +86,41 @@ pub async fn touch(db: &D1Database, key: &str) {
         .bind(&[n(now()),s(key)]) { let _ = stmt.run().await; }
 }
 
-/// Bounded eviction; maintenance resumes until no victim remains. Protected
-/// user uploads count toward the budget but can never be selected as victims.
-pub async fn trim(db: &D1Database, bucket: &Bucket, days: u32, max_bytes: u64) -> worker::Result<bool> {
+const MATCH: &str = "key IN (SELECT json_extract(value,'$.key') FROM json_each(?1) WHERE json_extract(value,'$.generation')=audio_cache.generation) AND state='deleting'";
+
+/// Earlier evictions that stopped halfway (a Worker crash or a manual purge)
+/// are finished first; otherwise their bytes would stay charged forever.
+const RECLAIM: &str = r#"SELECT key,generation FROM audio_cache
+WHERE state='deleting' AND (key GLOB 'audio/*' OR key GLOB 'covers/*')
+ORDER BY created LIMIT ?1"#;
+
+/// Bounded eviction in batches: each batch is one D1 claim, one R2 call for
+/// up to 1000 keys and one D1 delete. Maintenance resumes until no victim
+/// remains. Protected user uploads count toward the budget but are never victims.
+/// `batches` comes from the Cloudflare plan budget (more on Workers Paid).
+pub async fn trim(db: &D1Database, bucket: &Bucket, days: u32, max_bytes: u64, batches: u32) -> worker::Result<bool> {
     let cutoff = now().saturating_sub(u64::from(days)*86_400_000);
     let unplayed = now().saturating_sub(UNPLAYED_DAYS.min(u64::from(days))*86_400_000);
-    for _ in 0..10 {
-        let Some(old) = db.prepare(CLAIM).bind(&[n(cutoff), n(max_bytes), n(unplayed)])?.first::<Entry>(None).await? else { return Ok(true); };
-        if !(old.key.starts_with("audio/") || old.key.starts_with("covers/")) {
+    for _ in 0..batches.max(1) {
+        let old = db.prepare(RECLAIM).bind(&[n(BATCH)])?.all().await?.results::<Entry>()?;
+        let old = if old.is_empty() {
+            db.prepare(CLAIM).bind(&[n(cutoff), n(max_bytes), n(unplayed), n(BATCH)])?.all().await?.results::<Entry>()?
+        } else { old };
+        if old.is_empty() { return Ok(true); }
+        let claimed = serde_json::to_string(&old)?;
+        let release = || async {
+            db.prepare(format!("UPDATE audio_cache SET state='ready' WHERE {MATCH}")).bind(&[s(&claimed)])?.run().await
+        };
+        if old.iter().any(|e| !(e.key.starts_with("audio/") || e.key.starts_with("covers/"))) {
+            release().await?;
             return Err(worker::Error::RustError("invalid cache key".into()));
         }
-        if let Err(e) = bucket.delete(&old.key).await {
-            db.prepare("UPDATE audio_cache SET state='ready' WHERE key=?1 AND generation=?2 AND state='deleting'")
-                .bind(&[s(&old.key), s(&old.generation)])?.run().await?;
+        if let Err(e) = bucket.delete_multiple(old.iter().map(|e| e.key.as_str()).collect()).await {
+            release().await?;
             return Err(e);
         }
-        db.prepare("DELETE FROM audio_cache WHERE key=?1 AND generation=?2 AND state='deleting'")
-            .bind(&[s(&old.key), s(&old.generation)])?.run().await?;
+        db.prepare(format!("DELETE FROM audio_cache WHERE {MATCH}")).bind(&[s(&claimed)])?.run().await?;
+        if (old.len() as u64) < BATCH { return Ok(true); }
     }
     Ok(false)
 }
@@ -98,7 +132,7 @@ async fn store_inner(db: &D1Database, bucket: &Bucket, key: &str, bytes: Vec<u8>
     if !inventory(db, bucket).await? { return Ok(false); }
     let size = bytes.len() as u64;
     if size == 0 || size > 32*1024*1024 || size > target(cap) { return Ok(false); }
-    trim(db, bucket, days, target(cap).saturating_sub(size)).await?;
+    trim(db, bucket, days, target(cap).saturating_sub(size), STORE_BATCHES).await?;
     // Blob keys are immutable hashes/track IDs. Never race an existing writer.
     #[derive(serde::Deserialize)] struct Existing { state: String }
     if let Some(row) = db.prepare("SELECT state FROM audio_cache WHERE key=?1").bind(&[s(key)])?.first::<Existing>(None).await? {

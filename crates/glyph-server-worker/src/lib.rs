@@ -15,6 +15,7 @@ mod storage;
 mod history;
 mod variants;
 mod media;
+mod plan;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -283,7 +284,10 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
         config.min_app_version = l.min_app_version.clone();
         config.stable_app_version = l.stable_app_version.clone();
         config.latest_app_version = l.latest_app_version.clone();
+        config.cloudflare_plan = l.cloudflare_plan;
     }
+    // On Cloudflare: the plan check's result (none yet = Free budget).
+    config.cloudflare = Some(saved.as_ref().and_then(|l| l.cloudflare.clone()).unwrap_or_default());
     config.bans = bans;
     let commands: Arc<dyn glyph_server_core::CommandRunner> = match (secret(env, "YTDLP_SERVICE_URL"), CompanionCreds::from_env(env, Role::Service)) {
         // `remote companion off`: YouTube search is off, audio answers 403.
@@ -828,7 +832,8 @@ impl AdminHost for WorkerHost {
     async fn persist_limits(&self, l: &Limits) -> std::result::Result<(), HostError> {
         let db = self.db.as_ref().ok_or_else(|| HostError::Unsupported("needs the GLYPH_DB binding".into()))?;
         let value = serde_json::to_string(l).map_err(|_| HostError::Failed("could not encode limits".into()))?;
-        db.prepare("INSERT INTO server_settings (key, value) VALUES ('limits', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        // Keep the plan check's result: it is written only by `plan::check`.
+        db.prepare("INSERT INTO server_settings (key, value) VALUES ('limits', ?1) ON CONFLICT(key) DO UPDATE SET value = json_set(excluded.value,'$.cloudflare',json_extract(server_settings.value,'$.cloudflare'))")
             .bind(&[value.into()])
             .map_err(|_| HostError::Failed("could not save limits".into()))?
             .run()
@@ -844,7 +849,7 @@ impl AdminHost for WorkerHost {
             if !audio_cache::inventory(db, bucket).await.map_err(|_| HostError::Failed("limits saved; storage inventory pending".into()))? {
                 return Err(HostError::Failed("limits saved; storage inventory continues in scheduled maintenance".into()));
             }
-            audio_cache::trim(db, bucket, l.audio_cache_days, audio_cache::target(u64::from(l.audio_cache_max_gb)*1_000_000_000)).await
+            audio_cache::trim(db, bucket, l.audio_cache_days, audio_cache::target(u64::from(l.audio_cache_max_gb)*1_000_000_000), plan::budget(Some(l)).trim_batches()).await
                 .map_err(|_| HostError::Failed("limits saved; audio cleanup pending".into()))?;
         }
         Ok(())
@@ -884,10 +889,13 @@ async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::Sched
     if storage::maintain(&db).await.is_err() {
         worker::console_error!("D1 storage cleanup/measurement failed");
     }
+    // Daily Cloudflare plan check; that run does nothing else.
+    if plan::check(&db).await { return; }
     let Ok(bucket) = env.bucket("GLYPH_CACHE").or_else(|_| env.bucket("GLYPH_COVERS")) else { return; };
     let limits = saved_limits(&env).await;
     let days = limits.as_ref().map(|l| l.audio_cache_days).unwrap_or(15);
     let cap = u64::from(limits.as_ref().map(|l| l.audio_cache_max_gb).unwrap_or(10))*1_000_000_000;
+    let budget = plan::budget(limits.as_ref());
     // Start a fresh all-object recount once an hour. Minute ticks continue
     // interrupted pages/eviction without starting another full inventory.
     let now = worker::Date::now().as_millis();
@@ -896,10 +904,10 @@ async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::Sched
     let Ok(reset) = reset else { return; };
     if reset.run().await.is_err() { return; }
     // JSON batch accounting keeps each page to a handful of D1 queries.
-    for _ in 0..2 {
+    for _ in 0..budget.inventory_pages() {
         match audio_cache::inventory(&db, &bucket).await {
             Ok(true) => {
-                if audio_cache::trim(&db, &bucket, days, audio_cache::target(cap)).await.is_err() {
+                if audio_cache::trim(&db, &bucket, days, audio_cache::target(cap), budget.trim_batches()).await.is_err() {
                     worker::console_error!("scheduled storage eviction failed; bytes remain charged");
                 }
                 #[derive(serde::Deserialize,serde::Serialize)]
@@ -912,7 +920,7 @@ async fn scheduled(_event: worker::ScheduledEvent, env: Env, _ctx: worker::Sched
             Ok(false) => continue,
             Err(_) => {
                 // Even under D1 pressure, evict known regenerable objects.
-                let _ = audio_cache::trim(&db, &bucket, days, audio_cache::target(cap)).await;
+                let _ = audio_cache::trim(&db, &bucket, days, audio_cache::target(cap), budget.trim_batches()).await;
                 worker::console_error!("scheduled storage inventory failed; known cache cleanup attempted");
                 return;
             }

@@ -30,6 +30,9 @@ impl Accounts {
         if collab::owns(path) {
             return self.collab_route(svc, req, path).await;
         }
+        if path == "/v1/badges" || path.starts_with("/v1/badges/") {
+            return self.badge_route(svc, req, path).await;
+        }
         if supporter::owns(path) {
             return self.supporter_route(svc, req, path).await;
         }
