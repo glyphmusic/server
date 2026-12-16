@@ -1000,6 +1000,26 @@ fn password_signup_signin_limits_and_web_login() {
 }
 
 #[test]
+fn browser_session_only_continues_the_displayed_account_after_confirmation() {
+    let t = setup();
+    let (owner, _, _) = sign_up(&t, "webowner");
+    let l = start(&t, "Phone");
+    let post = |path, handle: &str, token| call(&t, Method::Post, path,
+        serde_json::json!({"login_id": l.login_id, "handle": handle}), Some(token));
+    let token = owner.access_token.as_str();
+    let info = post("/v1/account/login/info", "", token).1;
+    assert_eq!(info["remembered"], "webowner");
+    let path = "/v1/account/login/continue";
+    assert_eq!(post(path, "webowner", "invalid").0, 401);
+    assert_eq!(post(path, "another", token).0, 401);
+    let (status, page) = post(path, "webowner", token);
+    assert_eq!(status, 200, "{page}");
+    assert!(page["page_secret"].is_string());
+    let LoginPollResponse::Done { session } = poll(&t, &l) else { panic!() };
+    assert_eq!(session.account.id, owner.account.id);
+}
+
+#[test]
 fn passkey_password_linking_and_browser_security_routes() {
     {
         let t = setup();

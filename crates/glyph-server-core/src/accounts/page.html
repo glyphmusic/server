@@ -118,14 +118,14 @@
             <button class="lp-link" id="t-other" type="button" data-t="other"></button>
           </div>
 
-          <div class="lp-stack" id="seg-wrap">
+          <div class="lp-stack" id="seg-wrap" hidden>
             <div class="seg" id="seg" role="tablist">
               <button class="o on" id="t-in" type="button" role="tab" data-t="signin"></button>
               <button class="o" id="t-new" type="button" role="tab" data-t="create"></button>
             </div>
           </div>
 
-          <form class="lp-stack" id="p-in" autocomplete="on">
+          <form class="lp-stack" id="p-in" hidden autocomplete="on">
             <div class="lp-field">
               <label for="in-handle" data-t="handle"></label>
               <div class="lp-input"><span>@</span><input id="in-handle" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"></div>
@@ -237,7 +237,7 @@
 
 <script>
 "use strict";
-const T = { title:"Sign in to Glyph", lead:"Use your Glyph ID to get your library on every device.", done_title:"Signed in as @{h}", link_title:"Add a passkey", link_lead:"Sign in as @{h} without a password from now on.", pw_set_title:"Set a password", pw_chg_title:"Change password", pw_lead:"Set or change the password for @{h}. Other devices stay signed in.", pw_save:"Save password", pw_saved:"Password saved. You can close this tab.", rc_title:"Recovery code", rc_lead:"Make a new recovery code for @{h}. The old one stops working.", rc_gen_note:"Keep the new code somewhere safe. It is shown only once.", rc_gen_btn:"Make a new recovery code", rc_done:"New recovery code made. Save it, then close this tab.", del_title:"Delete account", del_lead:"Permanently delete @{h} and all synced library data.", del_confirm:"Type your handle to confirm", del_btn:"Delete account", del_done:"Account deleted. You can close this tab.", handle_mismatch:"The handle does not match.", sec_tab_pk:"Passkey", sec_tab_pw:"Password", sec_tab_rc:"Recovery", sec_tab_del:"Delete", code:"Code in Glyph", signin:"Sign in", create:"New account", passkey:"Continue with passkey", createpk:"Create passkey", recover:"Sign in with recovery code", recover_q:"Lost your passkey? Use a recovery code", password:"Password", repeat:"Repeat password", or:"or", create_btn:"Create account", passkey_alt:"Create a passkey instead", pw_rules:"At least 10 characters. It is hashed on this device, the server never sees it.", pw_short:"The password needs at least 10 characters.", pw_mismatch:"The passwords do not match.", login_failed:"Handle or password is wrong.", fill:"Enter your handle and password.", nokdf:"The password module did not load. Reload the page or use a passkey.", back_q:"Back to sign in", handle:"Handle", rules:"3-20 characters: a-z, 0-9 and _", rc_label:"Recovery code", rc:"Your recovery code. Keep it somewhere safe, it is shown only once.", rc_reveal:"Click to show", rc_show:"Show", rc_hide:"Hide", rc_copy:"Copy", rc_copied:"Copied", rc_dl:"Download .txt", full:"This account is at its device limit. Remove one device to finish:", back:"Done. Close this tab and go back to Glyph.", linked:"Passkey added. You can close this tab.", remove:"Remove", free:"is free", taken:"is taken", invalid:"3-20 characters: a-z, 0-9 and _", reserved:"is reserved", expired:"This sign-in expired. Start again in Glyph.", nopk:"This browser cannot use passkeys. Use your password or a pairing code in Glyph instead.", failed:"That did not work. Try again.", cancelled:"Cancelled.", cont:"Continue as @{h}", other:"Use another account", remember_expired:"Please sign in again." };
+const T = { title:"Sign in to Glyph", lead:"Use your Glyph ID to get your library on every device.", done_title:"Signed in as @{h}", link_title:"Add a passkey", link_lead:"Sign in as @{h} without a password from now on.", pw_set_title:"Set a password", pw_chg_title:"Change password", pw_lead:"Set or change the password for @{h}. Other devices stay signed in.", pw_save:"Save password", pw_saved:"Password saved. You can close this tab.", rc_title:"Recovery code", rc_lead:"Make a new recovery code for @{h}. The old one stops working.", rc_gen_note:"Keep the new code somewhere safe. It is shown only once.", rc_gen_btn:"Make a new recovery code", rc_done:"New recovery code made. Save it, then close this tab.", del_title:"Delete account", del_lead:"Permanently delete @{h} and all synced library data.", del_confirm:"Type your handle to confirm", del_btn:"Delete account", del_done:"Account deleted. You can close this tab.", handle_mismatch:"The handle does not match.", sec_tab_pk:"Passkey", sec_tab_pw:"Password", sec_tab_rc:"Recovery", sec_tab_del:"Delete", code:"Code in Glyph", signin:"Sign in", create:"New account", passkey:"Continue with passkey", createpk:"Create passkey", recover:"Sign in with recovery code", recover_q:"Lost your passkey? Use a recovery code", password:"Password", repeat:"Repeat password", or:"or", create_btn:"Create account", passkey_alt:"Create a passkey instead", pw_rules:"At least 10 characters. It is hashed on this device, the server never sees it.", pw_short:"The password needs at least 10 characters.", pw_mismatch:"The passwords do not match.", login_failed:"Handle or password is wrong.", fill:"Enter your handle and password.", nokdf:"The password module did not load. Reload the page or use a passkey.", back_q:"Back to sign in", handle:"Handle", rules:"3-20 characters: a-z, 0-9 and _", rc_label:"Recovery code", rc:"Your recovery code. Keep it somewhere safe, it is shown only once.", rc_reveal:"Click to show", rc_show:"Show", rc_hide:"Hide", rc_copy:"Copy", rc_copied:"Copied", rc_dl:"Download .txt", full:"This account is at its device limit. Remove one device to finish:", back:"Done. Close this tab and go back to Glyph.", linked:"Passkey added. You can close this tab.", remove:"Remove", free:"is free", taken:"is taken", invalid:"3-20 characters: a-z, 0-9 and _", reserved:"is reserved", expired:"This sign-in expired. Start again in Glyph.", nopk:"This browser cannot use passkeys. Use your password or a pairing code in Glyph instead.", failed:"That did not work. Try again.", cancelled:"Cancelled.", cont:"Continue with @{h}", other:"Not the right account?", remember_expired:"Please sign in again." };
 document.querySelectorAll("[data-t]").forEach(e => { e.textContent = T[e.dataset.t]; });
 const $ = id => document.getElementById(id);
 const loginId = location.pathname.split("/").filter(Boolean).pop();
@@ -252,10 +252,12 @@ function heading(title, lead) {
 
 const b2a = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const a2b = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)).buffer;
-async function api(path, body, method) {
-  const r = await fetch(path, { method: method || "POST", headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+async function api(path, body, method, token) {
+  const headers = { "content-type": "application/json" };
+  if (token) headers.authorization = "Bearer " + token;
+  const r = await fetch(path, { method: method || "POST", headers, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { const e = new Error(j.message || r.status); e.code = j.code; e.error_code = j.error_code; throw e; }
+  if (!r.ok) { const e = new Error(j.message || r.status); e.status = r.status; e.code = j.code; e.error_code = j.error_code; throw e; }
   return j;
 }
 // Message, then the GX code as a small pill (like the Glyph ID page).
@@ -300,7 +302,7 @@ $("t-in").onclick = () => show("in");
 $("t-new").onclick = () => show("new");
 $("t-rec").onclick = () => show("rec");
 $("t-back").onclick = () => show("in");
-if (!window.PublicKeyCredential) { say($("err"), T.nopk); }
+
 
 function showSecurity(act) {
   const map = { passkey: "pk", password: "pw", recovery: "rc", delete: "del" };
@@ -322,36 +324,80 @@ $("s-pw").onclick = () => showSecurity("password");
 $("s-rc").onclick = () => showSecurity("recovery");
 $("s-del").onclick = () => showSecurity("delete");
 
-api("/v1/account/login/info", { login_id: loginId }).then(info => {
-  if (info.link) {
-    linkInfo = info;
-    $("seg-wrap").hidden = true;
-    show("link");
-    showSecurity(initAction);
-  } else if (info.user_code) {
-    $("ucode").textContent = info.user_code;
-    $("codebox").hidden = false;
-    if (info.remembered) remembered(info.remembered);
-  }
-}).catch(e => fail(e));
-
-// Signed in here before: one click to continue, or pick another account.
-function remembered(handle) {
-  $("go-me").textContent = T.cont.replace("{h}", handle);
-  $("p-me").hidden = false;
-  $("seg-wrap").hidden = true;
-  ["in", "new", "rec"].forEach(k => { $("p-" + k).hidden = true; });
+const accountKey = "glyph.web.account";
+function webSession() {
+  try {
+    const s = JSON.parse(localStorage.getItem(accountKey));
+    return s?.access_token && s.account?.handle ? s : null;
+  } catch { return null; }
 }
-$("go-me").onclick = () => busy($("go-me"), async () => {
-  try { done(await api("/v1/account/login/continue", { login_id: loginId })); }
-  catch (e) { if (e.code === "remember_expired") $("t-other").onclick(); throw e; }
-});
-$("t-other").onclick = () => {
-  api("/v1/account/login/forget").catch(() => {});
+
+async function loginInfo() {
+  const path = "/v1/account/login/info";
+  const body = { login_id: loginId };
+  const session = webSession();
+  if (!session) return api(path, body);
+  try {
+    return await api(path, body, "POST", session.access_token);
+  } catch (e) {
+    if (e.status !== 401) throw e;
+    if (!session.refresh_token) return api(path, body);
+  }
+  // Keep the rotated tokens available to the Glyph ID hub.
+  let fresh;
+  try {
+    fresh = await api("/v1/account/token/refresh", { refresh_token: session.refresh_token });
+  } catch (e) {
+    if (e.status === 401) return api(path, body);
+    throw e;
+  }
+  if (webSession()?.refresh_token !== session.refresh_token) throw new Error();
+  fresh.expires_at = Math.floor(Date.now() / 1000) + Number(fresh.access_expires_in_s || 3600);
+  localStorage.setItem(accountKey, JSON.stringify(fresh));
+  return api(path, body, "POST", fresh.access_token);
+}
+
+function showSignIn() {
   $("p-me").hidden = true;
   $("seg-wrap").hidden = false;
   show("in");
-};
+  if (!window.PublicKeyCredential) say($("err"), T.nopk);
+}
+
+loginInfo().then(info => {
+  if (info.link) {
+    linkInfo = info;
+    show("link");
+    showSecurity(initAction);
+    return;
+  }
+  if (info.user_code) {
+    $("ucode").textContent = info.user_code;
+    $("codebox").hidden = false;
+  }
+  if (!info.remembered) return showSignIn();
+  const handle = info.remembered;
+  const fromSession = info.web_session;
+  $("go-me").textContent = T.cont.replace("{h}", handle);
+  $("p-me").hidden = false;
+  $("t-other").onclick = () => {
+    if (!fromSession) api("/v1/account/login/forget").catch(() => {});
+    showSignIn();
+    $("in-handle").focus();
+  };
+  $("go-me").onclick = () => busy($("go-me"), async () => {
+    $("t-other").disabled = true;
+    try {
+      const token = fromSession && webSession()?.access_token;
+      if (fromSession && !token) throw { status: 401 };
+      done(await api("/v1/account/login/continue", { login_id: loginId, handle }, "POST", token));
+    } catch (e) {
+      if (e.status !== 401) throw e;
+      showSignIn();
+      say($("err"), T.remember_expired);
+    } finally { $("t-other").disabled = false; }
+  });
+}).catch(e => { showSignIn(); fail(e); });
 
 let checkTimer;
 $("handle").oninput = () => {
