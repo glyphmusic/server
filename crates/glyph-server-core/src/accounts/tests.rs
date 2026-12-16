@@ -86,8 +86,15 @@ fn plugin_downloads_count_accounts_without_exposing_sync_data() {
     put(&a.access_token, "removed", "marketplace", true);
     let empty = serde_json::Value::Null;
     assert_eq!(call(&t, Method::Delete, "/v1/plugins/sync/sakura", empty.clone(), Some(&a.access_token)).0, 200);
-    let result = call(&t, Method::Get, "/v1/plugins/downloads", empty, None);
-    assert_eq!(result, (200, serde_json::json!({"glyphmusic/plugins/sakura": 2})));
+    // Both the fresh counts and the cached response must be readable by the app.
+    for _ in 0..2 {
+        let headers = vec![("origin".into(), "http://tauri.localhost".into())];
+        let r = block_on(t.s.handle(Request::new(Method::Get, "/v1/plugins/downloads", headers, vec![], None)));
+        assert_eq!(r.status, 200);
+        assert!(r.headers.iter().any(|(k, v)| k == "access-control-allow-origin" && v == "*"));
+        let counts: serde_json::Value = serde_json::from_slice(r.bytes().unwrap()).unwrap();
+        assert_eq!(counts, serde_json::json!({"glyphmusic/plugins/sakura": 2}));
+    }
 }
 
 #[test]
@@ -1842,6 +1849,43 @@ fn jam_pushes_once_someone_listens() {
 #[test]
 fn jam_idle_host_and_guest_timeouts() {
     use glyph_protocol::jam::{HANDOVER_MS, IDLE_TIMEOUT_MS, LIVE_CLOSE_ENDED, LIVE_CLOSE_REMOVED};
+    let song = serde_json::json!({"id": "7", "source": "audius", "title": "Song", "artist": "Band", "duration_ms": 200000});
+    let playing = serde_json::json!({"track": song, "position_ms": 0, "playing": true});
+    {
+        let t = setup();
+        let (host, _, _) = sign_up(&t, "timer_host");
+        let (guest, _, _) = sign_up(&t, "timer_guest");
+        let none = serde_json::Value::Null;
+        let host_token = Some(host.access_token.as_str());
+        let guest_token = Some(guest.access_token.as_str());
+        let start = || call(&t, Method::Post, "/v1/jam", none.clone(), host_token).1["code"].as_str().unwrap().to_owned();
+        let code = start();
+        let at = |p: &str| format!("/v1/jam/{code}{p}");
+        let half = 15 * MIN / 2;
+        t.h.rt.advance(half);
+        assert_eq!(call(&t, Method::Post, &at("/now"), playing.clone(), host_token).0, 200);
+        t.h.rt.advance(half - 1);
+        assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), host_token).0, 200);
+        t.h.rt.advance(1);
+        assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), guest_token).1["code"], "jam_ended");
+
+        let code = start();
+        let at = |p: &str| format!("/v1/jam/{code}{p}");
+        t.h.rt.advance(half);
+        assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), guest_token).0, 200);
+        assert_eq!(call(&t, Method::Get, &at("/ops?wait=0"), none.clone(), host_token).0, 200);
+        t.h.rt.advance(half);
+        assert_eq!(call(&t, Method::Post, &at("/now"), playing.clone(), host_token).0, 200);
+        let paused = serde_json::json!({"track": song, "position_ms": 1000, "playing": false});
+        for _ in 0..2 {
+            assert_eq!(call(&t, Method::Get, &at("/time"), none.clone(), guest_token).0, 200);
+            t.h.rt.advance(half);
+            assert_eq!(call(&t, Method::Post, &at("/now"), paused.clone(), host_token).0, 200);
+        }
+        assert_eq!(call(&t, Method::Get, &at("/time"), none.clone(), guest_token).0, 200);
+        t.h.rt.advance(half);
+        assert_eq!(call(&t, Method::Post, &at("/now"), playing.clone(), host_token).1["code"], "jam_ended");
+    }
     {
         let none = serde_json::Value::Null;
         let push = Arc::new(RecPush::default());
@@ -1906,6 +1950,7 @@ fn jam_idle_host_and_guest_timeouts() {
         assert_eq!(call(&t, Method::Get, &at("?rev=0"), none.clone(), Some(&ana.access_token)).0, 200);
         assert_eq!(call(&t, Method::Post, &at("/join"), none.clone(), Some(&ben.access_token)).0, 200);
 
+        assert_eq!(call(&t, Method::Post, &at("/now"), playing, Some(&host.access_token)).0, 200);
         t.h.rt.advance(HANDOVER_MS + 1);
         let fresh = call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": ana.refresh_token}), None).1;
         let ana_tok = fresh["access_token"].as_str().unwrap().to_string();

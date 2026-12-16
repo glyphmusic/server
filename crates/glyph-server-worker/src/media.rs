@@ -29,7 +29,7 @@ pub async fn handle_video(
         return Response::error("invalid video id", 400);
     };
     if !svc.config.companion_enabled {
-        return Response::error("companion disabled", 403);
+        return Response::error("companion disabled", 503);
     }
     let Some(base) = super::secret(env, "YTDLP_SERVICE_URL").filter(|u| u.starts_with("https://")) else {
         return Response::error("yt-dlp companion not configured", 503);
@@ -52,8 +52,10 @@ pub async fn handle_video(
     let upstream = Fetch::Request(worker::Request::new_with_init(&target, &init)?).send().await?;
     let status = upstream.status_code();
     if !matches!(status, 200 | 206) {
+        // 401: the companion refused the Worker, not an expired video link.
         let mapped = match status {
-            401 | 403 | 404 => status,
+            401 => 503,
+            403 | 404 => status,
             _ => 502,
         };
         return Response::error("video upstream denied the request", mapped);
@@ -225,7 +227,7 @@ pub async fn handle(
     }
     let variant = if let Some(id) = core.path.strip_prefix("/v1/audio/youtube/").or_else(|| core.path.strip_prefix("/v1/download/youtube/")) {
         if !media::valid_video_id(id) { return Response::error("invalid video id",400); }
-        if !svc.config.companion_enabled { return Response::error("companion disabled",403); }
+        if !svc.config.companion_enabled { return Response::error("companion disabled",503); }
         match core.query.get("quality") {
             Some(raw) => {
                 let Some(quality)=media::AudioVariant::parse(raw) else { return Response::error("invalid audio quality",400); };
@@ -252,7 +254,7 @@ pub async fn handle(
     let cache = worker::Cache::default();
     let companion_audio = core.path.starts_with("/v1/audio/youtube/") || core.path.starts_with("/v1/download/youtube/");
     if companion_audio && !svc.config.companion_enabled {
-        return Response::error("companion disabled", 403);
+        return Response::error("companion disabled", 503);
     }
     // Edge hits would bypass the current R2 retention and companion switch.
     if let Some(hit) = if companion_audio { None } else { cache.get(&cache_req, false).await? } {
@@ -309,7 +311,7 @@ pub async fn handle(
                 return Response::error("invalid video id", 400);
             }
             if !svc.config.companion_enabled {
-                return Response::error("companion disabled", 403);
+                return Response::error("companion disabled", 503);
             }
             let Some(base) =
                 super::secret(env, "YTDLP_SERVICE_URL").filter(|u| u.starts_with("https://"))
@@ -451,7 +453,11 @@ pub async fn handle(
         return Ok(upstream.with_status(206).with_headers(headers));
     }
     if upstream.status_code() != 200 {
+        // The app reads 401/403 as an expired link and fetches a new one.
+        // From the companion they mean it refused the Worker (signature,
+        // clock, paused): a new link would fail the same way.
         let status = match upstream.status_code() {
+            401 | 403 if companion => 503,
             401 | 403 | 404 => upstream.status_code(),
             _ => 502,
         };

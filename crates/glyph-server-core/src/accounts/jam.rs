@@ -12,12 +12,15 @@
 //!   read a few bytes instead of the whole state (up to [`MAX_STATE_BYTES`]);
 //! * `now`: a newer position than the state's (`/now`, with its revision);
 //! * `seen`: the host's last `/ops` (with `rev`: its last sign of life);
+//! * `idle:guests` and `idle:playing`: separate (flag, since) pairs so
+//!   concurrent membership and playback changes cannot overwrite each other;
 //! * `member:<handle>`: `{"id": user id}`, written when someone gets in;
 //! * `knock:<handle>`: someone waiting for the host to let them in;
 //! * `ban:<user id>`, `deny:<user id>`: removed / not let in;
 //! * `op:<ms>:<rand>`: requests waiting for the host (taken by `/ops`).
 //!
-//! Host and members must be signed in. A jam ends when the host ends it,
+//! Host and members must be signed in. A jam ends after [`AUTO_END_MS`]
+//! alone or without playback with guests. It also ends when the host ends it,
 //! after [`IDLE_TIMEOUT_MS`] without the host (and no takeover), or after
 //! [`MAX_AGE_MS`]; a host has at most one jam at a time. A member with no
 //! connected client for [`IDLE_TIMEOUT_MS`] leaves automatically. When the
@@ -64,6 +67,7 @@ const CLAIM_COOLDOWN: u64 = MIN;
 const MEMBER_SEEN_REFRESH_MS: u64 = 2 * MIN;
 /// How often the host's `/ops` sweep checks for idle members (ms).
 const PRUNE_EVERY_MS: u64 = MIN;
+const AUTO_END_MS: u64 = 15 * MIN;
 /// The host's own clock estimate is trusted this far off the server's.
 const MAX_CLOCK_SKEW: u64 = 10 * SEC;
 /// Pushes and `/live` connections per UTC day, all jams together. Durable
@@ -214,12 +218,48 @@ impl Accounts {
         self.jam_get(code, "meta", now).await?.ok_or_else(ended)
     }
 
-    /// Loads the jam's metadata, ending the jam if the host has been
-    /// disconnected for [`IDLE_TIMEOUT_MS`] without a takeover.
+    async fn jam_flag(&self, code: &str, meta: &Meta, key: &str, value: bool, now: u64) -> Result<(), ApiErr> {
+        if self.jam_get::<(bool, u64)>(code, key, now).await?.is_none_or(|(old, _)| old != value) {
+            self.jam_put(code, key, &format!("[{value},{now}]"), meta).await?;
+        }
+        Ok(())
+    }
+
+    async fn jam_update_guests(&self, code: &str, meta: &Meta, now: u64) -> Result<(), ApiErr> {
+        let members = self.store.mcp_list(&scope(code), "member:", now).await.map_err(store_err)?;
+        let guests = members.iter().any(|(key, _)| key.strip_prefix("member:") != Some(meta.host.as_str()));
+        self.jam_flag(code, meta, "idle:guests", guests, now).await
+    }
+
+    async fn jam_expired(&self, code: &str, meta: &Meta, now: u64) -> Result<bool, ApiErr> {
+        if now.saturating_sub(self.jam_last_seen(code, meta, now).await?) >= IDLE_TIMEOUT_MS {
+            return Ok(true);
+        }
+        if now.saturating_sub(meta.created) < AUTO_END_MS {
+            return Ok(false);
+        }
+        let flags = self.store.mcp_list(&scope(code), "idle:", now).await.map_err(store_err)?;
+        let flag = |key: &str| flags.iter().find(|(k, _)| k == key).and_then(|(_, v)| serde_json::from_str::<(bool, u64)>(v).ok());
+        let Some((guests, since)) = flag("idle:guests") else {
+            // Jams created before these timers existed start with a fresh interval.
+            self.jam_update_guests(code, meta, now).await?;
+            return Ok(false);
+        };
+        if !guests {
+            return Ok(now.saturating_sub(since) >= AUTO_END_MS);
+        }
+        let Some((playing, changed)) = flag("idle:playing") else {
+            let state = self.jam_state(code, now).await?;
+            self.jam_flag(code, meta, "idle:playing", state.now.is_some_and(|n| n.playing), now).await?;
+            return Ok(false);
+        };
+        Ok(!playing && now.saturating_sub(since.max(changed)) >= AUTO_END_MS)
+    }
+
+    /// End expired jams before accepting another heartbeat, join or publish.
     async fn jam_active_meta(&self, svc: Option<&Services>, code: &str, now: u64) -> Result<Meta, ApiErr> {
         let meta = self.jam_meta(code, now).await?;
-        let last_seen = self.jam_last_seen(code, &meta, now).await?;
-        if now.saturating_sub(last_seen) >= IDLE_TIMEOUT_MS {
+        if self.jam_expired(code, &meta, now).await? {
             self.jam_end(code, &meta.host_id).await?;
             if let Some(svc) = svc {
                 self.jam_push(svc, code, To::All, None, Some(LIVE_CLOSE_ENDED)).await;
@@ -352,6 +392,7 @@ impl Accounts {
 
     /// Stores a published state; it also counts as the host's sign of life.
     async fn jam_publish(&self, code: &str, state: &State, meta: &Meta, now: u64) -> Result<(), ApiErr> {
+        self.jam_flag(code, meta, "idle:playing", state.now.as_ref().is_some_and(|n| n.playing), now).await?;
         self.jam_put(code, "state", &serde_json::to_string(state).unwrap_or_default(), meta).await?;
         // After the state: whoever sees the new revision finds it.
         self.jam_put(code, "rev", &format!("{}:{now}", state.rev), meta).await
@@ -361,6 +402,9 @@ impl Accounts {
     /// non-membership ops are delivered straight over WebSocket without a D1 write.
     #[allow(clippy::too_many_arguments)]
     async fn jam_op(&self, svc: &Services, code: &str, meta: &Meta, from: &str, op: Op, avatar: Option<String>, now: u64) -> Result<(), ApiErr> {
+        if matches!(op, Op::Join | Op::Leave) {
+            self.jam_update_guests(code, meta, now).await?;
+        }
         let fast = !matches!(op, Op::Join | Op::Leave | Op::Knock);
         if fast {
             if let Some(push) = &self.push {
@@ -494,6 +538,7 @@ impl Accounts {
             };
             self.jam_put(&code, "meta", &serde_json::to_string(&meta).unwrap_or_default(), &meta).await?;
             let who = Who { id: a.user.id.clone(), avatar, seen: now };
+            self.jam_flag(&code, &meta, "idle:guests", false, now).await?;
             self.jam_put(&code, &format!("member:{me}"), &serde_json::to_string(&who).unwrap_or_default(), &meta).await?;
             self.jam_publish(&code, &state, &meta, now).await?;
             self.store.mcp_put(HOSTS, &a.user.id, &code, now + MAX_AGE_MS).await.map_err(store_err)?;
@@ -677,6 +722,7 @@ impl Accounts {
                 fix_clock(&mut n, now);
                 let rev = self.jam_next_rev(&code, now).await?;
                 let v = serde_json::to_string(&NowKey { rev, now: n.clone() }).unwrap_or_default();
+                self.jam_flag(&code, &meta, "idle:playing", n.playing, now).await?;
                 self.jam_put(&code, "now", &v, &meta).await?;
                 self.jam_put(&code, "rev", &format!("{rev}:{now}"), &meta).await?;
                 if self.push.is_some() {
@@ -700,6 +746,7 @@ impl Accounts {
                     self.jam_put(&code, &format!("ban:{}", w.id), "1", &meta).await?;
                 }
                 self.store.mcp_delete(&scope(&code), &key).await.map_err(store_err)?;
+                self.jam_update_guests(&code, &meta, now).await?;
                 self.jam_push(svc, &code, To::Member(who), None, Some(LIVE_CLOSE_REMOVED)).await;
                 Ok(ok())
             }
@@ -794,8 +841,7 @@ impl Accounts {
                 continue;
             }
             let Some(meta) = self.jam_get::<Meta>(&code, "meta", now).await? else { continue };
-            let last_seen = self.jam_last_seen(&code, &meta, now).await?;
-            if now.saturating_sub(last_seen) >= IDLE_TIMEOUT_MS {
+            if self.jam_expired(&code, &meta, now).await? {
                 let _ = self.jam_end(&code, &meta.host_id).await;
                 continue;
             }
