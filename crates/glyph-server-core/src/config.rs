@@ -112,11 +112,14 @@ impl Secrets {
     }
 }
 
-/// Buy Me a Coffee webhook + Resend email config. Never prints secrets in Debug.
+/// Supporter integrations. Never prints secrets in Debug.
 #[derive(Clone, Default)]
 pub struct SupporterConfig {
     /// Buy Me a Coffee webhook signing secret (`BMC_WEBHOOK_SECRET`).
     pub bmc_webhook_secret: Option<String>,
+    /// Conversion rate for USD tiers in the EUR supporter ledger.
+    pub github_sponsors_eur_cents_per_usd: Option<u64>,
+    pub github_sponsors_webhook_secret: Option<String>,
     /// Resend API key for sending claim-code emails (`RESEND_API_KEY`).
     pub resend_api_key: Option<String>,
     /// Sender address for claim-code emails (`RESEND_FROM`, default `Glyph <noreply@glyph.my>`).
@@ -128,6 +131,7 @@ impl std::fmt::Debug for SupporterConfig {
         let set = |o: &Option<String>| if o.is_some() { "<set>" } else { "<unset>" };
         f.debug_struct("SupporterConfig")
             .field("bmc_webhook_secret", &set(&self.bmc_webhook_secret))
+            .field("github_sponsors_webhook_secret", &set(&self.github_sponsors_webhook_secret))
             .field("resend_api_key", &set(&self.resend_api_key))
             .field("resend_from", &self.resend_from)
             .finish()

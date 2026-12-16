@@ -1,6 +1,6 @@
-//! Buy Me a Coffee webhook + one-time supporter code redemption.
+//! Buy Me a Coffee and GitHub Sponsors share one-time supporter codes.
 //!
-//! Flow:
+//! Buy Me a Coffee flow:
 //! 1. Buy Me a Coffee posts a signed `donation.created` / `membership.started`
 //!    event to `POST /v1/webhooks/bmc` (`X-Signature-Sha256`).
 //! 2. The server generates a one-time claim code (`GLYPH-XXXX-XXXX`), stores
@@ -9,6 +9,8 @@
 //! 3. A signed-in user redeems the code via `POST /v1/account/redeem`, which
 //!    adds the amount to their cumulative supporter total, grants the
 //!    `supporter` badge, and unlocks/upgrades their avatar crown tier.
+
+mod github;
 
 use super::profile::badges_of;
 use super::store::Profile;
@@ -40,7 +42,7 @@ const RESEND_URL: &str = "https://api.resend.com/emails";
 type HmacSha256 = Hmac<Sha256>;
 
 pub fn owns(path: &str) -> bool {
-    path == "/v1/webhooks/bmc" || path == "/v1/account/redeem" || path == "/v1/supporters/stats"
+    github::owns(path) || path == "/v1/webhooks/bmc" || path == "/v1/account/redeem" || path == "/v1/supporters/stats"
 }
 
 /// Crown / supporter tier from cumulative donated cents and membership flag.
@@ -181,7 +183,7 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn verify_bmc_signature(secret: &str, body: &[u8], header: &str) -> bool {
+fn verify_signature(secret: &str, body: &[u8], header: &str) -> bool {
     let Some(sig) = decode_hex(header) else {
         return false;
     };
@@ -295,6 +297,17 @@ impl Accounts {
             .unwrap_or_default()
     }
 
+    async fn record_support(&self, cents: u64, member: bool, now: u64) {
+        let mut stats = self.load_stats(now).await;
+        stats.total_cents = stats.total_cents.saturating_add(cents);
+        stats.donations_count = stats.donations_count.saturating_add(1);
+        if member {
+            stats.mrr_cents = stats.mrr_cents.saturating_add(cents);
+            stats.active_members = stats.active_members.saturating_add(1);
+        }
+        self.save_stats(&stats).await;
+    }
+
     async fn save_stats(&self, stats: &SupporterStats) {
         if let Ok(s) = serde_json::to_string(stats) {
             let _ = self.store.mcp_put(STATS_SCOPE, STATS_KEY, &s, PERMANENT_EXP).await;
@@ -349,6 +362,9 @@ impl Accounts {
     }
 
     pub(super) async fn supporter_route(&self, svc: &Services, req: &Request, path: &str) -> Result<Response, ApiErr> {
+        if github::owns(path) {
+            return self.github_supporter_route(svc, req, path).await;
+        }
         if path == "/v1/supporters/stats" {
             if req.method != Method::Get {
                 return Err(method());
@@ -379,7 +395,7 @@ impl Accounts {
         let sig = req
             .header("x-signature-sha256")
             .ok_or_else(|| ApiErr::new(401, "missing_signature", "missing webhook signature"))?;
-        if !verify_bmc_signature(secret, &req.body, sig) {
+        if !verify_signature(secret, &req.body, sig) {
             return Err(ApiErr::new(401, "invalid_signature", "invalid webhook signature"));
         }
         let payload: serde_json::Value = serde_json::from_slice(&req.body)
@@ -406,7 +422,7 @@ impl Accounts {
             "membership.cancelled" | "membership.canceled" | "membership.paused"
         );
         if is_refund || is_membership_stop {
-            return self.handle_bmc_revoke(tx_id.as_deref(), is_refund, now).await;
+            return self.revoke_support(tx_id.as_deref(), is_refund, now).await;
         }
 
         let member = matches!(event_type, "membership.started" | "membership.updated");
@@ -451,59 +467,56 @@ impl Accounts {
             }
         }
 
-        // Update aggregate totals & MRR.
-        let mut stats = self.load_stats(now).await;
-        stats.total_cents = stats.total_cents.saturating_add(cents);
-        stats.donations_count = stats.donations_count.saturating_add(1);
-        if member {
-            stats.mrr_cents = stats.mrr_cents.saturating_add(cents);
-            stats.active_members = stats.active_members.saturating_add(1);
-        }
-        self.save_stats(&stats).await;
+        self.record_support(cents, member, now).await;
 
         // Send the one-time code to the supporter email via Resend (never stored).
         if let (Some(api_key), Some(email)) = (
             svc.config.supporter.resend_api_key.as_deref().filter(|s| !s.is_empty()),
             data.get("supporter_email").and_then(|v| v.as_str()).map(str::trim).filter(|s| s.contains('@')),
         ) {
-            let from = svc
-                .config
-                .supporter
-                .resend_from
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_RESEND_FROM);
-            let tier = tier_for(cents, member).unwrap_or(1);
-            let body = serde_json::json!({
-                "from": from,
-                "to": [email],
-                "subject": "Your Glyph Supporter Code",
-                "html": build_email_html(&code, tier),
-                "text": build_email_text(&code, tier),
-            });
-            let http_req = HttpRequest {
-                method: Method::Post,
-                url: RESEND_URL.to_string(),
-                headers: vec![
-                    ("authorization".into(), format!("Bearer {api_key}")),
-                    ("content-type".into(), "application/json".into()),
-                ],
-                body: Some(body.to_string().into_bytes()),
-            };
-            let resp = svc
-                .http
-                .send(http_req)
-                .await
-                .map_err(|_| ApiErr::new(502, "mail_failed", "could not reach mail provider"))?;
-            if !(200..300).contains(&resp.status) {
-                return Err(ApiErr::new(502, "mail_rejected", "mail provider rejected request"));
-            }
+            self.send_supporter_email(svc, api_key, email, &code, cents, member).await?;
         }
 
         Ok(Response::json(200, &serde_json::json!({ "ok": true })))
     }
 
-    async fn handle_bmc_revoke(&self, tx_id: Option<&str>, is_refund: bool, now: u64) -> Result<Response, ApiErr> {
+    async fn send_supporter_email(&self, svc: &Services, api_key: &str, email: &str, code: &str, cents: u64, member: bool) -> Result<(), ApiErr> {
+        let from = svc
+            .config
+            .supporter
+            .resend_from
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_RESEND_FROM);
+        let tier = tier_for(cents, member).unwrap_or(1);
+        let body = serde_json::json!({
+            "from": from,
+            "to": [email],
+            "subject": "Your Glyph Supporter Code",
+            "html": build_email_html(code, tier),
+            "text": build_email_text(code, tier),
+        });
+        let http_req = HttpRequest {
+            method: Method::Post,
+            url: RESEND_URL.to_string(),
+            headers: vec![
+                ("authorization".into(), format!("Bearer {api_key}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: Some(body.to_string().into_bytes()),
+        };
+        let resp = svc
+            .http
+            .send(http_req)
+            .await
+            .map_err(|_| ApiErr::new(502, "mail_failed", "could not reach mail provider"))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiErr::new(502, "mail_rejected", "mail provider rejected request"));
+        }
+        Ok(())
+    }
+
+    async fn revoke_support(&self, tx_id: Option<&str>, is_refund: bool, now: u64) -> Result<Response, ApiErr> {
         let Some(tx) = tx_id else {
             return Ok(Response::json(200, &serde_json::json!({ "ok": true, "ignored": true })));
         };

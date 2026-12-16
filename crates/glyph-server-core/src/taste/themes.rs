@@ -14,7 +14,7 @@ use crate::merge::plain_words;
 use crate::providers::{build_url, deezer, fetch_json};
 use crate::traits::{with_timeout, HttpRequest, Services};
 use glyph_protocol::taste::{
-    genre_default_moods, genre_similarity, mood_energy_valence, mood_similarity, ArtistTags,
+    genre_default_moods, genre_parent, genre_similarity, mood_energy_valence, mood_similarity, ArtistTags,
     DailyMix, MixTheme, TasteRecommendRequest, TasteThemeRequest, TasteThemeResponse,
 };
 use glyph_protocol::Track;
@@ -111,7 +111,7 @@ fn deezer_genre_id(genre: &str) -> Option<u64> {
         "country" => 84,
         "blues" => 153,
         "afrobeats" => 2,
-        _ => return None,
+        _ => return genre_parent(genre).and_then(deezer_genre_id),
     })
 }
 

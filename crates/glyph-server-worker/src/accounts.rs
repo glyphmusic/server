@@ -513,6 +513,12 @@ impl AccountStore for D1Store {
         self.run("DELETE FROM logins WHERE id=?1 AND poll_hash=?2 AND user_id=?3",
             &[s(&login.id), s(&login.poll_hash), opt(&login.user_id)]).await.map(|n| n == 1)
     }
+    async fn insert_supporter_claim(&self, tx: (&str, &str, &str, u64), code: (&str, &str, &str, u64)) -> StoreResult<bool> {
+        self.run("INSERT INTO mcp_mailbox(scope,key,value,expires)
+                  SELECT * FROM (SELECT ?1,?2,?3,?4 UNION ALL SELECT ?5,?6,?7,?8)
+                  WHERE NOT EXISTS (SELECT 1 FROM mcp_mailbox WHERE (scope=?1 AND key=?2) OR (scope=?5 AND key=?6))",
+            &[s(tx.0), s(tx.1), s(tx.2), n(tx.3), s(code.0), s(code.1), s(code.2), n(code.3)]).await.map(|n| n == 2)
+    }
     async fn consume_entry(&self, scope: &str, key: &str, expected: &str) -> StoreResult<bool> {
         self.run("DELETE FROM mcp_mailbox WHERE scope=?1 AND key=?2 AND value=?3",
             &[s(scope), s(key), s(expected)]).await.map(|n| n == 1)

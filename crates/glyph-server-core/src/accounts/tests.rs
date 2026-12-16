@@ -12,6 +12,64 @@ const ORIGIN: &str = "https://glyph.example";
 const RP: &str = "glyph.example";
 
 #[test]
+fn github_sponsorship_requires_signed_event_and_matching_gist_owner() {
+    use hmac::{Hmac, Mac};
+    use serde_json::json;
+    let mut h = harness(Default::default());
+    let cfg = &mut Arc::get_mut(&mut h.svc).unwrap().config.supporter;
+    cfg.github_sponsors_webhook_secret = Some("hook".into());
+    cfg.github_sponsors_eur_cents_per_usd = Some(90);
+    let t = setup_services(None, h);
+    let (a, _, _) = sign_up(&t, "sponsor");
+    let event = |action, valid: bool| {
+        let body = json!({"action":action,"sponsorship":{"sponsorable":{"id":301073583},"node_id":"abc",
+            "sponsor":{"type":"User","id":123},"tier":{"monthly_price_in_cents":500,"is_one_time":false}}}).to_string();
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"hook").unwrap();
+        mac.update(body.as_bytes());
+        let sig = if valid { format!("sha256={}", hex(&mac.finalize().into_bytes())) } else { "sha256=00".into() };
+        block_on(t.s.handle(Request::new(Method::Post, "/v1/webhooks/github-sponsors",
+            vec![("x-github-event".into(),"sponsorship".into()),("x-hub-signature-256".into(),sig)], body.into_bytes(),None))).status
+    };
+    let stats = || call(&t, Method::Get, "/v1/supporters/stats", json!(null), None).1;
+    assert_eq!(event("created",false),401);
+    assert_eq!(stats()["total_cents"],0);
+    assert_eq!(event("created",true),200);
+    assert_eq!(event("created",true),200);
+    assert_eq!(stats()["mrr_cents"],450);
+    let path = "/v1/supporters/github";
+    let start = block_on(t.s.handle(Request::new(Method::Get,path,vec![],vec![],None)));
+    let form = std::str::from_utf8(start.bytes().unwrap()).unwrap();
+    let proof = form.split_once(r#"name="proof" value=""#).unwrap().1.split('"').next().unwrap();
+    let content = format!("glyph-verify-{}",hash(proof));
+    assert!(form.contains(&content));
+    let claim = |id: u64, nonce: &str| {
+        let gist = format!("{id:032x}");
+        t.h.http.on(&gist,200,&json!({"public":false,"owner":{"id":id},"files":{"file":{"content":content}}}).to_string());
+        let body = format!("proof={nonce}&gist=https://gist.github.com/user/{gist}");
+        let r = block_on(t.s.handle(Request::new(Method::Post,path,vec![("content-type".into(),
+            "application/x-www-form-urlencoded".into())],body.into_bytes(),None)));
+        assert_eq!(r.status,200);
+        String::from_utf8(r.bytes().unwrap().to_vec()).unwrap()
+    };
+    assert!(!claim(456,proof).contains("GLYPH-"));
+    assert!(!claim(123,&"x".repeat(43)).contains("GLYPH-"));
+    let html = claim(123,proof);
+    let code = html.split_once("<code>").unwrap().1.split('<').next().unwrap();
+    let redeem = || call(&t, Method::Post, "/v1/account/redeem", json!({"code":code}), Some(&a.access_token));
+    let (status, data) = redeem();
+    assert_eq!(status, 200);
+    assert_eq!(data["tier"], 4);
+    assert_eq!(data["total_cents"], 450);
+    assert!(!claim(123,proof).contains(code));
+    assert_eq!(redeem().0, 404);
+    assert_eq!(event("cancelled",false),401);
+    assert_eq!(stats()["mrr_cents"], 450);
+    assert_eq!(event("cancelled",true),200);
+    assert_eq!(stats()["mrr_cents"], 0);
+    assert_eq!(stats()["total_cents"], 450);
+}
+
+#[test]
 fn plugin_downloads_count_accounts_without_exposing_sync_data() {
     let t = setup();
     let (a, _, _) = sign_up(&t, "plugin_one");
@@ -377,7 +435,10 @@ fn setup() -> T {
 }
 
 fn setup_with(push: Option<Arc<dyn jam::JamPush>>) -> T {
-    let h = harness(Default::default());
+    setup_services(push, harness(Default::default()))
+}
+
+fn setup_services(push: Option<Arc<dyn jam::JamPush>>, h: Harness) -> T {
     h.rt.advance(1_760_000_000_000);
     let blobs = Arc::new(MemBlobs::default());
     let s = Server::from_arc(h.svc.clone()).with_accounts(Accounts {

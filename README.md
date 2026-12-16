@@ -130,6 +130,33 @@ is skipped for 10 minutes.
 * Spotify may restrict apps in development mode and some playlist endpoints; check Spotify's
   developer policy before enabling the import for the public.
 
+## GitHub Sponsors for glyphmusic
+
+1. In the glyphmusic Sponsors dashboard add a JSON webhook for sponsorship events at
+   `https://glyph.my/v1/webhooks/github-sponsors`. Set the same random signing
+   secret in GitHub and the Worker secret `GITHUB_SPONSORS_WEBHOOK_SECRET`.
+2. Set `GITHUB_SPONSORS_EUR_CENTS_PER_USD` on the Worker to the desired integer
+   exchange rate in euro cents per US dollar. For example, 90 credits a $5 tier
+   as €4.50. Rate changes apply to new codes only.
+3. Include [Get a supporter code](https://glyph.my/v1/supporters/github) in the
+   GitHub Sponsors welcome message. The same link is in Settings > Account.
+
+A signed `sponsorship.created` event creates one code per personal sponsorship.
+When GitHub includes a sponsor email and Resend is configured, Glyph sends the
+code there. Usually GitHub omits the address. Sponsors can retrieve pending
+codes by creating a secret Gist with the verification line shown on the claim
+page, then pasting its URL into the same form. Glyph checks the file contents
+and the numeric owner ID through the unauthenticated GitHub Gist API. The Gist
+contains no reward code and can be deleted after verification. Glyph needs no
+GitHub app, user permissions or access token.
+
+The webhook must receive the creation event. Earlier sponsorships require
+redelivery of that event if available. Organizations are excluded. Monthly
+sponsors get the membership crown. A signed cancellation ends the membership
+benefit and keeps the amount already redeemed. Renewals and tier changes do
+not issue extra codes. The webhook secret derives pending codes. After secret
+rotation, previously displayed codes remain redeemable but cannot be shown again.
+
 ## Option A: Cloudflare Worker
 
 1. Fork this repo. You also need `rustup target add wasm32-unknown-unknown` and Node 18+.
