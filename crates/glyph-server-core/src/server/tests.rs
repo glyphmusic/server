@@ -60,6 +60,23 @@ fn covers_and_album_lookups_stay_safe_and_shared() {
 }
 
 #[test]
+fn webviews_can_read_only_public_plugin_lists() {
+    let h = harness(Default::default());
+    let mut req = get("/v1/plugins/campaigns");
+    req.headers.push(("origin".into(), "http://tauri.localhost".into()));
+    let r = block_on(server(&h).handle(req));
+    assert_eq!(r.status, 200);
+    assert!(r.headers.iter().any(|(k, v)| k == "access-control-allow-origin" && v == "*"));
+    assert!(json_of(&r)["campaigns"].is_array());
+    for path in ["/v1/plugins/sync", "/v1/account"] {
+        let mut req = get(path);
+        req.headers.push(("origin".into(), "http://tauri.localhost".into()));
+        let r = block_on(server(&h).handle(req));
+        assert!(!r.headers.iter().any(|(k, _)| k == "access-control-allow-origin"));
+    }
+}
+
+#[test]
 fn health_lists_capabilities_and_configured_providers() {
     let h = harness(Default::default());
     let r = block_on(server(&h).handle(get("/v1/health")));

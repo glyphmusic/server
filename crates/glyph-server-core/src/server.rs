@@ -229,7 +229,15 @@ impl Server {
     /// site's special page (404, busy, ...) instead of the JSON error.
     pub async fn handle(&self, req: Request) -> Response {
         let page = crate::site::page_lang(&req);
-        crate::site::as_page(page, self.respond(req).await)
+        // WebViews read these two public lists directly, including cached replies
+        // and errors. Keep account and plugin sync routes same-origin.
+        let public_plugins = req.method == Method::Get
+            && matches!(req.path.as_str(), "/v1/plugins/campaigns" | "/v1/plugins/downloads");
+        let mut response = crate::site::as_page(page, self.respond(req).await);
+        if public_plugins {
+            response.headers.push(("access-control-allow-origin".into(), "*".into()));
+        }
+        response
     }
 
     async fn respond(&self, req: Request) -> Response {

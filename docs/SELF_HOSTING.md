@@ -273,7 +273,7 @@ Use `expected_id` to pin the ID verified earlier. See the
 `glyph remote limits --rate 120 --import-pages 3 --dry-run --json` to
 review the proposed changes before applying them without `--dry-run`.
 `glyph companion off|on --server <url>` switches the yt-dlp companion
-(YouTube); while off, YouTube search is empty and YouTube audio answers 403.
+(YouTube); while off, YouTube search is empty and YouTube audio answers 503.
 On the Worker, `--audio-days 15 --audio-max-gb 10` set how long and how much
 companion audio stays in R2 (oldest songs go first). The R2 lifecycle rule
 `expire-audio` on `audio/` (15 days) is the backstop; raise it too if you set

@@ -293,7 +293,7 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
     config.cloudflare = Some(saved.as_ref().and_then(|l| l.cloudflare.clone()).unwrap_or_default());
     config.bans = bans;
     let commands: Arc<dyn glyph_server_core::CommandRunner> = match (secret(env, "YTDLP_SERVICE_URL"), CompanionCreds::from_env(env, Role::Service)) {
-        // `remote companion off`: YouTube search is off, audio answers 403.
+        // `remote companion off`: YouTube search is off, audio answers 503.
         _ if !config.companion_enabled => Arc::new(NoCommands),
         (Some(url), Some(creds)) if url.starts_with("https://") => {
             config.ytdlp_path = Some("remote".into());

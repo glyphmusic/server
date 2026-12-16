@@ -1022,7 +1022,7 @@ pub async fn companion(server: Option<String>, cmd: Option<SwitchCmd>, o: Opts) 
         None => Some(old),
     }) else { return Ok(()) };
     emit(o, &serde_json::json!({ "server": c.base, "companion_enabled": l.companion_enabled }), || {
-        println!("companion {} ({})", if l.companion_enabled { "on" } else { "off: YouTube on this server answers 403" }, c.base)
+        println!("companion {} ({})", if l.companion_enabled { "on" } else { "off: YouTube on this server answers 503" }, c.base)
     });
     Ok(())
 }
