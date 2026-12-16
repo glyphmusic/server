@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.10 - 2026-12-16
+
+- When you sign in on a new device, you can continue with the account open on id.glyph.my or choose another account.
+
 ## 0.17.9 - 2026-12-16
 
 - Fixed missing CORS headers that prevented Glyph from showing plugin download counts and automatically installing seasonal themes such as Jolly.

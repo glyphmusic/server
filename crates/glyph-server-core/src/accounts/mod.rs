@@ -377,6 +377,11 @@ struct LoginIdReq {
     login_id: String,
 }
 #[derive(Deserialize)]
+struct ContinueReq {
+    login_id: String,
+    handle: Option<String>,
+}
+#[derive(Deserialize)]
 struct RegisterVerifyReq {
     login_id: String,
     client_data_json: String,

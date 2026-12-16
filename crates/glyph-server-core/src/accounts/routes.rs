@@ -374,13 +374,24 @@ impl Accounts {
             }
             ("/v1/account/login/continue", Method::Post) => {
                 self.limit(svc, &format!("acct-cont:{ip}"), 20, 600).await?;
-                let r: LoginIdReq = json_body(req, 4096)?;
+                let r: ContinueReq = json_body(req, 4096)?;
                 let login = self.pending(svc, &r.login_id).await?;
                 if login.link || login.user_id.is_some() {
                     return Err(ApiErr::bad_request("this sign-in is already finished"));
                 }
-                let (token, user) = self.remembered(req, now).await
-                    .ok_or_else(|| ApiErr::new(401, "remember_expired", "sign in again"))?;
+                // A different tab may have changed accounts since the page loaded.
+                let expired = || ApiErr::new(401, "remember_expired", "sign in again");
+                if req.header("authorization").is_some() {
+                    let a = self.auth(svc, req).await?;
+                    if r.handle.as_deref() != Some(a.user.handle.as_str()) {
+                        return Err(expired());
+                    }
+                    return self.approve_login(login, &a.user, None).await;
+                }
+                let (token, user) = self.remembered(req, now).await.ok_or_else(expired)?;
+                if r.handle.is_some_and(|h| h != user.handle) {
+                    return Err(expired());
+                }
                 // One use per token: a fresh one replaces it.
                 let _ = self.store.mcp_delete(REMEMBER_SCOPE, &hash(&token)).await;
                 self.approve_on_page(req, now, login, &user, None).await
@@ -404,9 +415,16 @@ impl Accounts {
                 } else {
                     false
                 };
-                let remembered = if login.link { None } else { self.remembered(req, now).await.map(|(_, u)| u.handle) };
+                let remembered = if login.link {
+                    None
+                } else if req.header("authorization").is_some() {
+                    Some(self.auth(svc, req).await?.user.handle)
+                } else {
+                    self.remembered(req, now).await.map(|(_, u)| u.handle)
+                };
                 Ok(Response::json(200, &serde_json::json!({
                     "remembered": remembered,
+                    "web_session": !login.link && req.header("authorization").is_some(),
                     "link": login.link,
                     "handle": if login.link { login.pending_handle.clone() } else { None },
                     "has_password": has_password,
