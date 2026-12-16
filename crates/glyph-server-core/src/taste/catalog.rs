@@ -8,7 +8,7 @@ use crate::merge::plain_words;
 use crate::providers::{build_url, deezer, fetch_json, lastfm};
 use crate::traits::{with_timeout, HttpRequest, Services};
 use glyph_protocol::taste::{
-    builtin_artist_genres, classify_tags_full, ArtistTags, TasteTagsRequest, TasteTagsResponse,
+    artist_genres, builtin_artist_genres, classify_tags_full, ArtistTags, TasteTagsRequest, TasteTagsResponse,
 };
 use glyph_protocol::{SimilarResponse, Track};
 use serde::Deserialize;
@@ -246,16 +246,12 @@ async fn fetch_deezer_tags(svc: &Services, artist: &str) -> (Vec<String>, Vec<St
     (tags, similar)
 }
 
-pub(super) fn fill_builtin_fallback(norm: &str, item: &mut ArtistTags) {
-    if item.genres.is_empty() {
-        if let Some(gs) = builtin_artist_genres(norm) {
-            let raw: Vec<String> = gs.iter().map(|s| (*s).to_string()).collect();
-            let (fg, fm, _, _) = classify_tags_full(&raw, &item.artist);
-            item.genres = fg;
-            if item.moods.is_empty() {
-                item.moods = fm;
-            }
-        }
+/// Reuse raw tags from the existing 30-day cache, including older entries
+/// that only exposed broad genres. No provider refresh is needed.
+pub(super) fn refine_artist_tags(norm: &str, item: &mut ArtistTags) {
+    item.genres = artist_genres(norm, &item.genres, &item.tags);
+    if item.moods.is_empty() && !item.genres.is_empty() {
+        item.moods = classify_tags_full(&item.genres, &item.artist).1;
     }
 }
 
@@ -270,7 +266,7 @@ pub async fn lookup_artist_tags(svc: &Services, artist: &str) -> ArtistTags {
     let key = format!("tastetag:v1:{norm}");
     if let Some(mut hit) = cache::get_json::<ArtistTags>(&*svc.cache, &key).await {
         hit.artist = trimmed.to_string();
-        fill_builtin_fallback(&norm, &mut hit);
+        refine_artist_tags(&norm, &mut hit);
         return hit;
     }
 
@@ -303,7 +299,7 @@ pub async fn lookup_artist_tags(svc: &Services, artist: &str) -> ArtistTags {
         tags,
         similar,
     };
-    fill_builtin_fallback(&norm, &mut item);
+    refine_artist_tags(&norm, &mut item);
     let ttl = if item.genres.is_empty() && item.tags.is_empty() && item.similar.is_empty() {
         TAG_MISS_TTL_S
     } else {
@@ -321,7 +317,7 @@ pub(super) async fn cached_or_builtin_tags(svc: &Services, artist: &str) -> Opti
     }
     let key = format!("tastetag:v1:{norm}");
     if let Some(mut hit) = cache::get_json::<ArtistTags>(&*svc.cache, &key).await {
-        fill_builtin_fallback(&norm, &mut hit);
+        refine_artist_tags(&norm, &mut hit);
         return Some(hit);
     }
     let gs = builtin_artist_genres(&norm)?;

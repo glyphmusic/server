@@ -2,7 +2,7 @@
 
 use super::catalog::{
     cached_or_builtin_tags, fetch_artist_top_tracks, fetch_chart_cached, fetch_similar_tracks_cached,
-    fill_builtin_fallback, lookup_artist_tags,
+    refine_artist_tags, lookup_artist_tags,
 };
 use super::intent::{analyze_session_intent, bucket_aligned_moods};
 use super::misfits::{self, genre_place, place_key};
@@ -245,7 +245,7 @@ pub async fn recommend(
         let k = canonical_artist_key(&artist);
         if let Some(mut hit) = cached {
             hit.artist = artist;
-            fill_builtin_fallback(&k, &mut hit);
+            refine_artist_tags(&k, &mut hit);
             tags_by_artist.insert(k, hit);
         } else if to_fetch_live.len() < svc.config.budget().live_tag_lookups() {
             to_fetch_live.push(artist);

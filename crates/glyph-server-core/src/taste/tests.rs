@@ -56,6 +56,16 @@ fn tags_batch_merges_lastfm_and_deezer_with_eras_and_single_objects() {
     assert_eq!(item.eras, vec!["2010s"]);
     assert!(item.similar.contains(&"Pond".to_string()) && item.similar.contains(&"Unknown Mortal Orchestra".to_string()));
 
+    let legacy = glyph_protocol::taste::ArtistTags {
+        artist: "Example".into(),
+        genres: vec!["Electronic".into(), "Techno".into()],
+        tags: vec!["electronic".into(), "melodic techno".into()],
+        ..Default::default()
+    };
+    block_on(cache::put_json(&*h.svc.cache, "tastetag:v1:example", &legacy, DAY));
+    let cached = block_on(tags_batch(&h.svc, TasteTagsRequest { artists: vec!["Example".into()] })).unwrap();
+    assert_eq!(cached.items[0].genres, ["Melodic Techno"]);
+
     let h2 = harness(all_secrets());
     h2.http.on("ws.audioscrobbler.com", 200, r#"{"toptags":{"tag":{"name":"shoegaze","count":"50"}},"similarartists":{"artist":{"name":"Slowdive"}}}"#);
     let resp2 = block_on(tags_batch(&h2.svc, TasteTagsRequest { artists: vec!["My Bloody Valentine".into()] })).unwrap();

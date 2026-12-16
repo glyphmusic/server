@@ -394,6 +394,8 @@ pub trait AccountStore: MaybeSendSync {
     async fn login(&self, id: &str) -> StoreResult<Option<Login>>;
     async fn login_by_code(&self, user_code: &str) -> StoreResult<Option<Login>>;
     async fn claim_login(&self, login: &Login) -> StoreResult<bool>;
+    /// Atomically create both mailbox rows only if neither key exists.
+    async fn insert_supporter_claim(&self, tx: (&str, &str, &str, u64), code: (&str, &str, &str, u64)) -> StoreResult<bool>;
     async fn consume_entry(&self, scope: &str, key: &str, expected: &str) -> StoreResult<bool>;
     async fn reserve_storage(&self, user: &str, owner: &str, now: u64) -> StoreResult<bool>;
     async fn delete_login(&self, id: &str) -> StoreResult<()>;
@@ -963,6 +965,15 @@ impl AccountStore for MemStore {
             return Ok(false);
         }
         Ok(m.logins.remove(&login.id).is_some())
+    }
+    async fn insert_supporter_claim(&self, tx: (&str, &str, &str, u64), code: (&str, &str, &str, u64)) -> StoreResult<bool> {
+        let mut m = self.m.lock().unwrap();
+        let a = (tx.0.to_owned(), tx.1.to_owned());
+        let b = (code.0.to_owned(), code.1.to_owned());
+        if m.mailbox.contains_key(&a) || m.mailbox.contains_key(&b) { return Ok(false); }
+        m.mailbox.insert(a, (tx.2.into(), tx.3));
+        m.mailbox.insert(b, (code.2.into(), code.3));
+        Ok(true)
     }
     async fn consume_entry(&self, scope: &str, key: &str, expected: &str) -> StoreResult<bool> {
         let mut m = self.m.lock().unwrap();

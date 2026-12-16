@@ -18,8 +18,8 @@ pub(super) const STARTER_ARTISTS: &[(&str, &str)] = &[
     ("Tame Impala", "Indie"),
     ("Arctic Monkeys", "Indie Rock"),
     ("Men I Trust", "Dream Pop"),
-    ("Daft Punk", "Electronic"),
-    ("Fred again..", "Electronic"),
+    ("Daft Punk", "French House"),
+    ("Fred again..", "House"),
     ("Kaytranada", "House"),
     ("Kendrick Lamar", "Hip-Hop"),
     ("Tyler, The Creator", "Hip-Hop"),
@@ -42,7 +42,7 @@ pub(super) const STARTER_ARTISTS: &[(&str, &str)] = &[
     ("Hans Zimmer", "Soundtrack"),
     ("Ludovico Einaudi", "Classical"),
     ("Gorillaz", "Alternative"),
-    ("Flume", "Electronic"),
+    ("Flume", "Future Bass"),
 ];
 
 #[derive(Deserialize)]
