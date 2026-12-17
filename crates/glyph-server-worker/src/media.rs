@@ -7,6 +7,29 @@ use worker::{Context, Fetch, Headers, RequestInit, RequestRedirect, Response, Re
 const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 200 * 1024 * 1024;
 
+// Keep diagnostics across the Worker boundary without forwarding an upstream
+// error page, signed media URL or arbitrary response headers to the app.
+fn companion_error(upstream: &Response) -> Result<Response> {
+    use glyph_errors::codes;
+    let status = upstream.status_code();
+    let (status, code, message) = match status {
+        401 | 403 => (503, codes::GX_SRV_009, "Companion unavailable"),
+        404 | 413 | 416 | 429 => return Response::error("Media unavailable", status),
+        _ => match upstream.headers().get("x-glyph-error-code")?.as_deref() {
+            Some(codes::GX_CMP_009) => (502, codes::GX_CMP_009, "YouTube denied media access"),
+            Some(codes::GX_CMP_010) => (502, codes::GX_CMP_010, "Invalid YouTube media range"),
+            Some(codes::GX_CMP_005) => (502, codes::GX_CMP_005, "YouTube media lookup failed"),
+            _ => (502, codes::GX_SRV_021, "Media transfer failed"),
+        },
+    };
+    let mut out = Response::from_json(&serde_json::json!({
+        "code": code, "error_code": code, "message": message,
+    }))?.with_status(status);
+    out.headers_mut().set("x-glyph-error-code", code)?;
+    out.headers_mut().set("cache-control", "no-store")?;
+    Ok(out)
+}
+
 /// Streams `/v1/video/youtube/{id}` directly from the companion with HTTP Range
 /// support, bypassing R2 and the 32 MiB audio cache.
 pub async fn handle_video(
@@ -52,13 +75,7 @@ pub async fn handle_video(
     let upstream = Fetch::Request(worker::Request::new_with_init(&target, &init)?).send().await?;
     let status = upstream.status_code();
     if !matches!(status, 200 | 206) {
-        // 401: the companion refused the Worker, not an expired video link.
-        let mapped = match status {
-            401 => 503,
-            403 | 404 => status,
-            _ => 502,
-        };
-        return Response::error("video upstream denied the request", mapped);
+        return companion_error(&upstream);
     }
     if let Some(ct) = upstream.headers().get("content-type")? {
         if !(ct.starts_with("video/") || ct.starts_with("application/octet-stream")) {
@@ -232,7 +249,7 @@ pub async fn handle(
             Some(raw) => {
                 let Some(quality)=media::AudioVariant::parse(raw) else { return Response::error("invalid audio quality",400); };
                 if let (Ok(db),Ok(bucket))=(env.d1("GLYPH_DB"),env.bucket("GLYPH_CACHE").or_else(|_| env.bucket("GLYPH_COVERS"))) {
-                    match super::variants::cached(ctx,&db,bucket,id,quality,range.as_deref(),req.method()==worker::Method::Head,svc.config.audio_cache_days).await {
+                    match super::variants::cached(ctx,db,bucket,id,quality,range.as_deref(),req.method()==worker::Method::Head,svc.config.audio_cache_days).await {
                         Ok(Some(hit)) => return Ok(hit),
                         Ok(None) => {},
                         Err(_) => worker::console_error!("audio chunk cache lookup failed; using companion"),
@@ -453,11 +470,8 @@ pub async fn handle(
         return Ok(upstream.with_status(206).with_headers(headers));
     }
     if upstream.status_code() != 200 {
-        // The app reads 401/403 as an expired link and fetches a new one.
-        // From the companion they mean it refused the Worker (signature,
-        // clock, paused): a new link would fail the same way.
+        if companion { return companion_error(&upstream); }
         let status = match upstream.status_code() {
-            401 | 403 if companion => 503,
             401 | 403 | 404 => upstream.status_code(),
             _ => 502,
         };

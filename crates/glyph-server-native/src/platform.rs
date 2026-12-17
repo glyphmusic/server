@@ -224,7 +224,7 @@ impl CommandRunner for TokioCommands {
 }
 
 impl TokioCommands {
-    async fn run_once(program: &str, args: &[String], timeout_ms: u64) -> Result<Vec<u8>, CommandError> {
+    pub(crate) async fn run_once(program: &str, args: &[String], timeout_ms: u64) -> Result<Vec<u8>, CommandError> {
         use tokio::io::AsyncReadExt;
         let mut child = tokio::process::Command::new(program)
             .args(args)

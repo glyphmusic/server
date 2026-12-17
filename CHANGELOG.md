@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Resume interrupted YouTube audio and video from the first missing byte. Validate the offset, size and stream identity before joining parts, including during transcoding.
+- The companion can retry YouTube lookups and media requests through a local Cloudflare One proxy. The Worker preserves media error codes and retries failed cache reads. Confirmed missing chunks can be filled again.
+
 ## 0.17.10 - 2026-12-16
 
 - When you sign in on a new device, you can continue with the account open on id.glyph.my or choose another account.

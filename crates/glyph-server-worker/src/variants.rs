@@ -3,6 +3,9 @@ use futures::StreamExt;
 use glyph_server_core::{chunks::{Manifest,Window,CHUNK_BYTES},media::{AudioVariant,byte_range}};
 use worker::{Bucket,D1Database,Headers,Response,Result,wasm_bindgen::JsValue};
 
+pub const FORGET_MISSING_PART: &str = r#"DELETE FROM audio_cache
+WHERE key=?1 AND key GLOB 'audio/youtube/*' AND state='ready' AND generation=?2"#;
+
 pub const RESERVE_GROUP: &str = r#"WITH
 parts AS MATERIALIZED (SELECT json_extract(value,'$.key') AS key,json_extract(value,'$.size') AS size FROM json_each(?1)),
 missing AS MATERIALIZED (SELECT * FROM parts WHERE NOT EXISTS(SELECT 1 FROM audio_cache WHERE key=parts.key)),
@@ -15,7 +18,7 @@ ON CONFLICT(key) DO NOTHING"#;
 fn s(v:&str)->JsValue {JsValue::from_str(v)}
 fn n(v:u64)->JsValue {JsValue::from_f64(v as f64)}
 
-async fn piece(bucket:&Bucket,key:&str,w:&Window)->Result<Vec<u8>> {
+async fn read_piece(bucket:&Bucket,key:&str,w:&Window)->Result<Vec<u8>> {
     let obj=bucket.get(key).range(worker::Range::OffsetWithLength{offset:w.offset,length:w.length}).execute().await?
         .ok_or_else(||worker::Error::RustError("audio chunk unavailable".into()))?;
     let bytes=obj.body().ok_or_else(||worker::Error::RustError("audio chunk empty".into()))?.bytes().await?;
@@ -23,7 +26,25 @@ async fn piece(bucket:&Bucket,key:&str,w:&Window)->Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub async fn cached(ctx:&worker::Context,db:&D1Database,bucket:Bucket,id:&str,quality:AudioVariant,range:Option<&str>,head:bool,days:u32)->Result<Option<Response>> {
+async fn piece(db:&D1Database,bucket:&Bucket,key:&str,w:&Window)->Result<Vec<u8>> {
+    if let Ok(bytes) = read_piece(bucket,key,w).await { return Ok(bytes); }
+    // Retry an interrupted R2 read before breaking a live stream. Only a
+    // confirmed missing object can invalidate the ready row. A concurrent
+    // replacement or pending upload must keep its reservation.
+    let result = read_piece(bucket,key,w).await;
+    if result.is_err() {
+        let generation = db.prepare("SELECT generation FROM audio_cache WHERE key=?1 AND state='ready'")
+            .bind(&[s(key)])?.first::<String>(Some("generation")).await?;
+        if let Some(generation) = generation {
+            if matches!(bucket.head(key).await, Ok(None)) {
+                db.prepare(FORGET_MISSING_PART).bind(&[s(key),s(&generation)])?.run().await?;
+            }
+        }
+    }
+    result
+}
+
+pub async fn cached(ctx:&worker::Context,db:D1Database,bucket:Bucket,id:&str,quality:AudioVariant,range:Option<&str>,head:bool,days:u32)->Result<Option<Response>> {
     #[derive(serde::Deserialize)]struct Row{manifest:String,created:u64,ready_parts:usize}
     let row=db.prepare(
         "SELECT v.manifest, v.created,
@@ -57,7 +78,7 @@ pub async fn cached(ctx:&worker::Context,db:&D1Database,bucket:Bucket,id:&str,qu
     if head{return Ok(Some(Response::empty()?.with_status(status).with_headers(headers)));}
     let mut windows=manifest.windows(start,end).unwrap().into_iter();
     let first=windows.next().unwrap();
-    let first=match piece(&bucket,&manifest.parts[first.part].key,&first).await{Ok(bytes)=>bytes,Err(_)=>return Ok(None)};
+    let first=match piece(&db,&bucket,&manifest.parts[first.part].key,&first).await{Ok(bytes)=>bytes,Err(_)=>return Ok(None)};
     // Count popularity per song, so its later chunks do not look artificially cold.
     if start == 0 {
         let touch=db.prepare("UPDATE audio_cache SET hits=MIN(hits+1,2147483647),last_access=?1 WHERE state='ready' AND key IN(SELECT value FROM json_each(?2))")
@@ -65,9 +86,10 @@ pub async fn cached(ctx:&worker::Context,db:&D1Database,bucket:Bucket,id:&str,qu
         ctx.wait_until(async move { let _=touch.run().await; });
     }
     let bucket=Rc::new(bucket);
+    let db=Rc::new(db);
     let remaining=futures::stream::iter(windows).then(move|w|{
-        let bucket=bucket.clone();let key=manifest.parts[w.part].key.clone();
-        async move{piece(&bucket,&key,&w).await}
+        let db=db.clone();let bucket=bucket.clone();let key=manifest.parts[w.part].key.clone();
+        async move{piece(&db,&bucket,&key,&w).await}
     });
     let stream=futures::stream::once(async{Ok(first)}).chain(remaining);
     Ok(Some(Response::from_stream(stream)?.with_status(status).with_headers(headers)))

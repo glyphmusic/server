@@ -10,12 +10,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 def sql(module, name):
-    source = (ROOT / "src" / module).read_text()
+    source = (ROOT / "src" / module).read_text(encoding="utf-8-sig")
     return re.search(r"pub const " + name + r': &str = r#"([\s\S]*?)"#;', source).group(1)
 
 def setup(db):
     for migration in sorted((ROOT / "migrations").glob("*.sql")):
-        db.executescript(migration.read_text())
+        db.executescript(migration.read_text(encoding="utf-8-sig"))
     db.execute("UPDATE audio_cache_inventory SET ready=1")
     db.execute("INSERT INTO server_settings VALUES ('limits',?)", (json.dumps({"audio_cache_max_gb": 1, "d1_max_mb": 500}),))
     db.commit()
@@ -91,12 +91,15 @@ class Storage(unittest.TestCase):
         payload=json.dumps([{"key":"audio/confirmed","size":100,"created":1000,"generation":"mine"}])
         self.db.execute(sql("audio_cache.rs","OBSERVE"),(payload,9000))
         self.assertEqual(self.db.execute("SELECT state FROM audio_cache").fetchone()[0],"ready")
-    def test_quality_warming_lease_deduplicates_and_expires(self):
-        query=sql("variants.rs","LEASE")
-        self.assertIsNotNone(self.db.execute(query,("video",91000,1000)).fetchone())
-        self.assertIsNone(self.db.execute(query,("video",92000,2000)).fetchone())
-        self.assertIsNotNone(self.db.execute(query,("video",182000,92000)).fetchone())
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audio_variant_jobs").fetchone()[0],1)
+    def test_missing_part_never_releases_a_replacement_or_pending_upload(self):
+        query = sql("variants.rs", "FORGET_MISSING_PART")
+        key = "audio/youtube/video/high/version/0001"
+        self.reserve(key, 1024, "first")
+        self.assertEqual(self.db.execute(query, (key, "first")).rowcount, 0)
+        self.db.execute("UPDATE audio_cache SET state='ready', generation='replacement' WHERE key=?", (key,))
+        self.assertEqual(self.db.execute(query, (key, "first")).rowcount, 0)
+        self.assertEqual(self.db.execute(query, (key, "replacement")).rowcount, 1)
+        self.assertIsNotNone(self.reserve(key, 1024, "repair"))
     def test_parallel_reservations_cannot_exceed_r2_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp)/"db.sqlite")

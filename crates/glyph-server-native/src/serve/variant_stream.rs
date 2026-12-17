@@ -11,6 +11,7 @@ struct Output {
     chunks: Vec<Bytes>,
     size: usize,
     done: Option<bool>,
+    source_failure: Option<youtube::Failure>,
 }
 struct Job {
     output: Mutex<Output>,
@@ -96,6 +97,7 @@ pub(super) async fn companion_variant(
     background: bool,
 ) -> Response {
     let key = format!("{id}/{}", variant.name());
+    let mut permit = Some(permit);
     let job = {
         let mut active = jobs().lock().unwrap();
         // The job lock also covers completion/cache publication, avoiding a
@@ -135,6 +137,7 @@ pub(super) async fn companion_variant(
             let job = Arc::new(Job::new());
             active.insert(key.clone(), job.clone());
             let (svc, id, task_job) = (svc.clone(), id.to_string(), job.clone());
+            let permit = permit.take().unwrap();
             tokio::spawn(async move {
                 let job = task_job;
                 let (_encoder, _background) = (encoder, bg);
@@ -173,6 +176,19 @@ pub(super) async fn companion_variant(
             job
         }
     };
+    drop(permit);
+    // Hold HTTP headers until we have audio or a concrete source error.
+    // Otherwise an upstream 403 becomes an empty 200 for every joined reader.
+    let mut changed = job.changed.subscribe();
+    loop {
+        {
+            let out = job.output.lock().unwrap();
+            if let Some(err) = out.source_failure { return err.response(); }
+            if !out.chunks.is_empty() { break; }
+            if out.done.is_some() { return plain(StatusCode::BAD_GATEWAY, "audio encoding failed"); }
+        }
+        if changed.changed().await.is_err() { return plain(StatusCode::BAD_GATEWAY, "audio encoder stopped"); }
+    }
     let response = job.response();
     if background {
         // Preparation callers need a complete representation with known size.
@@ -214,22 +230,17 @@ fn pipe_format(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 async fn encode(
-    svc: &Services,
+    svc: &Arc<Services>,
     id: &str,
     variant: glyph_server_core::media::AudioVariant,
     permit: tokio::sync::OwnedSemaphorePermit,
     job: &Job,
 ) -> Result<(), std::io::Error> {
-    let error = || std::io::Error::other("audio encoding failed");
-    let url = audio_url(svc, glyph_protocol::ProviderId::YouTube, id)
-        .await
-        .map_err(|_| error())?;
-    let mut slot = Some(permit);
-    let response = fetch_upstream_audio(&url, None, &mut slot).await;
-    let response = retry_stale_youtube(svc, id, None, response, &mut slot).await;
-    if response.status() != StatusCode::OK {
-        return Err(error());
-    }
+    let response = youtube::try_stream(svc.clone(), id, None, None, permit)
+        .await.map_err(|err| {
+            job.output.lock().unwrap().source_failure = Some(err);
+            std::io::Error::other("audio source unavailable")
+        })?;
     transcode(response.into_body().into_data_stream(), variant, job).await
 }
 async fn transcode(
@@ -415,6 +426,7 @@ mod tests {
         let job = Arc::new(Job::new());
         jobs().lock().unwrap().insert(key.clone(), job.clone());
         let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        job.append(Bytes::from_static(b"one shared ")).unwrap();
         let a = companion_variant(
             &svc,
             id,
@@ -436,7 +448,7 @@ mod tests {
             2,
             "joined readers must not retain encoder/source slots"
         );
-        job.append(Bytes::from_static(b"one shared encode"))
+        job.append(Bytes::from_static(b"encode"))
             .unwrap();
         job.finish(true);
         for response in [a, b] {
