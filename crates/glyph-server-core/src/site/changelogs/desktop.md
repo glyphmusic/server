@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.20.3 - 2026-12-17
+
+- On Windows, Glyph now quits properly when another program (such as an installer or `taskkill`) asks it to close. Before, it could keep playing with no window.
+
+## 0.20.2 - 2026-12-17
+
+- On Windows, Glyph asks WebView2 to use less memory after a few seconds in the background when background throttling is on.
+- Minimizing Glyph now lets the main window go to sleep while music keeps playing. Restoring the window wakes it again.
+
+## 0.20.1 - 2026-12-17
+
+- Browsing albums and artists uses less memory. Glyph loads artwork near the visible area and picks a resolution suited to its display size.
+- Small covers that load quickly appear without a loading animation.
+- Liquid Glass releases its graphics resources when you close the last view that uses its controls.
+
 ## 0.20.0 - 2026-12-17
 
 - Glyph loads pages and panels on demand and shows long queues in batches of 40 songs.
