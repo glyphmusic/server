@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.20.0 - 2026-12-17
+
+- Glyph loads pages and panels on demand and shows long queues in batches of 40 songs.
+
+- Liquid Glass uses rust-glass sliders, switches, tab bars and segmented controls on WebGPU. Adjust Liquidity in Appearance > Beta. Icon buttons stay round on hover, and dropdowns show one scrollbar.
+
+- Storage, sync, network, download, plugin and update errors now identify more causes. Failed background saves and incomplete downloads show a code in the error history.
+- Jolly snow particles appear only while its look is active.
+
+- Interrupted streams resume from the missing audio. A dropped connection or an early end during playback keeps the current song selected so you can resume if recovery fails.
+- Playback errors now distinguish expired sessions, access denials, rate limits, timeouts, damaged transfers and decoder failures. The error history keeps the cause even when Glyph skips an unavailable song.
+
 ## 0.19.9 - 2026-12-16
 
 - In Settings > Appearance, customize Liquid Glass or use the Apple Music layout independently. On phones, collapse the mini player to its cover.

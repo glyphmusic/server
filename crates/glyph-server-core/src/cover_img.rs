@@ -99,7 +99,11 @@ pub async fn serve(svc: &Services, req: &Request, data_saver: bool) -> Result<Re
         },
         None => fetch(svc, &source).await?,
     };
-    let bytes = make_size(&original, size).ok_or_else(|| ApiErr::new(502, "bad_upstream", "cover could not be read"))?;
+    let bytes = svc
+        .rt
+        .run_blocking(Box::new(move || make_size(&original, size)))
+        .await
+        .ok_or_else(|| ApiErr::new(502, "bad_upstream", "cover could not be read"))?;
     // Kept for every later ask; stored after the answer went out.
     let (cache, kept) = (svc.cache.clone(), bytes.clone());
     svc.rt.defer(Box::pin(async move { cache.put(&key, kept, KEEP_S).await })).await;
