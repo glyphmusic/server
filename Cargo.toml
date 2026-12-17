@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.10"
+version = "0.18.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/glyphmusic/server"
@@ -38,3 +38,9 @@ lto = true
 codegen-units = 1
 # Symbols must stay: wasm-bindgen (Worker build) needs the externref table exports.
 strip = "debuginfo"
+
+# Native server binary has no WASM size limit; optimize the full crate graph
+# (including glyph-server-core and image) for throughput with `--profile release-native`.
+[profile.release-native]
+inherits = "release"
+opt-level = 3

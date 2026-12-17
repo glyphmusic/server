@@ -175,53 +175,217 @@ async fn lookup_cover_meta(
         queries.push(clean_query);
     }
 
+    const HEDGE_DELAY_MS: u64 = 400;
     let mut fallback_album: Option<String> = own_album;
-    // 1. Deezer
-    if svc.config.provider_enabled(ProviderId::Deezer) {
-        for q in &queries {
-            if let Ok(hits) = crate::search::search_provider(svc, ProviderId::Deezer, q).await {
-                if let Some((cover, album)) = pick(hits, false) {
-                    let resolved_cover = cover.or_else(|| own.as_ref().filter(|u| !crate::merge::is_youtube_cover(u)).cloned());
-                    if resolved_cover.is_some() {
-                        return (resolved_cover, album.or(fallback_album));
-                    }
-                    if fallback_album.is_none() {
-                        fallback_album = album;
+    // Stage 1: Deezer first, hedging to Apple Music/iTunes only if Deezer
+    // misses or takes longer than HEDGE_DELAY_MS. Fast Deezer hits never call
+    // iTunes, preserving iTunes rate limits and Worker subrequest budgets.
+    // Returns `(cover, winning_query_album, earlier_album_only)` so album
+    // fallback priority across queries and providers stays identical to sequential.
+    let stage1 = {
+        let deezer_fut = async {
+            if !svc.config.provider_enabled(ProviderId::Deezer) {
+                return (None, None, None);
+            }
+            let mut album_only = None;
+            for q in &queries {
+                if let Ok(hits) = crate::search::search_provider(svc, ProviderId::Deezer, q).await {
+                    if let Some((cover, album)) = pick(hits, false) {
+                        let resolved_cover = cover.or_else(|| own.as_ref().filter(|u| !crate::merge::is_youtube_cover(u)).cloned());
+                        if resolved_cover.is_some() {
+                            return (resolved_cover, album, album_only);
+                        }
+                        if album_only.is_none() {
+                            album_only = album;
+                        }
                     }
                 }
             }
-        }
-    }
-    // 2. Apple Music / iTunes (keyless, broad official catalog)
-    let mut itunes_track = track.clone();
-    itunes_track.title = clean_title_raw.clone();
-    if let Some(Ok(Some((cover, album)))) = crate::traits::with_timeout(
-        &*svc.rt,
-        svc.config.provider_timeout_ms,
-        providers::itunes::lookup_cover(svc, &itunes_track),
-    )
-    .await
-    {
-        return (Some(cover), album.or(fallback_album));
-    }
-    // 3. Spotify, SoundCloud, Audius (covers official + indie/underground catalogs)
-    for provider in [ProviderId::Spotify, ProviderId::SoundCloud, ProviderId::Audius] {
-        if !svc.config.provider_enabled(provider) {
-            continue;
-        }
-        for q in &queries {
-            if let Ok(hits) = crate::search::search_provider(svc, provider, q).await {
-                if let Some((cover, album)) = pick(hits, false) {
-                    let resolved_cover = cover.or_else(|| own.as_ref().filter(|u| !crate::merge::is_youtube_cover(u)).cloned());
-                    if resolved_cover.is_some() {
-                        return (resolved_cover, album.or(fallback_album));
+            (None, None, album_only)
+        };
+        let itunes_fut = async {
+            let mut itunes_track = track.clone();
+            itunes_track.title = clean_title_raw.clone();
+            crate::traits::with_timeout(
+                &*svc.rt,
+                svc.config.provider_timeout_ms,
+                providers::itunes::lookup_cover(svc, &itunes_track),
+            )
+            .await
+        };
+        let hedge_fut = svc.rt.sleep(HEDGE_DELAY_MS);
+        futures::pin_mut!(deezer_fut, itunes_fut, hedge_fut);
+        let mut dz_done: Option<(Option<String>, Option<String>, Option<String>)> = None;
+        let mut it_started = false;
+        let mut it_done: Option<Option<Result<Option<(String, Option<String>)>, _>>> = None;
+        futures::future::poll_fn(|cx| {
+            use std::future::Future;
+            use std::task::Poll;
+            if dz_done.is_none() {
+                if let Poll::Ready(res) = deezer_fut.as_mut().poll(cx) {
+                    if res.0.is_some() {
+                        return Poll::Ready(Some(res));
                     }
-                    if fallback_album.is_none() {
-                        fallback_album = album;
-                    }
+                    dz_done = Some(res);
+                    it_started = true;
                 }
             }
+            if !it_started && hedge_fut.as_mut().poll(cx).is_ready() {
+                it_started = true;
+            }
+            if it_started && it_done.is_none() {
+                if let Poll::Ready(res) = itunes_fut.as_mut().poll(cx) {
+                    it_done = Some(res);
+                }
+            }
+            if let (Some(dz), Some(it)) = (dz_done.as_ref(), it_done.as_ref()) {
+                let dz_album = dz.2.clone();
+                if let Some(Ok(Some((cover, album)))) = it {
+                    return Poll::Ready(Some((Some(cover.clone()), album.clone(), dz_album)));
+                }
+                return Poll::Ready(Some((None, None, dz_album)));
+            }
+            Poll::Pending
+        })
+        .await
+    };
+    if let Some((cover, win_album, own_album_only)) = stage1 {
+        if cover.is_some() {
+            return (cover, win_album.or(fallback_album).or(own_album_only));
         }
+        if fallback_album.is_none() {
+            fallback_album = own_album_only;
+        }
+    }
+
+    // Stage 2: Spotify, SoundCloud, Audius with staggered 400 ms hedging. Each
+    // next provider only starts if the prior provider misses or exceeds the
+    // hedge delay, and results resolve in strict provider priority order.
+    let stage2 = {
+        let probe = |provider: ProviderId| {
+            let queries = &queries;
+            let own = &own;
+            let pick = &pick;
+            async move {
+                if !svc.config.provider_enabled(provider) {
+                    return (None, None, None);
+                }
+                let mut album_only = None;
+                for q in queries {
+                    if let Ok(hits) = crate::search::search_provider(svc, provider, q).await {
+                        if let Some((cover, album)) = pick(hits, false) {
+                            let resolved_cover = cover.or_else(|| own.as_ref().filter(|u| !crate::merge::is_youtube_cover(u)).cloned());
+                            if resolved_cover.is_some() {
+                                return (resolved_cover, album, album_only);
+                            }
+                            if album_only.is_none() {
+                                album_only = album;
+                            }
+                        }
+                    }
+                }
+                (None, None, album_only)
+            }
+        };
+        let sp_fut = probe(ProviderId::Spotify);
+        let sc_fut = probe(ProviderId::SoundCloud);
+        let au_fut = probe(ProviderId::Audius);
+        let hedge1_fut = svc.rt.sleep(HEDGE_DELAY_MS);
+        let hedge2_fut = svc.rt.sleep(HEDGE_DELAY_MS);
+        futures::pin_mut!(sp_fut, sc_fut, au_fut, hedge1_fut, hedge2_fut);
+        let mut started: usize = 1;
+        let mut results: [Option<(Option<String>, Option<String>, Option<String>)>; 3] = [None, None, None];
+        futures::future::poll_fn(|cx| {
+            use std::future::Future;
+            use std::task::Poll;
+            loop {
+                let prev_started = started;
+                if results[0].is_none() {
+                    if let Poll::Ready(r) = sp_fut.as_mut().poll(cx) {
+                        results[0] = Some(r);
+                    }
+                }
+                // Check for a winning Spotify hit BEFORE advancing the hedge so
+                // SoundCloud is never started on the same poll Spotify wins.
+                if let Some((Some(cover), win_album, own_album_only)) = results[0].as_ref() {
+                    return Poll::Ready((
+                        Some(cover.clone()),
+                        win_album.clone(),
+                        own_album_only.clone(),
+                    ));
+                }
+                if started == 1 {
+                    if results[0].is_some() || hedge1_fut.as_mut().poll(cx).is_ready() {
+                        started = 2;
+                    }
+                }
+                if started >= 2 && results[1].is_none() {
+                    if let Poll::Ready(r) = sc_fut.as_mut().poll(cx) {
+                        results[1] = Some(r);
+                    }
+                }
+                // Check if Spotify missed and SoundCloud already won BEFORE
+                // advancing to Audius on the same poll.
+                if let (Some((None, _, sp_album)), Some((Some(cover), win_album, sc_album))) =
+                    (results[0].as_ref(), results[1].as_ref())
+                {
+                    return Poll::Ready((
+                        Some(cover.clone()),
+                        win_album.clone(),
+                        sp_album.clone().or_else(|| sc_album.clone()),
+                    ));
+                }
+                if started == 2 {
+                    if results[1].as_ref().is_some_and(|r| r.0.is_none())
+                        || (results[1].is_none() && hedge2_fut.as_mut().poll(cx).is_ready())
+                    {
+                        started = 3;
+                    }
+                }
+                if started >= 3 && results[2].is_none() {
+                    if let Poll::Ready(r) = au_fut.as_mut().poll(cx) {
+                        results[2] = Some(r);
+                    }
+                }
+
+                // Check full priority prefix once Audius is eligible.
+                let mut higher_album: Option<String> = None;
+                let mut pending = false;
+                for slot in &results {
+                    match slot {
+                        Some((Some(cover), win_album, own_album_only)) => {
+                            return Poll::Ready((
+                                Some(cover.clone()),
+                                win_album.clone(),
+                                higher_album.or_else(|| own_album_only.clone()),
+                            ));
+                        }
+                        Some((None, _, own_album_only)) => {
+                            if higher_album.is_none() {
+                                higher_album = own_album_only.clone();
+                            }
+                        }
+                        None => {
+                            pending = true;
+                            break;
+                        }
+                    }
+                }
+                if !pending {
+                    return Poll::Ready((None, None, higher_album));
+                }
+                if started == prev_started {
+                    return Poll::Pending;
+                }
+            }
+        })
+        .await
+    };
+    if stage2.0.is_some() {
+        return (stage2.0, stage2.1.or(fallback_album).or(stage2.2));
+    }
+    if fallback_album.is_none() {
+        fallback_album = stage2.2;
     }
     // 4. Last resort when the track itself has no cover at all: YouTube thumbnail.
     if allow_youtube_fallback && own.is_none() && svc.config.provider_enabled(ProviderId::YouTube) {

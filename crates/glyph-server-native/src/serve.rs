@@ -565,7 +565,14 @@ async fn media(server: &Server, path: &str, headers: &[(String, String)], method
             }
         }
     }
-    let url = if is_download && provider != glyph_protocol::ProviderId::YouTube {
+    let range = headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.as_str());
+    let Ok(permit) = audio_slots().clone().try_acquire_owned() else {
+        return plain(StatusCode::TOO_MANY_REQUESTS, "busy, retry later");
+    };
+    if provider == glyph_protocol::ProviderId::YouTube {
+        return youtube::stream(svc, &id, None, range, permit).await;
+    }
+    let url = if is_download {
         match media::download_url(&svc, provider, &id).await {
             Ok(Some(u)) => u,
             _ => return plain(StatusCode::FORBIDDEN, "download not allowed for this track"),
@@ -576,35 +583,10 @@ async fn media(server: &Server, path: &str, headers: &[(String, String)], method
             Err(_) => return plain(StatusCode::BAD_GATEWAY, "audio source unavailable"),
         }
     };
-    let range = headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.as_str());
-    let Ok(permit) = audio_slots().clone().try_acquire_owned() else {
-        return plain(StatusCode::TOO_MANY_REQUESTS, "busy, retry later");
-    };
-    let mut permit = Some(permit);
-    let out = fetch_upstream_audio(&url, range, &mut permit).await;
-    if provider == glyph_protocol::ProviderId::YouTube {
-        return retry_stale_youtube(&svc, &id, range, out, &mut permit).await;
-    }
-    out
+    fetch_upstream_audio(&url, range, permit).await
 }
 
-/// A cached YouTube URL the upstream refuses is dropped and resolved again once.
-async fn retry_stale_youtube(
-    svc: &glyph_server_core::Services,
-    id: &str,
-    range: Option<&str>,
-    out: Response,
-    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
-) -> Response {
-    if !matches!(out.status().as_u16(), 403 | 404) {
-        return out;
-    }
-    glyph_server_core::media::forget_audio_url(svc, id).await;
-    match audio_url(svc, glyph_protocol::ProviderId::YouTube, id).await {
-        Ok(url) => fetch_upstream_audio(&url, range, permit).await,
-        Err(_) => out,
-    }
-}
+mod youtube;
 
 /// `/v1/video/youtube/{id}`: streams a YouTube MP4 video with Range support.
 async fn video_media(server: &Server, path: &str, headers: &[(String, String)], method: Method, ip: Option<String>) -> Response {
@@ -624,42 +606,19 @@ async fn video_media(server: &Server, path: &str, headers: &[(String, String)], 
         return plain(StatusCode::BAD_REQUEST, "invalid video path");
     };
     let hd = request.query.get("stream") == Some("hd");
-    let url = match video_url(&svc, id, hd).await {
-        Ok(u) => u,
-        Err(_) => return plain(StatusCode::BAD_GATEWAY, "video source unavailable"),
-    };
     let range = headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.as_str());
     let Ok(permit) = audio_slots().clone().try_acquire_owned() else {
         return plain(StatusCode::TOO_MANY_REQUESTS, "busy, retry later");
     };
-    let mut permit = Some(permit);
-    let out = fetch_upstream_media(&url, range, MAX_VIDEO_BYTES, true, &mut permit).await;
-    if matches!(out.status().as_u16(), 403 | 404 | 502) {
-        media::forget_video_url(&svc, id, hd).await;
-        if let Ok(fresh) = video_url(&svc, id, hd).await {
-            return fetch_upstream_media(&fresh, range, MAX_VIDEO_BYTES, true, &mut permit).await;
-        }
+    youtube::stream(svc, id, Some(hd), range, permit).await
+}
+
+fn media_client(proxy: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::https(proxy)?);
     }
-    out
-}
-
-/// Streams one audio response from the provider. Byte ranges are forwarded
-/// upstream, so a seek only costs the requested bytes.
-/// Full `googlevideo.com` fetches are read in 1 MiB ranges because YouTube
-/// throttles non-ranged single-GET audio streams to ~25-35 KB/s.
-/// The permit moves into the body only on success, so a retry can reuse it.
-async fn fetch_upstream_audio(url: &str, range: Option<&str>, permit: &mut Option<tokio::sync::OwnedSemaphorePermit>) -> Response {
-    fetch_upstream_media(url, range, MAX_AUDIO_BYTES, false, permit).await
-}
-
-async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, expect_video: bool, permit: &mut Option<tokio::sync::OwnedSemaphorePermit>) -> Response {
-    const GOOGLEVIDEO_CHUNK: u64 = 1024 * 1024;
-    // Match r-dlp's client User-Agent on googlevideo.com so YouTube answers
-    // directly with 206 Partial Content instead of adding a 302 redirect RTT.
-    const GOOGLEVIDEO_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-    // Fetch on the extraction host: YouTube signatures can be bound to its IP.
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
-    let client = match CLIENT.get_or_init(|| reqwest::Client::builder()
+    builder
         .connect_timeout(std::time::Duration::from_secs(10))
         .read_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(300))
@@ -669,28 +628,24 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
         .http2_keep_alive_while_idle(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 5 && attempt.url().scheme() == "https" && attempt.url().host_str().is_some_and(|h| h.ends_with(".googlevideo.com")) { attempt.follow() } else { attempt.stop() }
-        })).build())
-    {
-        Ok(c) => c,
-        Err(_) => return plain(StatusCode::INTERNAL_SERVER_ERROR, "audio client unavailable"),
+        })).build()
+}
+
+async fn fetch_upstream_audio(url: &str, range: Option<&str>, permit: tokio::sync::OwnedSemaphorePermit) -> Response {
+    let Some(client) = youtube::client(false) else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "audio client unavailable");
     };
+    let max_bytes = MAX_AUDIO_BYTES;
     let explicit_range = range.filter(|r| r.len() <= 64 && r.starts_with("bytes="));
-    let is_googlevideo = url::Url::parse(url).ok().is_some_and(|u| u.host_str().is_some_and(|h| h.ends_with(".googlevideo.com")));
-    let chunked_googlevideo = explicit_range.is_none() && is_googlevideo;
     let mut req = client.get(url).header("accept-encoding", "identity");
-    if is_googlevideo {
-        req = req.header("user-agent", GOOGLEVIDEO_UA);
-    }
     if let Some(r) = explicit_range {
         req = req.header("range", r);
-    } else if chunked_googlevideo {
-        req = req.header("range", format!("bytes=0-{}", GOOGLEVIDEO_CHUNK - 1));
     }
     let resp = match req.send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let raw_status = r.status().as_u16();
-            tracing::warn!(status = raw_status, expect_video, "upstream media denied request");
+            tracing::warn!(status = raw_status, "upstream media denied request");
             let status = match raw_status {
                 401 | 403 | 404 => StatusCode::from_u16(raw_status).unwrap_or(StatusCode::BAD_GATEWAY),
                 _ => StatusCode::BAD_GATEWAY,
@@ -698,7 +653,7 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
             return plain(status, "audio upstream denied the request");
         }
         Err(err) => {
-            tracing::warn!(error = %err, expect_video, "upstream media fetch failed");
+            tracing::warn!(error = %err.without_url(), "upstream media fetch failed");
             return plain(StatusCode::BAD_GATEWAY, "audio upstream unavailable");
         }
     };
@@ -708,99 +663,13 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
         .cloned()
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     let allowed_ct = content_type.to_str().is_ok_and(|c| {
-        if expect_video {
-            c.starts_with("video/") || c.starts_with("application/octet-stream")
-        } else {
-            c.starts_with("audio/") || c.starts_with("video/") || c.starts_with("application/octet-stream")
-        }
+        c.starts_with("audio/") || c.starts_with("video/") || c.starts_with("application/octet-stream")
     });
     if !allowed_ct {
-        return plain(
-            StatusCode::BAD_GATEWAY,
-            if expect_video { "upstream did not return video" } else { "upstream did not return audio" },
-        );
+        return plain(StatusCode::BAD_GATEWAY, "upstream did not return audio");
     }
     let validators: Vec<_> = ["etag", "last-modified"].into_iter().filter_map(|key|
         resp.headers().get(key).cloned().map(|value| (key, value))).collect();
-
-    if chunked_googlevideo && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        let Some((first_start, first_end, full_total)) = resp
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|h| {
-                let (bounds, total) = h.strip_prefix("bytes ")?.split_once('/')?;
-                let (a, b) = bounds.split_once('-')?;
-                let (a, b, t) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
-                (a == 0 && a <= b && b < t).then_some((a, b, t))
-            })
-        else {
-            return plain(StatusCode::BAD_GATEWAY, "invalid upstream content range");
-        };
-        if full_total > max_bytes {
-            return plain(StatusCode::PAYLOAD_TOO_LARGE, "full media object exceeds size limit");
-        }
-        let mut out = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", content_type)
-            .header("cache-control", "no-store")
-            .header("accept-ranges", "bytes")
-            .header("content-length", full_total);
-        for (key, value) in validators { out = out.header(key, value); }
-        let permit = permit.take();
-        let next_start = first_end + 1;
-        // Reuse the resolved edge URL and User-Agent so subsequent chunks do
-        // not pay an extra 302 redirect RTT on googlevideo.com.
-        let url_owned = resp.url().to_string();
-        let client_clone = client.clone();
-        let first_stream = resp.bytes_stream().map(move |chunk| {
-            chunk.map_err(|_| std::io::Error::other("audio transfer failed"))
-        });
-        let rest_ranges: Vec<(u64, u64)> = if next_start < full_total {
-            (next_start..full_total)
-                .step_by(GOOGLEVIDEO_CHUNK as usize)
-                .map(|s| (s, (s + GOOGLEVIDEO_CHUNK).min(full_total) - 1))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let rest = futures::stream::iter(rest_ranges)
-            .map(move |(from, to)| {
-                let client = client_clone.clone();
-                let url = url_owned.clone();
-                async move {
-                    let resp = client
-                        .get(&url)
-                        .header("accept-encoding", "identity")
-                        .header("user-agent", GOOGLEVIDEO_UA)
-                        .header("range", format!("bytes={from}-{to}"))
-                        .send()
-                        .await
-                        .map_err(|_| std::io::Error::other("audio transfer failed"))?;
-                    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                        return Err(std::io::Error::other("upstream range denied"));
-                    }
-                    let want = (to - from + 1) as usize;
-                    let bytes = resp.bytes().await.map_err(|_| std::io::Error::other("audio transfer failed"))?;
-                    if bytes.len() != want {
-                        return Err(std::io::Error::other("short upstream range"));
-                    }
-                    Ok(bytes)
-                }
-            })
-            .buffered(2);
-        let mut received = first_start;
-        let combined = first_stream.chain(rest).map(move |chunk| {
-            let _ = &permit;
-            let chunk = chunk?;
-            received += chunk.len() as u64;
-            if received > full_total {
-                return Err(std::io::Error::other("audio exceeded expected size"));
-            }
-            Ok(chunk)
-        });
-        return out.body(Body::from_stream(combined)).unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "audio transfer failed"));
-    }
 
     let total = resp.content_length();
     if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -827,7 +696,6 @@ async fn fetch_upstream_media(url: &str, range: Option<&str>, max_bytes: u64, ex
     if let Some(cr) = content_range {
         out = out.header("content-range", cr);
     }
-    let permit = permit.take();
     let mut received = 0u64;
     let stream = resp.bytes_stream().map(move |chunk| {
         let _ = &permit;
@@ -982,40 +850,16 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
             }
             return companion_variant(&svc, id, variant, _permit, background).await;
         }
-        let url = match audio_url(&svc, glyph_protocol::ProviderId::YouTube, id).await {
-            Ok(u) => u,
-            Err(err) => {
-                tracing::warn!(%id, error = ?err, "companion audio URL lookup failed");
-                return plain(StatusCode::BAD_GATEWAY, "audio lookup failed");
-            }
-        };
-        let mut permit = Some(_permit);
         let range = headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.as_str());
-        let out = fetch_upstream_audio(&url, range, &mut permit).await;
-        return retry_stale_youtube(&svc, id, range, out, &mut permit).await;
+        return youtube::stream(svc, id, None, range, _permit).await;
     }
     if let Some(id) = path.strip_prefix("/internal/video/") {
         if method != Method::Get || !glyph_server_core::media::valid_video_id(id) {
             return plain(StatusCode::BAD_REQUEST, "invalid video request");
         }
         let hd = target.split_once('?').map(|(_, q)| glyph_server_core::params::Query::parse(q).get("stream") == Some("hd")).unwrap_or(false);
-        let url = match video_url(&svc, id, hd).await {
-            Ok(u) => u,
-            Err(err) => {
-                tracing::warn!(%id, hd, error = ?err, "companion video URL lookup failed");
-                return plain(StatusCode::BAD_GATEWAY, "video lookup failed");
-            }
-        };
-        let mut permit = Some(_permit);
         let range = headers.iter().find(|(k, _)| k == "range").map(|(_, v)| v.as_str());
-        let out = fetch_upstream_media(&url, range, MAX_VIDEO_BYTES, true, &mut permit).await;
-        if matches!(out.status().as_u16(), 403 | 404 | 502) {
-            glyph_server_core::media::forget_video_url(&svc, id, hd).await;
-            if let Ok(fresh) = video_url(&svc, id, hd).await {
-                return fetch_upstream_media(&fresh, range, MAX_VIDEO_BYTES, true, &mut permit).await;
-            }
-        }
-        return out;
+        return youtube::stream(svc, id, Some(hd), range, _permit).await;
     }
     if method != Method::Post { return plain(StatusCode::METHOD_NOT_ALLOWED, "POST required"); }
     if path == "/internal/import" {

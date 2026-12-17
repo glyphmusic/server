@@ -10,8 +10,20 @@ use sha2::{Digest, Sha256};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Bounds concurrent CPU/memory-intensive blocking jobs (such as cover image
+/// decoding) so bursts cannot saturate Tokio's blocking pool or spike RAM.
+fn blocking_limit() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
 
 pub struct TokioRuntime;
 
@@ -25,6 +37,18 @@ impl Runtime for TokioRuntime {
     }
     async fn defer(&self, work: glyph_server_core::Deferred) {
         tokio::spawn(work);
+    }
+    async fn run_blocking(&self, work: Box<dyn FnOnce() -> Option<Vec<u8>> + Send>) -> Option<Vec<u8>> {
+        // Move the owned permit into the blocking closure so cancelling the
+        // awaiting HTTP future never releases the permit while decoding runs.
+        let permit = blocking_limit().clone().acquire_owned().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -224,7 +248,7 @@ impl CommandRunner for TokioCommands {
 }
 
 impl TokioCommands {
-    async fn run_once(program: &str, args: &[String], timeout_ms: u64) -> Result<Vec<u8>, CommandError> {
+    pub(crate) async fn run_once(program: &str, args: &[String], timeout_ms: u64) -> Result<Vec<u8>, CommandError> {
         use tokio::io::AsyncReadExt;
         let mut child = tokio::process::Command::new(program)
             .args(args)
@@ -348,7 +372,16 @@ impl Cache for LruDiskCache {
     }
 
     async fn stats(&self) -> Option<CacheStats> {
-        let disk_entries = self.dir.as_ref().map(|d| std::fs::read_dir(d).map(|r| r.count() as u64).unwrap_or(0));
+        let disk_entries = match self.dir.clone() {
+            Some(d) => Some(
+                tokio::task::spawn_blocking(move || {
+                    std::fs::read_dir(d).map(|r| r.count() as u64).unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0),
+            ),
+            None => None,
+        };
         Some(CacheStats {
             entries: self.mem.lock().unwrap().len() as u64,
             hits: self.hits.load(Ordering::Relaxed),
@@ -359,12 +392,15 @@ impl Cache for LruDiskCache {
 
     async fn clear(&self) -> bool {
         self.mem.lock().unwrap().clear_except_volatile();
-        if let Some(d) = &self.dir {
-            if let Ok(rd) = std::fs::read_dir(d) {
-                for e in rd.flatten() {
-                    let _ = std::fs::remove_file(e.path());
+        if let Some(d) = self.dir.clone() {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(rd) = std::fs::read_dir(d) {
+                    for e in rd.flatten() {
+                        let _ = std::fs::remove_file(e.path());
+                    }
                 }
-            }
+            })
+            .await;
         }
         true
     }
@@ -374,7 +410,8 @@ impl Cache for LruDiskCache {
         if let Some(p) = self.path(key) {
             // Only persist entries worth keeping across restarts.
             if ttl_s >= 3600 && !is_volatile_key(key) {
-                let mut raw = exp.to_be_bytes().to_vec();
+                let mut raw = Vec::with_capacity(8 + value.len());
+                raw.extend_from_slice(&exp.to_be_bytes());
                 raw.extend_from_slice(&value);
                 let _ = tokio::fs::write(&p, raw).await;
             }

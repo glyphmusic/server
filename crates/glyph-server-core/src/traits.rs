@@ -201,6 +201,11 @@ pub trait Runtime: MaybeSendSync {
     async fn defer(&self, work: Deferred) {
         work.await;
     }
+    /// Runs CPU-bound work off the async worker pool where supported (Tokio
+    /// `spawn_blocking` on native; inline on single-threaded WASM).
+    async fn run_blocking(&self, work: Box<dyn FnOnce() -> Option<Vec<u8>> + Send>) -> Option<Vec<u8>> {
+        work()
+    }
 }
 
 /// Work for [`Runtime::defer`].

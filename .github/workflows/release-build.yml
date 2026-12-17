@@ -46,7 +46,7 @@ jobs:
       - name: Build
         if: inputs.tag != '' || steps.rust_cache.outputs.cache-hit != 'true'
         working-directory: glyph-server
-        run: cargo build --release -p glyph-server-native --target ${{ matrix.target }}
+        run: cargo build --profile release-native -p glyph-server-native --target ${{ matrix.target }}
       - name: Package
         if: inputs.tag != ''
         working-directory: glyph-server
@@ -57,12 +57,12 @@ jobs:
           NAME="glyph-server-${VERSION}-${{ matrix.target }}"
           mkdir -p dist/stage
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/glyph-server.exe" dist/stage/glyph.exe
+            cp "target/${{ matrix.target }}/release-native/glyph-server.exe" dist/stage/glyph.exe
             cp LICENSE-MIT LICENSE-APACHE README.md dist/stage/
             (cd dist/stage && 7z a -tzip "../${NAME}.zip" . >/dev/null)
             ARCHIVE="dist/${NAME}.zip"
           else
-            cp "target/${{ matrix.target }}/release/glyph-server" dist/stage/glyph
+            cp "target/${{ matrix.target }}/release-native/glyph-server" dist/stage/glyph
             cp LICENSE-MIT LICENSE-APACHE README.md dist/stage/
             tar -C dist/stage -czf "dist/${NAME}.tar.gz" .
             ARCHIVE="dist/${NAME}.tar.gz"
