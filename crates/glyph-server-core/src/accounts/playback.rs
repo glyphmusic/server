@@ -11,6 +11,16 @@ const COMMAND_TTL: u64 = 30_000;
 const WS_TICKET_SCOPE: &str = "_ws_ticket";
 const WS_TICKET_TTL: u64 = 30_000;
 
+/// Non-music account sessions (Glyph ID page, Glyph Browser) never play music
+/// or receive offline downloads, so they do not belong in playback poll lists.
+fn is_non_music_device(d: &Device) -> bool {
+    if !d.service.is_empty() && !d.service.eq_ignore_ascii_case("music") {
+        return true;
+    }
+    let n = d.name.trim().to_ascii_lowercase();
+    n.starts_with("glyph id") || n.starts_with("glyph browser")
+}
+
 impl Accounts {
     pub(super) async fn playback_route(
         &self,
@@ -108,6 +118,9 @@ impl Accounts {
                 let mut outputs = Vec::new();
                 for device in devices {
                     let state = online.remove(&device.id);
+                    if device.id != a.device.id && state.is_none() && is_non_music_device(&device) {
+                        continue;
+                    }
                     outputs.push(Output {
                         device: wire_device(&device, &a.device.id),
                         online: state.is_some(),
