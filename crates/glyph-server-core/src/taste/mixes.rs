@@ -2,13 +2,15 @@
 
 use super::intent::{bucket_aligned_moods, hour_bucket_index, SessionAnalysis};
 use super::misfits::{genre_place, Misfits};
+use super::recommendations::version_affinity;
 use super::{
     base_song_key, canonical_artist_key, canonical_song_key, daily_jitter, fnv1a, primary_artist_display,
     soft_tag_vector_affinity,
 };
 use glyph_protocol::taste::{
-    builtin_artist_genres, genre_default_moods, genre_similarity, mood_energy_valence, ArtistTags,
-    DailyMix, ListeningMode, TasteCollabResponse, TasteRecommendRequest,
+    builtin_artist_genres, genre_default_moods, genre_energy_target, genre_similarity, mix_genre_fit,
+    mood_energy_valence, ArtistTags, DailyMix, ListeningMode, TasteCollabResponse,
+    TasteRecommendRequest, MIX_GENRE_FIT_THRESHOLD,
 };
 use glyph_protocol::Track;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -73,10 +75,13 @@ pub(super) fn mix_subtitle(tracks: &[Track], lead_tag: Option<&str>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_server_daily_mixes(
     req: &TasteRecommendRequest,
     analysis: &SessionAnalysis,
     tags_by_artist: &HashMap<String, ArtistTags>,
+    artist_aff: &HashMap<String, f32>,
+    avoided_tags: &HashSet<String>,
     user_genres: &HashMap<String, f32>,
     user_moods: &HashMap<String, f32>,
     collab: &TasteCollabResponse,
@@ -157,6 +162,28 @@ pub(super) fn build_server_daily_mixes(
         }
         ms
     };
+    let avoided_penalty = |gs: &[String], ms: &[String]| -> f32 {
+        if avoided_tags.is_empty() {
+            return 0.0;
+        }
+        let hits = gs
+            .iter()
+            .chain(ms.iter())
+            .filter(|t| avoided_tags.contains(&t.to_lowercase()))
+            .count();
+        hits as f32 * 1.4
+    };
+    let energy_coherence = |ms: &[String], target_e: Option<f32>| -> f32 {
+        let Some(te) = target_e else { return 0.0 };
+        if ms.is_empty() {
+            return 0.0;
+        }
+        let avg_e = ms.iter().map(|m| mood_energy_valence(m).0).sum::<f32>() / ms.len() as f32;
+        if (te >= 0.75 && avg_e <= 0.34) || (te <= 0.35 && avg_e >= 0.80) {
+            return -0.50;
+        }
+        ((0.35 - (avg_e - te).abs()) * 0.55).clamp(-0.35, 0.22)
+    };
 
     let mut mixes: Vec<DailyMix> = Vec::new();
 
@@ -196,7 +223,12 @@ pub(super) fn build_server_daily_mixes(
                 };
                 let e_fit = 1.0 - (e - analysis.intent.energy).abs() * 1.5;
                 let sk = canonical_song_key(&t.title, &t.artist);
-                let mut sc = sess_aff * 1.2 + focus_hit * 1.1 + e_fit * 0.55 + daily_jitter(date_key, &mix_id, &sk)
+                let mut sc = sess_aff * 1.2
+                    + focus_hit * 1.1
+                    + e_fit * 0.55
+                    + version_affinity(t, &req.version_scores) * 0.65
+                    - avoided_penalty(&gs, &ms)
+                    + daily_jitter(date_key, &mix_id, &sk)
                     - misfits.penalty(&intent_place, &sk);
                 if analysis.intent.vibe_pivot && gs.iter().any(|g| analysis.repelled_genres.contains(g)) {
                     sc -= 1.5;
@@ -243,7 +275,8 @@ pub(super) fn build_server_daily_mixes(
         }
     }
 
-    // 2. Genre / Cluster Daily Mixes (up to 3 top genres with soft genre-family matching).
+    // 2. Genre / Cluster Daily Mixes (up to 3 distinct top genres with directional
+    //    genre matching, energy coherence, and core-anchor validation).
     let mut top_genres: Vec<(String, f32)> = user_genres
         .iter()
         .filter(|(_, s)| **s > 0.12)
@@ -252,46 +285,67 @@ pub(super) fn build_server_daily_mixes(
     top_genres.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut used_globally: HashSet<String> = HashSet::new();
+    let mut chosen_genres: Vec<String> = Vec::new();
     let mut cluster_idx = 0usize;
 
-    for (genre, _) in top_genres.into_iter().take(6) {
+    for (genre, _) in top_genres.into_iter().take(12) {
         if cluster_idx >= 3 {
             break;
         }
+        // Keep Daily Mix 1, 2, 3 genuinely distinct instead of repeating adjacent labels
+        // (e.g. Hip-Hop + Rap, or House + Deep House).
+        if chosen_genres.iter().any(|cg| genre_similarity(&genre, cg) >= 0.78) {
+            continue;
+        }
         let mix_id = format!("daily-genre-{}", cluster_idx + 1);
         let genre_place: Vec<String> = genre_place(&genre).into_iter().collect();
-        let genre_match_score = |t: &Track| -> f32 {
-            genres_of(t)
-                .iter()
-                .map(|g| genre_similarity(g, &genre))
-                .fold(0.0f32, f32::max)
+        let target_e = genre_energy_target(&genre);
+
+        let score_genre_track = |t: &Track, is_familiar: bool| -> Option<(Track, f32)> {
+            let sk = canonical_song_key(&t.title, &t.artist);
+            if used_globally.contains(&sk) || !fits(&genre_place, t) {
+                return None;
+            }
+            let gs = genres_of(t);
+            let (gm, is_direct) = mix_genre_fit(&gs, &genre);
+            if gm < MIX_GENRE_FIT_THRESHOLD {
+                return None;
+            }
+            let ms = moods_of(t);
+            let e_coh = energy_coherence(&ms, target_e);
+            if !is_direct && e_coh <= -0.45 {
+                return None;
+            }
+            let av_pen = avoided_penalty(&gs, &ms);
+            if av_pen > 0.0 {
+                return None;
+            }
+            let ak = canonical_artist_key(&t.artist);
+            let a_aff = artist_aff.get(&ak).copied().unwrap_or(0.0).max(0.0);
+            let ver = version_affinity(t, &req.version_scores);
+            let ver_w = if is_familiar { 0.35 } else { 0.85 };
+            let sc = gm * if is_familiar { 1.65 } else { 1.60 }
+                + if is_direct { 0.30 } else { 0.0 }
+                + a_aff * if is_familiar { 0.45 } else { 0.35 }
+                + e_coh
+                + ver * ver_w
+                + daily_jitter(date_key, &mix_id, &sk) * 0.8
+                - misfits.penalty(&genre_place, &sk);
+            (sc.is_finite() && sc > 0.4).then(|| (t.clone(), sc))
         };
+
         let mut fam_scored: Vec<(Track, f32)> = familiar
             .iter()
-            .filter_map(|t| {
-                let sk = canonical_song_key(&t.title, &t.artist);
-                if used_globally.contains(&sk) || !fits(&genre_place, t) {
-                    return None;
-                }
-                let gm = genre_match_score(t);
-                (gm >= 0.65).then(|| (t.clone(), gm * 1.4 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&genre_place, &sk)))
-            })
+            .filter_map(|t| score_genre_track(t, true))
             .collect();
-        fam_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        fam_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
 
         let mut fresh_scored: Vec<(Track, f32)> = fresh
             .iter()
             .filter(not_chart)
-            .filter_map(|t| {
-                let sk = canonical_song_key(&t.title, &t.artist);
-                if used_globally.contains(&sk) || !fits(&genre_place, t) {
-                    return None;
-                }
-                let gm = genre_match_score(t);
-                (gm >= 0.65).then(|| (t.clone(), gm * 1.35 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&genre_place, &sk)))
-            })
+            .filter_map(|t| score_genre_track(t, false))
             .collect();
-        fresh_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        fresh_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
 
         let mut combined: Vec<Track> = Vec::new();
         let mut fi = fam_scored.into_iter().map(|(t, _)| t);
@@ -304,9 +358,26 @@ pub(super) fn build_server_daily_mixes(
         if tracks.len() < 3 {
             continue;
         }
+        // Require a real core of direct matches (exact or subgenre) so a single
+        // artist or loose neighbor can never spawn a phantom genre mix.
+        let mut direct_tracks = 0usize;
+        let mut direct_artists: HashSet<String> = HashSet::new();
+        for t in &tracks {
+            if mix_genre_fit(&genres_of(t), &genre).1 {
+                direct_tracks += 1;
+                direct_artists.insert(canonical_artist_key(&t.artist));
+            }
+        }
+        if direct_tracks < 2.max(tracks.len().div_ceil(3)) {
+            continue;
+        }
+        if tracks.len() >= 6 && direct_artists.len() < 2 {
+            continue;
+        }
         for t in &tracks {
             used_globally.insert(canonical_song_key(&t.title, &t.artist));
         }
+        chosen_genres.push(genre.clone());
         cluster_idx += 1;
         let subtitle = mix_subtitle(&tracks, Some(&genre));
         let hue = (fnv1a(&genre) % 360) as u16;
@@ -337,11 +408,20 @@ pub(super) fn build_server_daily_mixes(
             .chain(fresh.iter().filter(not_chart))
             .filter(|t| fits(&time_place, t))
             .map(|t| {
+                let gs = genres_of(t);
                 let ms = moods_of(t);
                 let hits = ms.iter().filter(|m| aligned.contains(&m.as_str())).count() as f32;
-                let tag_aff = soft_tag_vector_affinity(&genres_of(t), &ms, user_genres, user_moods);
+                let tag_aff = soft_tag_vector_affinity(&gs, &ms, user_genres, user_moods);
                 let sk = canonical_song_key(&t.title, &t.artist);
-                (t.clone(), hits * 0.7 + tag_aff * 0.8 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&time_place, &sk))
+                (
+                    t.clone(),
+                    hits * 0.7
+                        + tag_aff * 0.8
+                        + version_affinity(t, &req.version_scores) * 0.65
+                        - avoided_penalty(&gs, &ms)
+                        + daily_jitter(date_key, &mix_id, &sk)
+                        - misfits.penalty(&time_place, &sk),
+                )
             })
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -372,10 +452,21 @@ pub(super) fn build_server_daily_mixes(
             .filter(|t| !known.contains(&canonical_song_key(&t.title, &t.artist)) && fits(&discovery_place, t))
             .map(|t| {
                 let ak = canonical_artist_key(&t.artist);
+                let gs = genres_of(t);
+                let ms = moods_of(t);
                 let cb = collab_map.get(&ak).copied().unwrap_or(0.0);
-                let tag_aff = soft_tag_vector_affinity(&genres_of(t), &moods_of(t), user_genres, user_moods);
+                let tag_aff = soft_tag_vector_affinity(&gs, &ms, user_genres, user_moods);
                 let sk = canonical_song_key(&t.title, &t.artist);
-                (t.clone(), 0.7 + cb * 0.9 + tag_aff * 0.85 + daily_jitter(date_key, &mix_id, &sk) - misfits.penalty(&discovery_place, &sk))
+                (
+                    t.clone(),
+                    0.7
+                        + cb * 0.9
+                        + tag_aff * 0.85
+                        + version_affinity(t, &req.version_scores) * 0.85
+                        - avoided_penalty(&gs, &ms)
+                        + daily_jitter(date_key, &mix_id, &sk)
+                        - misfits.penalty(&discovery_place, &sk),
+                )
             })
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));

@@ -331,6 +331,12 @@ pub fn prefer_cover(primary: &mut Option<String>, other: &Option<String>) {
 
 /// Fold `other` into `primary`: record its id under `external_ids` and fill gaps.
 pub fn merge_into(primary: &mut Track, other: &Track) {
+    // A later catalog result can supply collaborators omitted by a list row.
+    if other.artist.len() > primary.artist.len()
+        && other.artist.to_lowercase().starts_with(&(primary.artist.to_lowercase() + ", "))
+    {
+        primary.artist.clone_from(&other.artist);
+    }
     let merged_rating = primary.rating().merge(other.rating());
     let keep_rating = primary.explicit_rating.is_some() || other.explicit_rating.is_some();
     if other.source != primary.source {

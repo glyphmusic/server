@@ -132,9 +132,16 @@ async fn fetch_lastfm_tags(svc: &Services, artist: &str) -> (Vec<String>, Vec<St
         .and_then(Result::ok)
         .and_then(|r| r.toptags)
         .map(|t| {
+            let max_count = t
+                .tag
+                .iter()
+                .filter_map(|x| x.count)
+                .max()
+                .unwrap_or(100);
+            let floor = (max_count / 6).clamp(10, 18);
             t.tag
                 .into_iter()
-                .filter(|x| x.count.unwrap_or(10) >= 5 && !x.name.trim().is_empty())
+                .filter(|x| x.count.unwrap_or(floor) >= floor && !x.name.trim().is_empty())
                 .take(18)
                 .map(|x| x.name)
                 .collect()
@@ -224,12 +231,26 @@ async fn fetch_deezer_tags(svc: &Services, artist: &str) -> (Vec<String>, Vec<St
     );
     let mut tags = Vec::new();
     if let Some(Ok(albums)) = alb_res {
+        let mut counts: Vec<(&'static str, usize)> = Vec::new();
+        let mut total_tagged = 0usize;
         for a in albums.data {
             if let Some(name) = a.genre_id.and_then(deezer_genre_name) {
-                if !tags.iter().any(|x| x == name) {
-                    tags.push(name.to_string());
+                total_tagged += 1;
+                if let Some((_, c)) = counts.iter_mut().find(|(n, _)| *n == name) {
+                    *c += 1;
+                } else {
+                    counts.push((name, 1));
                 }
             }
+        }
+        let max_c = counts.iter().map(|(_, c)| *c).max().unwrap_or(0);
+        // Order by discography dominance; drop single-album outliers when a clear primary genre exists.
+        counts.sort_by(|a, b| b.1.cmp(&a.1));
+        for (name, c) in counts {
+            if total_tagged >= 4 && max_c >= 3 && c == 1 {
+                continue;
+            }
+            tags.push(name.to_string());
         }
     }
     let similar = rel_res
@@ -363,7 +384,7 @@ pub(super) async fn fetch_artist_top_tracks(svc: &Services, artist: &str, limit:
         return Vec::new();
     }
     // Reuse existing cached artist pages (14-day cache) before making any external call.
-    let page_key = format!("artist:v8:en:{}", plain_words(trimmed));
+    let page_key = crate::artist::artist_key("en", trimmed);
     if let Some(page) = cache::get_json::<ArtistResponse>(&*svc.cache, &page_key).await {
         if !page.top.is_empty() {
             return page.top.into_iter().take(limit).collect();

@@ -235,6 +235,72 @@ fn server_recommend_infers_vibe_reset_pivots_away_from_skipped_genre_and_builds_
     assert!(!resp.recommendations.iter().any(|r| r.track.title == "Show Me How"));
     // Server built Daily Mixes including an intent/pivot mix!
     assert!(resp.mixes.iter().any(|m| m.kind == "intent"));
+
+    // Broad Electronic/Pop artists must not leak into a Dance mix on the server either.
+    let h_dance = harness(Default::default());
+    for (artist, genres) in [
+        ("DJ UNIVXRSEL", vec!["Dance"]),
+        ("Aloboi", vec!["Electronic"]),
+        ("Kryd", vec!["Electronic", "Alternative"]),
+        ("Kali Uchis", vec!["Pop", "Latin", "R&B"]),
+        ("BoyWithUke", vec!["Pop", "Alternative", "Rock"]),
+        ("The Living Tombstone", vec!["Alternative", "Soundtrack", "Electronic", "Rock"]),
+    ] {
+        let k = format!("tastetag:v1:{}", canonical_artist_key(artist));
+        block_on(cache::put_json(
+            &*h_dance.svc.cache,
+            &k,
+            &glyph_protocol::taste::ArtistTags {
+                artist: artist.into(),
+                genres: genres.into_iter().map(String::from).collect(),
+                ..Default::default()
+            },
+            DAY,
+        ));
+    }
+    let dance_req = TasteRecommendRequest {
+        purpose: TastePurpose::Home,
+        positive_artists: vec![
+            sig("DJ UNIVXRSEL", 1.0),
+            sig("Aloboi", 0.9),
+            sig("Kali Uchis", 0.9),
+            sig("BoyWithUke", 0.85),
+            sig("The Living Tombstone", 0.85),
+            sig("Kryd", 0.8),
+        ],
+        familiar_tracks: vec![
+            mk_track("THE GREATEST", "DJ UNIVXRSEL"),
+            mk_track("Want To Love", "Aloboi"),
+            mk_track("Give Me More", "Aloboi"),
+            mk_track("Dark Horse", "Kryd"),
+            mk_track("fue mejor", "Kali Uchis"),
+            mk_track("telepatia", "Kali Uchis"),
+            mk_track("Migraine", "BoyWithUke"),
+            mk_track("Sick of U", "BoyWithUke"),
+            mk_track("Five Nights at Freddy's", "The Living Tombstone"),
+            mk_track("Discord", "The Living Tombstone"),
+        ],
+        genre_scores: vec![
+            TasteTagSignal { tag: "Dance".into(), score: 1.0 },
+            TasteTagSignal { tag: "Electronic".into(), score: 0.9 },
+            TasteTagSignal { tag: "Pop".into(), score: 0.85 },
+            TasteTagSignal { tag: "Alternative".into(), score: 0.8 },
+        ],
+        date_key: "2026-12-20".into(),
+        limit: Some(10),
+        contribute: false,
+        ..Default::default()
+    };
+    let dance_resp = block_on(recommend(&h_dance.svc, Some("acc:tester"), dance_req)).unwrap();
+    assert!(
+        !dance_resp.mixes.iter().any(|m| m.kind == "genre" && m.tags.iter().any(|g| g == "Dance")),
+        "expected no phantom Dance mix from 1 Dance artist + Pop/Electronic artists"
+    );
+    let elec_mix = dance_resp.mixes.iter().find(|m| m.kind == "genre" && m.tags.iter().any(|g| g == "Electronic"));
+    assert!(elec_mix.is_some(), "expected Electronic mix from Aloboi + Kryd + DJ UNIVXRSEL");
+    if let Some(em) = elec_mix {
+        assert!(!em.tracks.iter().any(|t| t.artist == "Kali Uchis" || t.artist == "BoyWithUke"));
+    }
 }
 
 #[test]

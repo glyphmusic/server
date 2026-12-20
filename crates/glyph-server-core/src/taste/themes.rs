@@ -14,8 +14,9 @@ use crate::merge::plain_words;
 use crate::providers::{build_url, deezer, fetch_json};
 use crate::traits::{with_timeout, HttpRequest, Services};
 use glyph_protocol::taste::{
-    genre_default_moods, genre_parent, genre_similarity, mood_energy_valence, mood_similarity, ArtistTags,
-    DailyMix, MixTheme, TasteRecommendRequest, TasteThemeRequest, TasteThemeResponse,
+    genre_default_moods, genre_parent, genre_similarity, mix_genre_fit, mood_energy_valence,
+    mood_similarity, ArtistTags, DailyMix, MixTheme, TasteRecommendRequest, TasteThemeRequest,
+    TasteThemeResponse, MIX_GENRE_FIT_THRESHOLD,
 };
 use glyph_protocol::Track;
 use serde::{Deserialize, Serialize};
@@ -129,9 +130,9 @@ fn tags_fit_theme(theme: &MixTheme, tags: Option<&ArtistTags>) -> Option<bool> {
         let g = theme
             .genres
             .iter()
-            .flat_map(|q| at.genres.iter().map(move |g| genre_similarity(q, g)))
+            .map(|q| mix_genre_fit(&at.genres, q).0)
             .fold(0.0f32, f32::max);
-        if g < 0.65 {
+        if g < MIX_GENRE_FIT_THRESHOLD {
             return Some(false);
         }
     }
@@ -178,7 +179,7 @@ fn tags_fit_theme(theme: &MixTheme, tags: Option<&ArtistTags>) -> Option<bool> {
 /// artist is known to fit. Cached for everyone, so only the first search for
 /// a theme asks Deezer.
 async fn theme_pool(svc: &Services, theme: &MixTheme) -> ThemePool {
-    let key = format!("tastetheme:v3:{}", theme.key());
+    let key = format!("tastetheme:v4:{}", theme.key());
     if let Some(hit) = cache::get_json::<ThemePool>(&*svc.cache, &key).await {
         return hit;
     }
@@ -503,7 +504,7 @@ pub async fn theme(svc: &Services, voter: Option<&str>, req: TasteThemeRequest) 
             // A new own removal or skip makes the mix again.
             let own_fp = fnv1a(&own.iter().map(|m| format!("{}|{}|{}", m.title, m.artist, m.context)).collect::<Vec<_>>().join(";"));
             let mix_key = format!(
-                "tastetheme:mix:v4:{}:{}:{}:{}:{:x}",
+                "tastetheme:mix:v5:{}:{}:{}:{}:{:x}",
                 voter_hash(v),
                 theme.key(),
                 plain_words(&taste.date_key),

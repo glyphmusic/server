@@ -261,8 +261,8 @@ fn meta_key(name: &str) -> String {
     format!("artist-meta:v4:{}", plain_words(name))
 }
 
-fn artist_key(lang: &str, name: &str) -> String {
-    format!("artist:v8:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+pub(crate) fn artist_key(lang: &str, name: &str) -> String {
+    format!("artist:v10:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
 }
 
 /// Request body for `POST /v1/artist/follow`.
@@ -755,6 +755,9 @@ fn merge_artist_tracks(target: &mut Vec<Track>, incoming: Vec<Track>) {
             .or_else(|| (!nt.is_empty()).then(|| by_title.get(&nt).copied()).flatten());
         if let Some(idx) = existing_idx {
             let cur = &mut target[idx];
+            if cur.id == tr.id && tr.artist.len() > cur.artist.len() && tr.artist.contains(", ") {
+                cur.artist.clone_from(&tr.artist);
+            }
             let merged = cur.rating().merge(tr.rating());
             if merged != cur.rating() || (merged == ExplicitRating::Explicit && !cur.explicit) {
                 cur.set_rating(merged);
@@ -932,6 +935,40 @@ async fn lookup_wikipedia_in(svc: &Services, name: &str, lang: &str) -> Option<W
     None
 }
 
+/// Start each follow-up as soon as the Deezer id is known. A slow picture
+/// check or related artist must not delay indexing the first album.
+async fn load_catalog(
+    svc: &Arc<Services>,
+    id: u64,
+    top: &mut Vec<Track>,
+    releases: &mut Vec<ArtistRelease>,
+    indexed_ids: &mut Vec<String>,
+) -> bool {
+    let budget = svc.config.budget();
+    (*top, *releases) = futures::join!(
+        fetch_deezer_top(svc, id),
+        fetch_deezer_albums(svc, id, budget.album_pages()),
+    );
+    let complete = index_releases(svc, releases, indexed_ids, top, budget.albums_per_call()).await;
+    crate::rating::apply_cached_ratings(svc, top).await;
+    complete
+}
+
+async fn load_related(svc: &Arc<Services>, id: u64) -> Vec<ArtistMetaItem> {
+    let mut items: Vec<_> = fetch_deezer_related(svc, id)
+        .await
+        .into_iter()
+        .map(|(name, p)| {
+            let photo = p.map(|u| glyph_protocol::images::high_quality_url(&u));
+            let photo_low = photo.as_deref().map(glyph_protocol::images::low_quality_url);
+            let photo_medium = photo.as_deref().map(glyph_protocol::images::medium_quality_url);
+            ArtistMetaItem { name, photo, photo_low, photo_medium, verified: None }
+        })
+        .collect();
+    hydrate_similar_meta(svc, &mut items).await;
+    items
+}
+
 /// Lookup full artist metadata and catalog (without Glyph follow overlay; tests/legacy callers).
 pub async fn lookup(svc: &Arc<Services>, name: &str, lang: &str) -> Result<ArtistResponse, crate::ApiErr> {
     lookup_with_follows(svc, None, name, lang).await
@@ -973,8 +1010,31 @@ pub async fn lookup_with_follows(
         return Ok(resp);
     }
 
-    // Cold cache: fetch Deezer profile, Wikipedia bio, audience signals, and service-level verification in parallel.
-    let dz_fut = lookup_deezer(svc, name);
+    // On a miss, each provider can continue independently of the slowest
+    // biography or verification lookup. Keep the existing per-request limits.
+    let mut top = Vec::new();
+    let mut releases = Vec::new();
+    let mut indexed_release_ids = Vec::new();
+    let dz_fut = async {
+        let result = lookup_deezer(svc, name).await;
+        let dz = result.as_ref().ok().and_then(Option::as_ref);
+        let photo = async {
+            let url = dz?.photo.as_deref()?;
+            if url.contains("/images/artist/") && deezer_image_hash(url).is_none() {
+                return None;
+            }
+            (!deezer_photo_is_blank(svc, url).await).then(|| url.to_owned())
+        };
+        let catalog = async {
+            let Some(id) = dz.and_then(|d| d.id) else { return (true, Vec::new()) };
+            futures::join!(
+                load_catalog(svc, id, &mut top, &mut releases, &mut indexed_release_ids),
+                load_related(svc, id),
+            )
+        };
+        let ((complete, related), portrait) = futures::join!(catalog, photo);
+        (result, complete, related, portrait)
+    };
     let wiki_fut = lookup_wikipedia(svc, name, lang);
     let itunes_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::itunes::lookup_artist(svc, name));
     let audius_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::audius::lookup_artist(svc, name));
@@ -989,13 +1049,20 @@ pub async fn lookup_with_follows(
         }
     };
     let sp_fut = async {
-        if svc.config.provider_enabled(glyph_protocol::ProviderId::Spotify) {
+        let result = if svc.config.provider_enabled(glyph_protocol::ProviderId::Spotify) {
             with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::spotify::lookup_artist(svc, name))
                 .await
                 .and_then(Result::ok)
         } else {
             None
-        }
+        };
+        let monthly = match result.as_ref().and_then(Option::as_ref).and_then(|s| s.url.as_deref()) {
+            Some(url) => with_timeout(&*svc.rt, 2_500, providers::spotify::fetch_monthly_listeners(svc, url))
+                .await
+                .flatten(),
+            None => None,
+        };
+        (result, monthly)
     };
     let lfm_fut = async {
         if svc.config.provider_enabled(glyph_protocol::ProviderId::LastFm) {
@@ -1007,9 +1074,10 @@ pub async fn lookup_with_follows(
             None
         }
     };
-    let (dz_res, wiki, itunes_res, audius_res, ytm_res, sc_res, sp_res, lfm_listeners) =
+    let (deezer, wiki, itunes_res, audius_res, ytm_res, sc_res, (sp_res, sp_monthly), lfm_listeners) =
         futures::join!(dz_fut, wiki_fut, itunes_fut, audius_fut, ytm_fut, sc_fut, sp_fut, lfm_fut);
 
+    let (dz_res, catalog_complete, similar_artists, non_blank_dz_photo) = deezer;
     let dz = dz_res.as_ref().ok().and_then(|o| o.as_ref());
     let itunes = itunes_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let audius = audius_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
@@ -1017,41 +1085,7 @@ pub async fn lookup_with_follows(
     let sc = sc_res.as_ref().and_then(|o| o.as_ref());
     let sp = sp_res.as_ref().and_then(|o| o.as_ref());
 
-    // Fetch Deezer top songs, related artists, complete release list, and (when Spotify matched)
-    // Spotify monthly listeners in parallel.
-    let sp_monthly_fut = async {
-        match sp.and_then(|s| s.url.as_deref()) {
-            Some(url) => with_timeout(&*svc.rt, 2_500, providers::spotify::fetch_monthly_listeners(svc, url))
-                .await
-                .flatten(),
-            None => None,
-        }
-    };
-    let ((mut top, related_raw, mut releases), sp_monthly) = futures::join!(
-        async {
-            match dz.and_then(|f| f.id) {
-                Some(id) => futures::join!(
-                    fetch_deezer_top(svc, id),
-                    fetch_deezer_related(svc, id),
-                    fetch_deezer_albums(svc, id, svc.config.budget().album_pages()),
-                ),
-                None => (Vec::new(), Vec::new(), Vec::new()),
-            }
-        },
-        sp_monthly_fut,
-    );
-
-    // Index the artist's discography into `top` so we have real song counts & complete tracks.
-    let known_release_ids: Vec<String> = releases.iter().map(|r| r.id.clone()).collect();
-    let mut indexed_release_ids: Vec<String> = Vec::new();
-    let catalog_complete = if !releases.is_empty() {
-        index_releases(svc, &mut releases, &mut indexed_release_ids, &mut top, svc.config.budget().albums_per_call()).await
-    } else {
-        true
-    };
-
-    // Apply cached explicit ratings onto the artist's songs.
-    crate::rating::apply_cached_ratings(svc, &mut top).await;
+    let known_release_ids = releases.iter().map(|r| r.id.clone()).collect();
 
     // Service-based verification (zero fan-count threshold).
     let signals = VerifySignals {
@@ -1086,17 +1120,7 @@ pub async fn lookup_with_follows(
         .unwrap_or(name)
         .to_string();
 
-    // Reject Deezer artist pictures that are actually auto-substituted album/song covers
-    // when looking for a real portrait, keeping a non-blank fallback only as last resort.
-    let non_blank_dz_photo = dz
-        .and_then(|f| f.photo.as_deref())
-        .filter(|u| !u.contains("/images/artist/") || deezer_image_hash(u).is_some())
-        .map(str::to_string);
-    let dz_blank = match non_blank_dz_photo.as_deref() {
-        Some(u) => deezer_photo_is_blank(svc, u).await,
-        None => false,
-    };
-    let non_blank_dz_photo = if dz_blank { None } else { non_blank_dz_photo };
+    // Reject artist pictures that are actually auto-substituted album covers.
     let real_dz_photo = non_blank_dz_photo.as_deref().and_then(|u| {
         let covers = top
             .iter()
@@ -1117,7 +1141,7 @@ pub async fn lookup_with_follows(
     let dz_fans = dz.and_then(|f| f.fans);
     let dz_link = dz.and_then(|f| f.link.clone());
 
-    let (bio, wiki_url, wiki_orig, wiki_thumb) = match wiki {
+    let (wiki_bio, wiki_url, wiki_orig, wiki_thumb) = match wiki {
         Some(w) => (Some(w.bio), Some(w.url), w.original_img, w.thumb_img),
         None => (None, None, None, None),
     };
@@ -1149,6 +1173,14 @@ pub async fn lookup_with_follows(
     };
     let yt_banner = yt_artist.as_ref().and_then(|y| y.banner.clone());
     let yt_subscribers = yt_artist.as_ref().and_then(|y| y.subscribers);
+    // Independent artists frequently have no Wikipedia article, while their
+    // official YouTube channel still contains a short public biography.
+    let bio = wiki_bio.or_else(|| {
+        yt_artist
+            .as_ref()
+            .and_then(|artist| artist.description.clone())
+            .filter(|description| !description.trim().is_empty())
+    });
 
     // Combine external audience across all matched services (best/strongest count so a tiny
     // Deezer count like 5 never hides thousands of Spotify / YouTube Music / SoundCloud fans).
@@ -1264,17 +1296,7 @@ pub async fn lookup_with_follows(
         }
     }
 
-    let similar: Vec<String> = related_raw.iter().map(|(n, _)| n.clone()).collect();
-    let mut similar_artists: Vec<ArtistMetaItem> = related_raw
-        .into_iter()
-        .map(|(n, p)| {
-            let high = p.map(|u| glyph_protocol::images::high_quality_url(&u));
-            let low = high.as_deref().map(glyph_protocol::images::low_quality_url);
-            let medium = high.as_deref().map(glyph_protocol::images::medium_quality_url);
-            ArtistMetaItem { name: n, photo: high, photo_low: low, photo_medium: medium, verified: None }
-        })
-        .collect();
-    hydrate_similar_meta(svc, &mut similar_artists).await;
+    let similar = similar_artists.iter().map(|a| a.name.clone()).collect();
 
     let total_songs = (!top.is_empty()).then_some(top.len() as u32);
     let total_releases = (!releases.is_empty()).then_some(releases.len() as u32);
@@ -1314,16 +1336,20 @@ pub async fn lookup_with_follows(
         known_release_ids,
         response: resp.clone(),
     };
-    cache::put_json(&*svc.cache, &key, &cached, ttl).await;
-
-    // Also update the lightweight artist-meta cache whenever verification was definitive.
-    if let Some(v) = verified_opt {
-        let meta_ttl = if photo.is_some() { ARTIST_META_TTL } else { 6 * crate::cache::HOUR };
-        let meta = CachedArtistMeta { name: canonical_name, photo, photo_low, photo_medium, verified: v };
-        cache::put_json(&*svc.cache, &meta_key(name), &meta, meta_ttl).await;
-    }
-
-    let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
+    // Cache the external audience only. The live count is independent of
+    // both writes and is overlaid on this response after they finish.
+    let save_meta = async {
+        if let Some(v) = verified_opt {
+            let meta_ttl = if photo.is_some() { ARTIST_META_TTL } else { 6 * crate::cache::HOUR };
+            let meta = CachedArtistMeta { name: canonical_name, photo, photo_low, photo_medium, verified: v };
+            cache::put_json(&*svc.cache, &meta_key(name), &meta, meta_ttl).await;
+        }
+    };
+    let (_, _, glyph_fans) = futures::join!(
+        cache::put_json(&*svc.cache, &key, &cached, ttl),
+        save_meta,
+        live_glyph_fans(accounts, &resp.name),
+    );
     apply_glyph_fans(&mut resp, glyph_fans);
     Ok(resp)
 }
@@ -1607,7 +1633,9 @@ mod tests {
         h.http.on(
             "api.deezer.com/artist/1/top",
             200,
-            r#"{"data":[{"id":10,"title":"One More Time","duration":320,"artist":{"name":"Daft Punk"},"album":{"title":"Discovery"}}]}"#,
+            r#"{"data":[{"id":10,"title":"One More Time","duration":320,"artist":{"name":"Daft Punk"},
+              "contributors":[{"name":"Romanthony","role":"Featured"},{"name":"Daft Punk","role":"Main"}],
+              "album":{"title":"Discovery"}}]}"#,
         );
         h.http.on(
             "api.deezer.com/artist/1/related",
@@ -1653,6 +1681,7 @@ mod tests {
         assert_eq!(res.fans, Some(4_000_000));
         assert!(res.verified);
         assert_eq!(res.top.len(), 3);
+        assert_eq!(res.top[0].artist, "Daft Punk, Romanthony");
         assert_eq!(res.total_songs, Some(3));
         assert_eq!(res.total_releases, Some(1));
         assert!(res.catalog_complete);

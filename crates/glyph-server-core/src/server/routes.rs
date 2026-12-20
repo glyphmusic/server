@@ -40,6 +40,7 @@ pub(super) enum Route {
     VersionsPick,
     MatchAlternatives,
     MatchReport,
+    TrackArtists,
     TracksAvailability,
     TrackUnavailableReport,
     Artist,
@@ -83,6 +84,7 @@ pub(super) fn route(path: &str) -> Option<(Route, Method)> {
         "/v1/versions/pick" => (Route::VersionsPick, Method::Post),
         "/v1/match/alternatives" => (Route::MatchAlternatives, Method::Post),
         "/v1/match/report" => (Route::MatchReport, Method::Post),
+        "/v1/tracks/artists" => (Route::TrackArtists, Method::Post),
         "/v1/tracks/availability" => (Route::TracksAvailability, Method::Post),
         "/v1/tracks/unavailable" => (Route::TrackUnavailableReport, Method::Post),
         "/v1/artist" => (Route::Artist, Method::Get),
@@ -303,6 +305,16 @@ pub(super) async fn dispatch(
                 crate::availability::clear(server.accounts.as_deref(), svc, &track).await;
             }
             Ok(Response::json(200, &resp))
+        }
+        Route::TrackArtists => {
+            let ids: Vec<u64> = parse_body(&req)?;
+            if ids.is_empty() || ids.len() > 8 || ids.contains(&0) {
+                return Err(ApiErr::bad_request("expected 1 to 8 Deezer track IDs"));
+            }
+            if !svc.config.enabled_providers().contains(&ProviderId::Deezer) {
+                return Ok(Response::json(200, &serde_json::json!({})));
+            }
+            Ok(Response::json(200, &crate::providers::deezer::artist_lines(svc, ids).await))
         }
         Route::TracksAvailability => {
             let r: glyph_protocol::TrackAvailabilityRequest = parse_body(&req)?;

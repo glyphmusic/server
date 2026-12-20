@@ -32,7 +32,7 @@ fn isrc_country(isrc: &str) -> Option<String> {
 
 /// Detects canonical version/style tokens from a track title and optional album
 /// using strict word boundaries.
-fn detect_versions(title: &str, album: Option<&str>) -> Vec<&'static str> {
+pub(super) fn detect_versions(title: &str, album: Option<&str>) -> Vec<&'static str> {
     let norm = |s: &str| -> String {
         let mut out = String::with_capacity(s.len() + 2);
         out.push(' ');
@@ -72,7 +72,7 @@ fn detect_versions(title: &str, album: Option<&str>) -> Vec<&'static str> {
     out
 }
 
-const DEFAULT_ODD_VERSIONS: &[&str] = &[
+pub(super) const DEFAULT_ODD_VERSIONS: &[&str] = &[
     "karaoke",
     "instrumental",
     "8d",
@@ -81,6 +81,22 @@ const DEFAULT_ODD_VERSIONS: &[&str] = &[
     "slowed",
     "cover",
 ];
+
+pub(super) fn version_affinity(t: &Track, version_scores: &std::collections::BTreeMap<String, f32>) -> f32 {
+    let styles = detect_versions(&t.title, t.album.as_deref());
+    if styles.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = styles
+        .iter()
+        .map(|s| {
+            version_scores.get(*s).copied().unwrap_or_else(|| {
+                if DEFAULT_ODD_VERSIONS.contains(s) { -0.55 } else { 0.0 }
+            })
+        })
+        .sum();
+    (sum / styles.len() as f32).clamp(-1.0, 1.0)
+}
 
 struct CandidateTrack {
     track: Track,
@@ -353,9 +369,12 @@ pub async fn recommend(
     }
 
     // Channel C: Anchor / Contrast artists for Home mixes or VibeReset pivot.
+    // Prefer distinct primary genres so fresh_pool spans multiple user Daily Mixes.
     let mut anchor_artists: Vec<String> = Vec::new();
+    let mut anchor_genres: HashSet<String> = HashSet::new();
+    let mut anchor_fallback: Vec<String> = Vec::new();
     if req.purpose != TastePurpose::Radio {
-        for sig in req.positive_artists.iter().take(10) {
+        for sig in req.positive_artists.iter().take(14) {
             let k = canonical_artist_key(&sig.artist);
             if k.is_empty() || analysis.repelled_artists.contains(&k) {
                 continue;
@@ -369,12 +388,26 @@ pub async fn recommend(
                     continue;
                 }
             }
-            if !collab_targets.iter().any(|(x, _, _)| canonical_artist_key(x) == k) {
-                anchor_artists.push(sig.artist.clone());
-                if anchor_artists.len() >= 3 {
-                    break;
+            if collab_targets.iter().any(|(x, _, _)| canonical_artist_key(x) == k) {
+                continue;
+            }
+            let primary_g = tags_by_artist.get(&k).and_then(|m| m.genres.first()).cloned();
+            if let Some(pg) = primary_g {
+                if anchor_genres.insert(pg) {
+                    anchor_artists.push(sig.artist.clone());
+                    if anchor_artists.len() >= 3 {
+                        break;
+                    }
+                    continue;
                 }
             }
+            anchor_fallback.push(sig.artist.clone());
+        }
+        for a in anchor_fallback {
+            if anchor_artists.len() >= 3 {
+                break;
+            }
+            anchor_artists.push(a);
         }
     }
 
@@ -439,10 +472,12 @@ pub async fn recommend(
         upsert_candidate(&mut pool, tr, w, 0.0, "discovery", None);
     }
 
-    // Look up cached/builtin tags for candidate artists (zero external calls).
+    // Look up cached/builtin tags for candidate AND familiar track artists (zero external calls).
     let cand_artist_keys: Vec<(String, String)> = pool
         .values()
-        .map(|c| (canonical_artist_key(&c.track.artist), primary_artist_display(&c.track.artist)))
+        .map(|c| &c.track)
+        .chain(req.familiar_tracks.iter())
+        .map(|t| (canonical_artist_key(&t.artist), primary_artist_display(&t.artist)))
         .filter(|(k, _)| !k.is_empty() && !tags_by_artist.contains_key(k))
         .collect::<HashMap<_, _>>()
         .into_iter()
@@ -532,20 +567,7 @@ pub async fn recommend(
         let time_fit = (time_hits as f32 * 0.35).min(0.75);
 
         // Version/style preference.
-        let styles = detect_versions(&cand.track.title, cand.track.album.as_deref());
-        let ver_aff = if styles.is_empty() {
-            0.0
-        } else {
-            let sum: f32 = styles
-                .iter()
-                .map(|s| {
-                    req.version_scores.get(*s).copied().unwrap_or_else(|| {
-                        if DEFAULT_ODD_VERSIONS.contains(s) { -0.55 } else { 0.0 }
-                    })
-                })
-                .sum();
-            (sum / styles.len() as f32).clamp(-1.0, 1.0)
-        };
+        let ver_aff = version_affinity(&cand.track, &req.version_scores);
 
         let mut sc = cand.channel_score;
         // Multi-channel consensus bonus (e.g., both similar-tracks AND collab recommended this!).
@@ -670,6 +692,8 @@ pub async fn recommend(
             &req,
             &analysis,
             &tags_by_artist,
+            &artist_aff,
+            &avoided_tags,
             &user_genres,
             &user_moods,
             &collab_resp,
