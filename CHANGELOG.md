@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.3 - 2026-12-20
+
+- Refresh the Cargo lockfile to the currently published png release so all server CI targets resolve dependencies consistently.
+
 ## 0.18.2 - 2026-12-20
 
 - Add Deezer contributor-aware artist credits and a batched track artist endpoint for richer artist displays.
@@ -872,5 +876,6 @@ Faster YouTube and smoother seeking.
 ### Added
 
 - The first server: search across providers, streaming audio, optional accounts and sync, running on Cloudflare with a companion on your own machine.
+
 
 
