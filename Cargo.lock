@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-core"
-version = "0.18.3"
+version = "0.18.4"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-native"
-version = "0.18.3"
+version = "0.18.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-worker"
-version = "0.18.3"
+version = "0.18.4"
 dependencies = [
  "async-trait",
  "console_error_panic_hook",
@@ -4264,7 +4264,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x509-parser"
-version = "0.18.2"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
