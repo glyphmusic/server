@@ -2,25 +2,9 @@
 
 ## 0.18.6 - 2026-12-20
 
-- Publish the final protected-main release commit with the synchronized dependency and changelog snapshots.
-
-## 0.18.5 - 2026-12-20
-
-- Synchronize the site changelog snapshots with the final release notes for Apps, Server and Companion.
-
-## 0.18.4 - 2026-12-20
-
-- Refresh the x509-parser lock entry to the currently published release so all server CI targets resolve dependencies consistently.
-
-## 0.18.3 - 2026-12-20
-
-- Refresh the Cargo lockfile to the currently published png release so all server CI targets resolve dependencies consistently.
-
-## 0.18.2 - 2026-12-20
-
-- Add Deezer contributor-aware artist credits and a batched track artist endpoint for richer artist displays.
-- Improve taste recommendations with version affinity and more reliable catalog, mix and theme data.
-- Include YouTube channel descriptions in artist metadata and improve provider recovery.
+- Artist pages load catalog data, artwork and audience counts in parallel. YouTube descriptions can fill missing biographies.
+- The new /v1/tracks/artists endpoint returns Deezer artist credits for up to eight tracks at once.
+- Mixes and recommendations take listening preferences for different versions of songs into account.
 
 ## 0.18.1 - 2026-12-18
 
@@ -888,9 +872,3 @@ Faster YouTube and smoother seeking.
 ### Added
 
 - The first server: search across providers, streaming audio, optional accounts and sync, running on Cloudflare with a companion on your own machine.
-
-
-
-
-
-
