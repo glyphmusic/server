@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.6 - 2026-12-20
+
+- Publish the final protected-main release commit with the synchronized dependency and changelog snapshots.
+
 ## 0.18.5 - 2026-12-20
 
 - Synchronize the site changelog snapshots with the final release notes for Apps, Server and Companion.
@@ -884,6 +888,7 @@ Faster YouTube and smoother seeking.
 ### Added
 
 - The first server: search across providers, streaming audio, optional accounts and sync, running on Cloudflare with a companion on your own machine.
+
 
 
 
