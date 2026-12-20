@@ -261,8 +261,8 @@ fn meta_key(name: &str) -> String {
     format!("artist-meta:v4:{}", plain_words(name))
 }
 
-fn artist_key(lang: &str, name: &str) -> String {
-    format!("artist:v8:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
+pub(crate) fn artist_key(lang: &str, name: &str) -> String {
+    format!("artist:v10:{}:{}", lang.to_ascii_lowercase(), plain_words(name))
 }
 
 /// Request body for `POST /v1/artist/follow`.
@@ -755,6 +755,9 @@ fn merge_artist_tracks(target: &mut Vec<Track>, incoming: Vec<Track>) {
             .or_else(|| (!nt.is_empty()).then(|| by_title.get(&nt).copied()).flatten());
         if let Some(idx) = existing_idx {
             let cur = &mut target[idx];
+            if cur.id == tr.id && tr.artist.len() > cur.artist.len() && tr.artist.contains(", ") {
+                cur.artist.clone_from(&tr.artist);
+            }
             let merged = cur.rating().merge(tr.rating());
             if merged != cur.rating() || (merged == ExplicitRating::Explicit && !cur.explicit) {
                 cur.set_rating(merged);
@@ -1138,7 +1141,7 @@ pub async fn lookup_with_follows(
     let dz_fans = dz.and_then(|f| f.fans);
     let dz_link = dz.and_then(|f| f.link.clone());
 
-    let (bio, wiki_url, wiki_orig, wiki_thumb) = match wiki {
+    let (wiki_bio, wiki_url, wiki_orig, wiki_thumb) = match wiki {
         Some(w) => (Some(w.bio), Some(w.url), w.original_img, w.thumb_img),
         None => (None, None, None, None),
     };
@@ -1170,6 +1173,14 @@ pub async fn lookup_with_follows(
     };
     let yt_banner = yt_artist.as_ref().and_then(|y| y.banner.clone());
     let yt_subscribers = yt_artist.as_ref().and_then(|y| y.subscribers);
+    // Independent artists frequently have no Wikipedia article, while their
+    // official YouTube channel still contains a short public biography.
+    let bio = wiki_bio.or_else(|| {
+        yt_artist
+            .as_ref()
+            .and_then(|artist| artist.description.clone())
+            .filter(|description| !description.trim().is_empty())
+    });
 
     // Combine external audience across all matched services (best/strongest count so a tiny
     // Deezer count like 5 never hides thousands of Spotify / YouTube Music / SoundCloud fans).
@@ -1622,7 +1633,9 @@ mod tests {
         h.http.on(
             "api.deezer.com/artist/1/top",
             200,
-            r#"{"data":[{"id":10,"title":"One More Time","duration":320,"artist":{"name":"Daft Punk"},"album":{"title":"Discovery"}}]}"#,
+            r#"{"data":[{"id":10,"title":"One More Time","duration":320,"artist":{"name":"Daft Punk"},
+              "contributors":[{"name":"Romanthony","role":"Featured"},{"name":"Daft Punk","role":"Main"}],
+              "album":{"title":"Discovery"}}]}"#,
         );
         h.http.on(
             "api.deezer.com/artist/1/related",
@@ -1668,6 +1681,7 @@ mod tests {
         assert_eq!(res.fans, Some(4_000_000));
         assert!(res.verified);
         assert_eq!(res.top.len(), 3);
+        assert_eq!(res.top[0].artist, "Daft Punk, Romanthony");
         assert_eq!(res.total_songs, Some(3));
         assert_eq!(res.total_releases, Some(1));
         assert!(res.catalog_complete);

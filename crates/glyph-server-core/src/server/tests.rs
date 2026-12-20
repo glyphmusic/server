@@ -325,6 +325,23 @@ fn resolve_and_download_endpoints() {
 }
 
 #[test]
+fn track_artists_isolates_missing_rows_and_caches_complete_credits() {
+    let h = harness(Default::default());
+    h.http.on("api.deezer.com/track/12", 200, r#"{"id":12,"title":"Kisses","artist":{"name":"AGONY"},
+        "contributors":[{"name":"Agony","role":"Main"},{"name":"hornja","role":"Main"},
+        {"name":"4GET","role":"Main"},{"name":"Ily","role":"Main"}]}"#);
+    let s = server(&h);
+    let query = |ids: &str| block_on(s.handle(Request::new(
+        Method::Post, "/v1/tracks/artists", vec![], ids.as_bytes().to_vec(), None,
+    )));
+    assert_eq!(query("[1,2,3,4,5,6,7,8,9]").status, 400);
+    let expected = serde_json::json!({"12":"AGONY, hornja, 4GET, Ily"});
+    assert_eq!(json_of(&query("[12,12,13]")), expected);
+    assert_eq!(json_of(&query("[12]")), expected);
+    assert_eq!(h.http.call_count("api.deezer.com/track/12"), 1);
+}
+
+#[test]
 fn artist_and_follow_endpoints_update_live_artist_fans() {
     use crate::accounts::{store::MemStore, Accounts, Entropy};
     struct DummyRng;

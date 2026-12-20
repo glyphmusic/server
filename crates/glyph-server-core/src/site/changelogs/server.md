@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.2 - 2026-12-20
+
+- Add Deezer contributor-aware artist credits and a batched track artist endpoint for richer artist displays.
+- Improve taste recommendations with version affinity and more reliable catalog, mix and theme data.
+- Include YouTube channel descriptions in artist metadata and improve provider recovery.
+
 ## 0.18.1 - 2026-12-18
 
 - Exclude offline non-music account sessions (such as Glyph ID and Glyph Browser) from playback device poll lists.
@@ -866,3 +872,5 @@ Faster YouTube and smoother seeking.
 ### Added
 
 - The first server: search across providers, streaming audio, optional accounts and sync, running on Cloudflare with a companion on your own machine.
+
+

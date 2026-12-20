@@ -214,6 +214,9 @@ pub struct YouTubeArtist {
     pub photo: Option<String>,
     pub banner: Option<String>,
     pub subscribers: Option<u64>,
+    /// The public channel description, which is often the only biography for
+    /// newer or independent artists without a Wikipedia article.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -413,6 +416,22 @@ fn parse_channel_browse(v: &serde_json::Value) -> (Option<String>, Option<String
     (photo, banner)
 }
 
+fn parse_channel_description(v: &serde_json::Value) -> Option<String> {
+    let description = v["metadata"]["channelMetadataRenderer"]["description"]
+        .as_str()
+        .or_else(|| v["header"]["pageHeaderRenderer"]["content"]["pageHeaderViewModel"]["description"].as_str())?
+        .trim();
+    if description.is_empty() {
+        return None;
+    }
+    let mut description = description.to_string();
+    if description.chars().count() > 1_000 {
+        description = description.chars().take(997).collect::<String>();
+        description.push_str("...");
+    }
+    Some(description)
+}
+
 fn innertube_post(url: &str, body: serde_json::Value) -> crate::traits::HttpRequest {
     crate::traits::HttpRequest {
         method: crate::traits::Method::Post,
@@ -440,20 +459,24 @@ pub async fn lookup_artist(svc: &Services, name: &str, need_banner: bool) -> PRe
         return Ok(None);
     };
     if !need_banner {
-        return Ok(Some(YouTubeArtist { photo: search_photo, banner: None, subscribers }));
+        return Ok(Some(YouTubeArtist { photo: search_photo, banner: None, subscribers, description: None }));
     }
     let browse_body = serde_json::json!({
         "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
         "browseId": cid,
     });
-    let (browse_photo, banner) = match fetch_json::<serde_json::Value>(svc, innertube_post(BROWSE_URL, browse_body)).await {
-        Ok(b) => parse_channel_browse(&b),
-        Err(_) => (None, None),
+    let (browse_photo, banner, description) = match fetch_json::<serde_json::Value>(svc, innertube_post(BROWSE_URL, browse_body)).await {
+        Ok(b) => {
+            let (photo, banner) = parse_channel_browse(&b);
+            (photo, banner, parse_channel_description(&b))
+        }
+        Err(_) => (None, None, None),
     };
     Ok(Some(YouTubeArtist {
         photo: browse_photo.or(search_photo),
         banner,
         subscribers,
+        description,
     }))
 }
 

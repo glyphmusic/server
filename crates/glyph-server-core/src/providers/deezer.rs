@@ -14,6 +14,8 @@ pub(crate) struct DzTrack {
     pub link: Option<String>,
     pub isrc: Option<String>,
     pub artist: Option<DzArtist>,
+    #[serde(default)]
+    contributors: Option<Vec<DzArtist>>,
     pub album: Option<DzAlbum>,
     #[serde(default)]
     pub explicit_lyrics: Option<bool>,
@@ -27,6 +29,8 @@ pub(crate) struct DzTrack {
 #[derive(Deserialize)]
 pub(crate) struct DzArtist {
     #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
     pub name: String,
 }
 #[derive(Deserialize)]
@@ -35,6 +39,27 @@ pub(crate) struct DzAlbum {
     pub cover_xl: Option<String>,
     pub cover_big: Option<String>,
     pub cover_medium: Option<String>,
+}
+
+impl DzTrack {
+    // The top list and track details include contributors. Search and album
+    // rows often have only the lead artist, even for the same recording.
+    fn artist_line(&self) -> String {
+        let mut names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for artist in self.artist.iter().chain(self.contributors.iter().flatten()) {
+            if let Some(role) = &artist.role {
+                if !matches!(role.trim().to_ascii_lowercase().as_str(), "" | "main" | "featured" | "remixer" | "performer") {
+                    continue;
+                }
+            }
+            let name = artist.name.trim();
+            if !name.is_empty() && seen.insert(name.to_lowercase()) {
+                names.push(name);
+            }
+        }
+        names.join(", ")
+    }
 }
 
 /// `false` for blank/empty-MD5 Deezer placeholder covers.
@@ -58,7 +83,7 @@ pub(crate) fn to_candidate(t: DzTrack) -> Candidate {
         t.id.to_string(),
         ProviderId::Deezer,
         &t.title,
-        t.artist.as_ref().map(|a| a.name.as_str()).unwrap_or(""),
+        &t.artist_line(),
     );
     out.duration_ms = t.duration.map(|s| s * 1000);
     out.permalink = t.link;
@@ -95,6 +120,31 @@ pub async fn by_id(svc: &Services, id: &str) -> PResult<Candidate> {
         return Err(ProviderError::Parse);
     }
     Ok(to_candidate(t))
+}
+
+/// Resolve only visible rows missing credits. Cache names, never preview URLs.
+pub(crate) async fn artist_lines(svc: &Services, ids: Vec<u64>) -> std::collections::BTreeMap<u64, String> {
+    use crate::cache::{get_json, put_json, DAY};
+    use futures::{stream, StreamExt};
+
+    let ids = ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+    stream::iter(ids)
+        .map(|id| async move {
+            let key = format!("deezer-credits:v1:{id}");
+            if let Some(line) = get_json::<String>(&*svc.cache, &key).await {
+                return Some((id, line));
+            }
+            let line = by_id(svc, &id.to_string()).await.ok()?.track.artist;
+            if line.is_empty() {
+                return None;
+            }
+            put_json(&*svc.cache, &key, &line, 7 * DAY).await;
+            Some((id, line))
+        })
+        .buffer_unordered(3)
+        .filter_map(futures::future::ready)
+        .collect()
+        .await
 }
 
 pub async fn search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
