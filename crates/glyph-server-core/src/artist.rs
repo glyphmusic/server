@@ -37,6 +37,7 @@ const INDEX_COOLDOWN_MS: u64 = 15_000;
 /// How often a cached artist page re-reads the song ratings and the similar
 /// artists' badges (about 120 cache reads), instead of on every request.
 const HYDRATE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
+const BIO_RETRY_MS: u64 = 6 * 3600 * 1000;
 
 // Per-request bounds (albums indexed, album pages, uncached meta) come from
 // `svc.config.budget()`: smaller on the Cloudflare Free plan.
@@ -143,6 +144,8 @@ struct CachedArtist {
     /// When ratings and similar-artist badges were last put into `response`.
     #[serde(default)]
     hydrated_at_ms: u64,
+    #[serde(default)]
+    bio_checked_at_ms: Option<u64>,
     response: ArtistResponse,
 }
 
@@ -916,14 +919,15 @@ async fn lookup_wikipedia_in(svc: &Services, name: &str, lang: &str) -> Option<W
         if let Ok(mut segs) = summary_url.path_segments_mut() {
             segs.pop_if_empty().push(&title.replace(' ', "_"));
         }
-        let s: Value = fetch_json(svc, HttpRequest::get(summary_url.as_str())).await.ok()?;
+        let Ok(s) = fetch_json::<Value>(svc, HttpRequest::get(summary_url.as_str())).await else { continue };
         if s["type"].as_str() == Some("disambiguation") {
             continue;
         }
-        if !is_musical(s["description"].as_str().unwrap_or("")) {
+        let description = s["description"].as_str().unwrap_or("").trim();
+        let bio = s["extract"].as_str().unwrap_or("").trim().to_string();
+        if !is_musical(if description.is_empty() { bio.split('.').next().unwrap_or("") } else { description }) {
             continue;
         }
-        let bio = s["extract"].as_str().unwrap_or("").trim().to_string();
         if bio.is_empty() {
             continue;
         }
@@ -933,6 +937,84 @@ async fn lookup_wikipedia_in(svc: &Services, name: &str, lang: &str) -> Option<W
         return Some(WikiArtist { bio, url: page, original_img, thumb_img });
     }
     None
+}
+
+struct ArtistProfiles {
+    wiki: Option<WikiArtist>,
+    youtube: Option<providers::youtube::YouTubeArtist>,
+    lastfm: Option<providers::lastfm::ArtistInfo>,
+    // Keep unavailable providers distinct from a successful search with no match.
+    audius: Option<Option<providers::audius::AudiusArtist>>,
+    soundcloud: Option<Option<providers::soundcloud::SoundCloudArtist>>,
+}
+
+impl ArtistProfiles {
+    fn biography(&self) -> Option<String> {
+        let sc = self.soundcloud.as_ref().and_then(Option::as_ref);
+        let au = self.audius.as_ref().and_then(Option::as_ref);
+        let candidates = [
+            self.wiki.as_ref().map(|w| w.bio.as_str()),
+            self.lastfm.as_ref().and_then(|a| a.bio.as_deref()),
+            sc.filter(|a| a.verified).and_then(|a| a.description.as_deref()),
+            au.filter(|a| a.is_verified).and_then(|a| a.bio.as_deref()),
+            self.youtube.as_ref().and_then(|a| a.description.as_deref()),
+            sc.and_then(|a| a.description.as_deref()),
+            au.and_then(|a| a.bio.as_deref()),
+        ];
+        let text = candidates.into_iter().flatten().map(str::trim).find(|s| !s.is_empty())?;
+        Some(text.chars().take(2000).collect())
+    }
+
+    fn lastfm_link(&self, name: &str) -> Option<ArtistLink> {
+        if self.wiki.is_some() || self.lastfm.as_ref()?.bio.is_none() {
+            return None;
+        }
+        let mut url = url::Url::parse("https://www.last.fm/music/").ok()?;
+        url.path_segments_mut().ok()?.pop_if_empty().push(name).push("+wiki");
+        Some(ArtistLink { label: "Last.fm".into(), url: url.into() })
+    }
+}
+
+/// Channel text lives on the browse page even when another service supplied
+/// both images. Fetch it alongside the catalog, never after all other providers.
+async fn artist_profiles(svc: &Services, name: &str, lang: &str) -> ArtistProfiles {
+    use glyph_protocol::ProviderId;
+    let rt = &*svc.rt;
+    let (wiki, youtube, audius, soundcloud, lastfm) = futures::join!(
+        with_timeout(rt, VERIFY_TIMEOUT_MS, lookup_wikipedia(svc, name, lang)),
+        with_timeout(rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_artist(svc, name, true)),
+        with_timeout(rt, VERIFY_TIMEOUT_MS, providers::audius::lookup_artist(svc, name)),
+        async {
+            if !svc.config.provider_enabled(ProviderId::SoundCloud) { return None; }
+            with_timeout(rt, VERIFY_TIMEOUT_MS, providers::soundcloud::lookup_artist(svc, name)).await
+        },
+        async {
+            if !svc.config.provider_enabled(ProviderId::LastFm) { return None; }
+            with_timeout(rt, VERIFY_TIMEOUT_MS, providers::lastfm::artist_info(svc, name)).await
+        },
+    );
+    ArtistProfiles {
+        wiki: wiki.flatten(),
+        youtube: youtube.and_then(Result::ok).flatten(),
+        audius: audius.and_then(Result::ok),
+        soundcloud: soundcloud.and_then(Result::ok),
+        lastfm: lastfm.and_then(Result::ok).flatten(),
+    }
+}
+
+async fn refresh_bio(svc: &Services, cached: &mut CachedArtist, name: &str, lang: &str, now: u64) {
+    let profiles = artist_profiles(svc, name, lang).await;
+    cached.response.bio = profiles.biography();
+    cached.bio_checked_at_ms = Some(now);
+    let source = profiles.wiki.as_ref().filter(|w| !w.url.is_empty())
+        .map(|w| ArtistLink { label: "Wikipedia".into(), url: w.url.clone() })
+        .or_else(|| profiles.lastfm_link(name));
+    if let Some(link) = source {
+        cached.response.url = Some(link.url.clone());
+        if !cached.response.links.iter().any(|old| old.url == link.url) {
+            cached.response.links.insert(0, link);
+        }
+    }
 }
 
 /// Start each follow-up as soon as the Deezer id is known. A slow picture
@@ -949,7 +1031,10 @@ async fn load_catalog(
         fetch_deezer_top(svc, id),
         fetch_deezer_albums(svc, id, budget.album_pages()),
     );
-    let complete = index_releases(svc, releases, indexed_ids, top, budget.albums_per_call()).await;
+    // One concurrent batch is enough to open a large discography. Use the
+    // remaining allowance after the response, keeping small catalogs complete.
+    let limit = budget.albums_per_call().min(ALBUM_CONCURRENCY);
+    let complete = index_releases(svc, releases, indexed_ids, top, limit).await;
     crate::rating::apply_cached_ratings(svc, top).await;
     complete
 }
@@ -990,7 +1075,14 @@ pub async fn lookup_with_follows(
     let key = artist_key(lang, name);
     let now = svc.rt.now_ms();
 
-    if let Some(cached) = cache::get_json::<CachedArtist>(&*svc.cache, &key).await {
+    if let Some(mut cached) = cache::get_json::<CachedArtist>(&*svc.cache, &key).await {
+        // Repair legacy entries in the background so cached profiles open
+        // immediately, even when the biography provider is slow.
+        let due_bio = (cached.response.photo.is_some() || cached.response.fans.is_some()
+            || !cached.response.top.is_empty() || !cached.response.releases.is_empty())
+            && cached.response.bio.as_deref().is_none_or(|b| b.trim().is_empty())
+            && cached.bio_checked_at_ms.is_none_or(|at| now.saturating_sub(at) >= BIO_RETRY_MS);
+        let retry_bio = due_bio;
         // The stored page answers at once; checking for new releases, indexing
         // more albums and re-reading ratings run after the answer went out.
         let due_release = cached.deezer_id.is_some() && now.saturating_sub(cached.checked_at_ms) >= RELEASE_CHECK_INTERVAL_MS;
@@ -1000,9 +1092,16 @@ pub async fn lookup_with_follows(
             && now.saturating_sub(cached.last_index_ms) >= INDEX_COOLDOWN_MS;
         let due_hydrate = now.saturating_sub(cached.hydrated_at_ms) >= HYDRATE_INTERVAL_MS;
         let mut resp = cached.response.clone();
-        if due_release || due_index || due_hydrate {
+        if due_release || due_index || due_hydrate || due_bio {
             let (svc, key) = (Arc::clone(svc), key.clone());
-            svc.rt.clone().defer(Box::pin(async move { refresh_cached(&svc, &key, cached, now, due_release, due_index, due_hydrate).await })).await;
+            let albums = if due_index { svc.config.budget().albums_per_call() } else { 0 };
+            let retry = retry_bio.then(|| (name.to_owned(), lang.to_owned()));
+            svc.rt.clone().defer(Box::pin(async move {
+                if let Some((name, lang)) = retry {
+                    refresh_bio(&svc, &mut cached, &name, &lang, now).await;
+                }
+                refresh_cached(&svc, &key, cached, now, due_release, albums, due_hydrate).await;
+            })).await;
         }
         apply_image_variants(&mut resp, false);
         let glyph_fans = live_glyph_fans(accounts, &resp.name).await;
@@ -1035,19 +1134,9 @@ pub async fn lookup_with_follows(
         let ((complete, related), portrait) = futures::join!(catalog, photo);
         (result, complete, related, portrait)
     };
-    let wiki_fut = lookup_wikipedia(svc, name, lang);
+    let profiles = artist_profiles(svc, name, lang);
     let itunes_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::itunes::lookup_artist(svc, name));
-    let audius_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::audius::lookup_artist(svc, name));
     let ytm_fut = with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_music_artist(svc, name));
-    let sc_fut = async {
-        if svc.config.provider_enabled(glyph_protocol::ProviderId::SoundCloud) {
-            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::soundcloud::lookup_artist(svc, name))
-                .await
-                .and_then(Result::ok)
-        } else {
-            None
-        }
-    };
     let sp_fut = async {
         let result = if svc.config.provider_enabled(glyph_protocol::ProviderId::Spotify) {
             with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::spotify::lookup_artist(svc, name))
@@ -1064,23 +1153,17 @@ pub async fn lookup_with_follows(
         };
         (result, monthly)
     };
-    let lfm_fut = async {
-        if svc.config.provider_enabled(glyph_protocol::ProviderId::LastFm) {
-            with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::lastfm::artist_listeners(svc, name))
-                .await
-                .and_then(Result::ok)
-                .flatten()
-        } else {
-            None
-        }
-    };
-    let (deezer, wiki, itunes_res, audius_res, ytm_res, sc_res, (sp_res, sp_monthly), lfm_listeners) =
-        futures::join!(dz_fut, wiki_fut, itunes_fut, audius_fut, ytm_fut, sc_fut, sp_fut, lfm_fut);
+    let (deezer, profiles, itunes_res, ytm_res, (sp_res, sp_monthly)) =
+        futures::join!(dz_fut, profiles, itunes_fut, ytm_fut, sp_fut);
+    let bio = profiles.biography();
+    let lastfm_link = profiles.lastfm_link(name);
+    let ArtistProfiles { wiki, youtube: yt_artist, audius: audius_res, soundcloud: sc_res, lastfm } = profiles;
+    let lfm_listeners = lastfm.and_then(|a| a.listeners);
 
     let (dz_res, catalog_complete, similar_artists, non_blank_dz_photo) = deezer;
     let dz = dz_res.as_ref().ok().and_then(|o| o.as_ref());
     let itunes = itunes_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
-    let audius = audius_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
+    let audius = audius_res.as_ref().and_then(Option::as_ref);
     let ytm = ytm_res.as_ref().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref());
     let sc = sc_res.as_ref().and_then(|o| o.as_ref());
     let sp = sp_res.as_ref().and_then(|o| o.as_ref());
@@ -1089,11 +1172,7 @@ pub async fn lookup_with_follows(
 
     // Service-based verification (zero fan-count threshold).
     let signals = VerifySignals {
-        audius_verified: match &audius_res {
-            Some(Ok(Some(a))) => Some(a.is_verified),
-            Some(Ok(None)) => Some(false),
-            _ => None,
-        },
+        audius_verified: audius_res.as_ref().map(|o| o.as_ref().is_some_and(|a| a.is_verified)),
         soundcloud_verified: sc_res.as_ref().map(|o| o.as_ref().is_some_and(|s| s.verified)),
         deezer_official: match &dz_res {
             Ok(Some(d)) => Some(d.nb_album.unwrap_or(1) > 0 || !top.is_empty() || !releases.is_empty()),
@@ -1141,9 +1220,9 @@ pub async fn lookup_with_follows(
     let dz_fans = dz.and_then(|f| f.fans);
     let dz_link = dz.and_then(|f| f.link.clone());
 
-    let (wiki_bio, wiki_url, wiki_orig, wiki_thumb) = match wiki {
-        Some(w) => (Some(w.bio), Some(w.url), w.original_img, w.thumb_img),
-        None => (None, None, None, None),
+    let (wiki_url, wiki_orig, wiki_thumb) = match wiki {
+        Some(w) => (Some(w.url), w.original_img, w.thumb_img),
+        None => (None, None, None),
     };
     let wiki_img = wiki_orig.clone().or_else(|| wiki_thumb.clone());
 
@@ -1156,31 +1235,14 @@ pub async fn lookup_with_follows(
         .or_else(|| wiki_img.clone());
     let pre_banner = sc_banner.clone().or_else(|| audius_banner.clone()).or_else(|| wiki_orig.clone());
 
-    // YouTube backup (pure HTTP InnerTube, no API key or yt-dlp needed): fetches
-    // real non-Topic artist channel avatar + 2560px banner whenever we are still
-    // missing a real portrait or a wide artist banner.
-    let yt_artist = if pre_photo.is_none() || pre_banner.is_none() {
-        with_timeout(&*svc.rt, VERIFY_TIMEOUT_MS, providers::youtube::lookup_artist(svc, name, pre_banner.is_none()))
-            .await
-            .and_then(Result::ok)
-            .flatten()
-    } else {
-        None
-    };
-    let yt_photo = match yt_artist.as_ref().and_then(|y| y.photo.clone()) {
+    // Keep an existing portrait and banner when only the biography was missing.
+    let yt_art = yt_artist.as_ref().filter(|_| pre_photo.is_none() || pre_banner.is_none());
+    let yt_photo = match yt_art.and_then(|y| y.photo.clone()) {
         Some(u) if pre_photo.is_none() => real_youtube_photo(svc, Some(u)).await,
         other => other,
     };
-    let yt_banner = yt_artist.as_ref().and_then(|y| y.banner.clone());
+    let yt_banner = yt_art.filter(|_| pre_banner.is_none()).and_then(|y| y.banner.clone());
     let yt_subscribers = yt_artist.as_ref().and_then(|y| y.subscribers);
-    // Independent artists frequently have no Wikipedia article, while their
-    // official YouTube channel still contains a short public biography.
-    let bio = wiki_bio.or_else(|| {
-        yt_artist
-            .as_ref()
-            .and_then(|artist| artist.description.clone())
-            .filter(|description| !description.trim().is_empty())
-    });
 
     // Combine external audience across all matched services (best/strongest count so a tiny
     // Deezer count like 5 never hides thousands of Spotify / YouTube Music / SoundCloud fans).
@@ -1266,6 +1328,9 @@ pub async fn lookup_with_follows(
     if let Some(u) = &wiki_url {
         links.push(ArtistLink { label: "Wikipedia".into(), url: u.clone() });
     }
+    if let Some(link) = lastfm_link {
+        links.push(link);
+    }
     if let Some(u) = &dz_link {
         links.push(ArtistLink { label: "Deezer".into(), url: u.clone() });
     }
@@ -1278,7 +1343,7 @@ pub async fn lookup_with_follows(
     if let Some(u) = audius.and_then(|a| a.url.as_ref()) {
         links.push(ArtistLink { label: "Audius".into(), url: u.clone() });
     }
-    let url = wiki_url.or(dz_link).or_else(|| links.first().map(|l| l.url.clone()));
+    let url = links.first().map(|l| l.url.clone());
 
     let mut tags: Vec<String> = Vec::new();
     let mut push_tag = |g: &str| {
@@ -1329,6 +1394,7 @@ pub async fn lookup_with_follows(
 
     let cached = CachedArtist {
         checked_at_ms: now,
+        bio_checked_at_ms: Some(now),
         last_index_ms: now,
         hydrated_at_ms: now,
         deezer_id: dz.and_then(|f| f.id),
@@ -1350,6 +1416,13 @@ pub async fn lookup_with_follows(
         save_meta,
         live_glyph_fans(accounts, &resp.name),
     );
+    let remaining = svc.config.budget().albums_per_call().saturating_sub(ALBUM_CONCURRENCY);
+    if remaining > 0 && cached.response.releases.len() > ALBUM_CONCURRENCY {
+        let svc = Arc::clone(svc);
+        svc.rt.clone().defer(Box::pin(async move {
+            refresh_cached(&svc, &key, cached, now, false, remaining, false).await;
+        })).await;
+    }
     apply_glyph_fans(&mut resp, glyph_fans);
     Ok(resp)
 }
@@ -1362,7 +1435,7 @@ async fn refresh_cached(
     mut cached: CachedArtist,
     now: u64,
     due_release: bool,
-    due_index: bool,
+    index_limit: usize,
     due_hydrate: bool,
 ) {
     if let (true, Some(dz_id)) = (due_release, cached.deezer_id) {
@@ -1398,24 +1471,26 @@ async fn refresh_cached(
             cached.last_index_ms = now;
         }
         cached.checked_at_ms = now;
-    } else if due_index {
+    } else if index_limit > 0 {
         // Continue indexing remaining releases on large discographies (server-throttled).
         cached.response.catalog_complete = index_releases(
             svc,
             &mut cached.response.releases,
             &mut cached.indexed_release_ids,
             &mut cached.response.top,
-            svc.config.budget().albums_per_call(),
+            index_limit,
         )
         .await;
         cached.last_index_ms = now;
     }
     cached.response.total_songs = (!cached.response.top.is_empty()).then_some(cached.response.top.len() as u32);
     cached.response.total_releases = (!cached.response.releases.is_empty()).then_some(cached.response.releases.len() as u32);
-    if due_hydrate || due_release || due_index {
+    if due_hydrate || due_release || index_limit > 0 {
         // Cached explicit ratings & similar-artist badges (0 upstream calls).
         crate::rating::apply_cached_ratings(svc, &mut cached.response.top).await;
-        hydrate_similar_meta(svc, &mut cached.response.similar_artists).await;
+        if due_hydrate || due_release {
+            hydrate_similar_meta(svc, &mut cached.response.similar_artists).await;
+        }
         cached.hydrated_at_ms = now;
     }
     cache::put_json(&*svc.cache, key, &cached, ARTIST_TTL).await;
@@ -1722,6 +1797,24 @@ mod tests {
         // Old album 100 was NOT fetched a second time!
         assert_eq!(h.http.call_count("api.deezer.com/album/100/tracks"), 1);
         assert_eq!(h.http.call_count("api.deezer.com/album/200/tracks"), 1);
+
+        // A large catalog opens after one batch. The next reader sees the
+        // remaining indexed songs without fetching the first batch again.
+        let mut albums = Vec::new();
+        for id in 1..=ALBUM_CONCURRENCY + 1 {
+            albums.push(serde_json::json!({"id": id, "title": format!("Album {id}")}));
+            let song = serde_json::json!({"data": [{"id": id, "title": format!("Song {id}"), "artist":{"name":"Daft Punk"}}]});
+            h.http.on(&format!("api.deezer.com/album/{id}/tracks"), 200, &song.to_string());
+        }
+        h.http.rules.lock().unwrap().retain(|(n, _, _)| n != "api.deezer.com/artist/1/albums");
+        h.http.on("api.deezer.com/artist/1/albums", 200, &serde_json::json!({"data":albums}).to_string());
+        let first = block_on(lookup(&h.svc, "Daft Punk", "de")).unwrap();
+        assert!(!first.catalog_complete);
+        assert_eq!(first.releases.len(), ALBUM_CONCURRENCY + 1);
+        let complete = block_on(lookup(&h.svc, "Daft Punk", "de")).unwrap();
+        assert!(complete.catalog_complete);
+        assert_eq!(complete.top.len(), first.top.len() + 1);
+        assert_eq!(h.http.call_count("api.deezer.com/album/1/tracks"), 1);
     }
 
     #[test]
@@ -1792,12 +1885,18 @@ mod tests {
         h.http.on(
             "youtubei/v1/browse",
             200,
-            r#"{"metadata":{"channelMetadataRenderer":{"avatar":{"thumbnails":[{"url":"https://yt3.googleusercontent.com/ntlxsq=s900-c"}]}}},"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"banner":{"imageBannerViewModel":{"image":{"sources":[{"url":"https://yt3.googleusercontent.com/ntlxsq-ban=w2560"}]}}}}}}}}"#,
+            r#"{"metadata":{"channelMetadataRenderer":{"description":"Music producer.","avatar":{"thumbnails":[{"url":"https://yt3.googleusercontent.com/ntlxsq=s900-c"}]}}},"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"banner":{"imageBannerViewModel":{"image":{"sources":[{"url":"https://yt3.googleusercontent.com/ntlxsq-ban=w2560"}]}}}}}}}}"#,
         );
 
         let res = block_on(lookup(&h.svc, "NTLXSQ?", "en")).unwrap();
         assert_eq!(res.photo.as_deref(), Some("https://yt3.ggpht.com/ntlxsq=s900-c"));
         assert_eq!(res.banner.as_deref(), Some("https://yt3.ggpht.com/ntlxsq-ban=w2560"));
+        // A second locale already has both images. It still needs channel text.
+        h.http.rules.lock().unwrap().retain(|(n, _, _)| n != "audius.co/v1/users/search");
+        h.http.on("audius.co/v1/users/search", 200, r#"{"data":[{"name":"NTLXSQ?","profile_picture":{"480x480":"https://au/artist.jpg"},"cover_photo":{"2000x":"https://au/banner.jpg"}}]}"#);
+        let localized = block_on(lookup(&h.svc, "NTLXSQ?", "de")).unwrap();
+        assert_eq!(localized.bio.as_deref(), Some("Music producer."));
+        assert_eq!(localized.banner.as_deref(), Some("https://au/banner.jpg"));
     }
 
     #[test]
@@ -1851,6 +1950,7 @@ mod tests {
         let r1 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
         assert_eq!(r1.fans, Some(2_540));
         assert_eq!(r1.glyph_fans, None);
+        assert_eq!(r1.bio, None);
 
         block_on(acc.store.create_user(&crate::testutil::test_user("u1", "alice"), None, 1)).unwrap();
         // Two distinct Glyph users follow Small Star (duplicate from user 1 stays 1).
@@ -1875,6 +1975,17 @@ mod tests {
         assert_eq!(sync.count, 1);
         let r4 = block_on(lookup_with_follows(&h.svc, Some(&acc), "Small Star", "en")).unwrap();
         assert_eq!(r4.fans, Some(2_541));
+        assert_eq!(h.http.call_count("ws.audioscrobbler.com"), 1);
+        // A missing biography can recover without reloading the catalog.
+        h.rt.advance(BIO_RETRY_MS + 1);
+        h.http.rules.lock().unwrap().retain(|(n, _, _)| n != "ws.audioscrobbler.com");
+        h.http.on("ws.audioscrobbler.com", 200, r#"{"artist":{"name":"Small Star","bio":{"summary":"An indie duo."}}}"#);
+        let stale = block_on(lookup(&h.svc, "Small Star", "en")).unwrap();
+        assert_eq!(stale.bio, None);
+        let recovered = block_on(lookup(&h.svc, "Small Star", "en")).unwrap();
+        assert_eq!(recovered.bio.as_deref(), Some("An indie duo."));
+        assert_eq!(recovered.fans, Some(2_540));
+        assert_eq!(h.http.call_count("api.deezer.com/search/artist"), 1);
         assert_eq!(r4.glyph_fans, Some(1));
     }
 }

@@ -333,7 +333,7 @@ fn channel_renderers<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json:
 fn strip_channel_suffix(title: &str) -> &str {
     let t = title.trim();
     for suffix in [" official", " music", "vevo", " tv", " records"] {
-        if t.len() > suffix.len() && t[t.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        if t.len() > suffix.len() && t.get(t.len() - suffix.len()..).is_some_and(|s| s.eq_ignore_ascii_case(suffix)) {
             return t[..t.len() - suffix.len()].trim();
         }
     }

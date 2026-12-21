@@ -87,6 +87,7 @@ pub async fn search_page(svc: &Services, q: &str, page: usize) -> PResult<Vec<Ca
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudiusArtist {
     pub name: String,
+    pub bio: Option<String>,
     pub is_verified: bool,
     pub photo: Option<String>,
     pub banner: Option<String>,
@@ -107,6 +108,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<AudiusA
         name: String,
         #[serde(default)]
         handle: Option<String>,
+        bio: Option<String>,
         #[serde(default)]
         is_verified: bool,
         #[serde(default, deserialize_with = "de_u64_lenient")]
@@ -132,6 +134,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<AudiusA
         })
         .max_by_key(|u| (u.is_verified, u.follower_count.unwrap_or(0)));
     Ok(best.map(|u| AudiusArtist {
+        bio: u.bio,
         name: u.name,
         is_verified: u.is_verified,
         photo: u
