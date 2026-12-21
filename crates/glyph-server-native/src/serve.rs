@@ -904,7 +904,9 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
         let Ok(req) = serde_json::from_slice::<glyph_protocol::ResolveRequest>(body) else { return plain(StatusCode::BAD_REQUEST, "invalid resolve request") };
         if req.track.title.trim().is_empty() || req.track.artist.trim().is_empty() { return plain(StatusCode::BAD_REQUEST, "title and artist required"); }
         let resolved = glyph_server_core::resolver::resolve(&svc, req).await;
-        prefetch_audio_url(&svc, &resolved);
+        if target.ends_with("?prefetch=1") {
+            prefetch_audio_url(&svc, &resolved);
+        }
         let body = serde_json::to_vec(&resolved).unwrap();
         return Response::builder().header("content-type", "application/json").header("cache-control", "no-store").body(Body::from(body)).unwrap();
     }

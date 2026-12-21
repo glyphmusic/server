@@ -115,7 +115,7 @@ fn capabilities(svc: &Services, accounts: bool, covers: bool) -> Vec<String> {
         (accounts, PAIR_KEYS),
         (accounts, E2E_SYNC),
         (youtube, YOUTUBE_AUDIO),
-        (youtube && svc.config.youtube_require_account, YOUTUBE_ACCOUNT_REQUIRED),
+        (youtube, YOUTUBE_ACCOUNT_REQUIRED),
         (true, YOUTUBE_HINTS),
         (true, SPATIAL),
         (true, RATINGS),
@@ -226,7 +226,7 @@ pub(super) async fn dispatch(
             let recorded = crate::search::record_pick(server.accounts.as_deref(), svc, &voter, r).await;
             Ok(Response::json(200, &serde_json::json!({ "recorded": recorded })))
         }
-        Route::Resolve => playback::resolve(server, svc, &req).await,
+        Route::Resolve => playback::resolve(server, svc, &req, member).await,
         Route::YouTubeHint => {
             // A malformed video id fails here, before any lookup.
             let r: glyph_protocol::YouTubeHintRequest = parse_body(&req)?;
@@ -276,7 +276,13 @@ pub(super) async fn dispatch(
         Route::MatchAlternatives => {
             let r: glyph_protocol::MatchAlternativesRequest = parse_body(&req)?;
             let direct = matches!(req.query.get("direct"), Some("1" | "true"));
-            Ok(Response::json(200, &crate::match_feedback::alternatives(svc, r, direct).await?))
+            let mut response = crate::match_feedback::alternatives(svc, r, direct).await?;
+            if !member {
+                for item in &mut response.alternatives {
+                    if item.track.source == ProviderId::YouTube { item.preview_url = None; }
+                }
+            }
+            Ok(Response::json(200, &response))
         }
         Route::MatchReport => {
             let r: glyph_protocol::WrongMatchReportRequest = parse_body(&req)?;
@@ -355,7 +361,7 @@ pub(super) async fn dispatch(
             Ok(Response::json(200, &resp))
         }
         Route::VideoSearch => playback::video_search(svc, &req).await,
-        Route::VideoResolve => playback::video_resolve(svc, &req),
+        Route::VideoResolve => playback::video_resolve(server, svc, &req).await,
         Route::TasteTags => discovery::tags(svc, &req).await,
         Route::TasteCollab => discovery::collab(server, svc, &req).await,
         Route::TasteRecommend => discovery::recommend(server, svc, &req).await,

@@ -5,9 +5,8 @@
 //! which headers. It is a single-page app: every page address under `/web/`
 //! that is not a file gets `index.html`, and the UI opens the page itself.
 //!
-//! The player only ever plays audio straight from the providers (and YouTube
-//! through its official embed); the CSP below allows those hosts, never an
-//! audio route of this server is used by it.
+//! Guests use provider URLs and the official YouTube iframe. Signed-in
+//! sessions may also use authenticated media streams.
 
 /// Where the web player lives.
 pub const PREFIX: &str = "/web";

@@ -253,8 +253,56 @@ fn shared_view(resp: &ResolveResponse, want: &Track) -> Option<Verified<ResolveR
     Some(Verified::checked(shared))
 }
 
+/// Use separate provider lists (and cache keys) so a promoted or cached
+/// YouTube match cannot displace an enabled full source.
+pub async fn resolve_guest(svc: &Services, mut req: ResolveRequest, direct: bool) -> ResolveResponse {
+    let mut priority = effective_priority(&req.priority);
+    if req.priority.is_empty() { priority.push(ProviderId::Archive); }
+    let youtube = req.youtube_only || priority.contains(&ProviderId::YouTube);
+    priority.retain(|p| *p != ProviderId::YouTube);
+    if !priority.is_empty() {
+        let mut full = req.clone();
+        full.youtube_only = false;
+        full.priority = priority;
+        // Don't exhaust the queue retry budget before trying the iframe.
+        if youtube { full.queue_check = false; }
+        let mut response = resolve_inner(svc, full.into(), false).await;
+        let full_match = response.source.as_ref().is_some_and(|s|
+            s.provider() != ProviderId::YouTube && !matches!(s, PlaybackSource::Preview { .. }));
+        if !youtube || full_match {
+            guest_source(&mut response, svc.config.proxy_audio && !direct);
+            return response;
+        }
+    }
+    req.youtube_only = true;
+    req.priority = vec![ProviderId::YouTube];
+    let mut response = resolve_inner(svc, req.into(), false).await;
+    guest_source(&mut response, false);
+    response
+}
+
+fn guest_source(response: &mut ResolveResponse, proxy: bool) {
+    if response.source.as_ref().is_some_and(|s| s.provider() == ProviderId::YouTube) {
+        let id = match &response.source {
+            Some(PlaybackSource::Embed { embed_id, .. }) => Some(embed_id),
+            _ => response.matched.as_ref().and_then(|track| {
+                if track.source == ProviderId::YouTube { Some(&track.id) }
+                else { track.external_ids.get(&ProviderId::YouTube) }
+            }),
+        };
+        response.source = id.filter(|id| crate::media::valid_video_id(id)).map(|id| PlaybackSource::Embed {
+            provider: ProviderId::YouTube, embed_id: id.clone(),
+        });
+    } else if proxy {
+        crate::media::proxy_playback(response);
+    }
+}
+
 pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) -> ResolveResponse {
-    let claim = req.into();
+    resolve_inner(svc, req.into(), true).await
+}
+
+async fn resolve_inner(svc: &Services, claim: Claimed<ResolveRequest>, prefetch_audio: bool) -> ResolveResponse {
     let req = claim.get();
     let want = &req.track;
     let prio = if req.youtube_only { vec![ProviderId::YouTube] } else { effective_priority(&req.priority) };
@@ -320,7 +368,7 @@ pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) ->
     let budget = if req.youtube_only || req.queue_check { 50_000 } else { 23_000 };
     let attempts = if req.queue_check { QUEUE_CHECK_ATTEMPTS } else { 1 };
     let work = async {
-        if let Some(mut remote) = svc.cmds.resolve(req).await {
+        if let Some(mut remote) = svc.cmds.resolve(req, prefetch_audio).await {
             if req.youtube_only && !matches!(remote.source.as_ref(), Some(PlaybackSource::Stream { provider: ProviderId::YouTube, .. } | PlaybackSource::Embed { provider: ProviderId::YouTube, .. })) {
                 remote = ResolveResponse { matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false };
             }
@@ -411,7 +459,7 @@ mod tests {
         async fn run(&self, _: &str, _: &[String], _: u64) -> Result<Vec<u8>, crate::traits::CommandError> {
             Err(crate::traits::CommandError::Unavailable)
         }
-        async fn resolve(&self, req: &ResolveRequest) -> Option<ResolveResponse> {
+        async fn resolve(&self, req: &ResolveRequest, _: bool) -> Option<ResolveResponse> {
             *self.0.lock().unwrap() += 1;
             let m = track("yt1", YouTube, &req.track.title, &req.track.artist, 369);
             Some(ResolveResponse { matched: Some(m), source: Some(providers::youtube::playback("yt1")), confidence: 0.9, youtube_hint: None, unavailable: false })
@@ -535,7 +583,7 @@ mod tests {
         #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
         impl crate::CommandRunner for Stalled {
             async fn run(&self, _: &str, _: &[String], _: u64) -> Result<Vec<u8>, crate::CommandError> { unreachable!() }
-            async fn resolve(&self, _: &ResolveRequest) -> Option<ResolveResponse> { futures::future::pending().await }
+            async fn resolve(&self, _: &ResolveRequest, _: bool) -> Option<ResolveResponse> { futures::future::pending().await }
         }
         let h = setup();
         let svc = Services { http:h.svc.http.clone(),cache:h.svc.cache.clone(),limiter:h.svc.limiter.clone(),

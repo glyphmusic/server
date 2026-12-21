@@ -8,20 +8,23 @@ use crate::resolver;
 use crate::traits::Services;
 use glyph_protocol::{ProviderId, ResolveRequest};
 
-pub(super) async fn resolve(server: &Server, svc: &Services, req: &Request) -> Result<Response, ApiErr> {
-    let r: crate::trust::Claimed<ResolveRequest> = parse_body::<ResolveRequest>(req)?.into();
-    if r.get().track.title.trim().is_empty() || r.get().track.artist.trim().is_empty() {
+pub(super) async fn resolve(server: &Server, svc: &Services, req: &Request, member: bool) -> Result<Response, ApiErr> {
+    let r = parse_body::<ResolveRequest>(req)?;
+    if r.track.title.trim().is_empty() || r.track.artist.trim().is_empty() {
         return Err(ApiErr::bad_request("track.title and track.artist are required"));
     }
-    let wanted = r.get().track.clone();
-    let youtube_only = r.get().youtube_only;
-    let priority = r.get().priority.clone();
-    // `?direct=1`: the provider's own URL (YouTube as its embed),
-    // never a `/v1/audio/...` path. The web player asks for this:
-    // it plays in the browser (YouTube falls back to /v1/audio/youtube/<id> only when the browser blocks its player).
+    let wanted = r.track.clone();
+    let youtube_only = r.youtube_only;
+    let priority = r.priority.clone();
+    // Web players use provider URLs and the YouTube iframe directly.
     let direct = matches!(req.query.get("direct"), Some("1" | "true"));
-    let mut resolved = resolver::resolve(svc, r).await;
-    if svc.config.proxy_audio && !direct { crate::media::proxy_playback(&mut resolved); }
+    let mut resolved = if member {
+        let mut response = resolver::resolve(svc, r).await;
+        if svc.config.proxy_audio && !direct { crate::media::proxy_playback(&mut response); }
+        response
+    } else {
+        resolver::resolve_guest(svc, r, direct).await
+    };
     // Not part of the cached answer: hints change independently.
     resolved.youtube_hint = crate::hints::lookup(svc, &wanted).await;
     if resolved.source.is_some() {
@@ -67,7 +70,7 @@ pub(super) async fn video_search(svc: &Services, req: &Request) -> Result<Respon
     Ok(Response::json(200, &resp))
 }
 
-pub(super) fn video_resolve(svc: &Services, req: &Request) -> Result<Response, ApiErr> {
+pub(super) async fn video_resolve(server: &Server, svc: &Services, req: &Request) -> Result<Response, ApiErr> {
     let id = req.query.required("id")?.trim();
     if !crate::media::valid_video_id(id) {
         return Err(ApiErr::bad_request("invalid video id"));
@@ -75,9 +78,16 @@ pub(super) fn video_resolve(svc: &Services, req: &Request) -> Result<Response, A
     if !svc.config.proxy_audio {
         return Err(ApiErr::with_gx(503, "provider_unavailable", glyph_errors::codes::GX_SRV_019, "video streaming is disabled on this server"));
     }
-    let sd = crate::media::video_path(id, false);
-    let hd = crate::media::video_path(id, true);
-    let audio = crate::media::audio_path(ProviderId::YouTube, id);
+    let mut sd = crate::media::video_path(id, false);
+    let mut hd = crate::media::video_path(id, true);
+    let mut audio = crate::media::audio_path(ProviderId::YouTube, id);
+    if req.query.get("player") == Some("1") {
+        let accounts = server.accounts.as_ref().ok_or_else(|| ApiErr::unavailable("accounts unavailable"))?;
+        let ticket = accounts.player_ticket(svc, req, id).await?;
+        sd.push_str(&format!("?play={ticket}"));
+        hd.push_str(&format!("&play={ticket}"));
+        audio.push_str(&format!("?play={ticket}"));
+    }
     let resp = glyph_protocol::VideoResolveResponse {
         id: id.to_string(),
         title: None,

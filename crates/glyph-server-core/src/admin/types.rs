@@ -185,7 +185,7 @@ impl Default for Limits {
             account_max_mb: config.account_max_mb,
             max_accounts: config.max_accounts,
             youtube_per_day: config.youtube_per_day,
-            youtube_require_account: config.youtube_require_account,
+            youtube_require_account: true,
             min_app_version: config.min_app_version,
             stable_app_version: config.stable_app_version,
             latest_app_version: config.latest_app_version,

@@ -235,7 +235,7 @@ pub trait CommandRunner: MaybeSendSync {
     /// Resolve a song on the companion machine instead of here: the Worker's
     /// CPU budget cannot afford several provider searches per request.
     /// `None` = no companion or it failed; resolve locally.
-    async fn resolve(&self, _req: &glyph_protocol::ResolveRequest) -> Option<glyph_protocol::ResolveResponse> {
+    async fn resolve(&self, _req: &glyph_protocol::ResolveRequest, _prefetch_audio: bool) -> Option<glyph_protocol::ResolveResponse> {
         None
     }
 

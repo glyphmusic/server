@@ -284,8 +284,9 @@ fn optional_account_gate_covers_api_and_media_and_tracks_session_lifecycle() {
 
 #[test]
 fn youtube_account_gate_and_shared_links() {
-    let t = setup();
-    t.s.update_config(|c| { c.youtube_require_account = true; c.rate_limit_per_min = 1000; c.proxy_audio = true; });
+    use glyph_protocol::ProviderId;
+    let t = setup_services(None, crate::testutil::harness_with_ytdlp(Default::default()));
+    t.s.update_config(|c| { c.rate_limit_per_min = 1000; c.proxy_audio = true; });
     let (_, health) = call(&t,Method::Get,"/v1/health",serde_json::Value::Null,None);
     let caps: Vec<&str> = health["capabilities"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     assert!(caps.contains(&"accounts") && caps.contains(&"jam") && caps.contains(&"youtube_hints"), "{caps:?}");
@@ -293,7 +294,11 @@ fn youtube_account_gate_and_shared_links() {
     let req = |path: &str, token: Option<&str>| Request::new(Method::Get,path,
         token.map(|v| vec![("authorization".into(),format!("Bearer {v}"))]).unwrap_or_default(),vec![],Some("yt-gate".into()));
     block_on(async {
-        for path in ["/v1/audio/youtube/abcdefghijk","/v1/download/youtube/abcdefghijk"] {
+        for path in [
+            "/v1/audio/youtube/abcdefghijk", "/v1/download/youtube/abcdefghijk",
+            "/v1/download", "/v1/download/", "/v1/download/jamendo/42",
+            "/v1/video/resolve?id=abcdefghijk", "/v1/video/youtube/abcdefghijk?hd=1",
+        ] {
             for token in [None,Some("forged")] {
                 let error = t.s.admit(&req(path,token),true).await.unwrap_err();
                 assert_eq!((error.status,error.body.code.as_str()),(401,"account_required"),"{path}");
@@ -304,16 +309,43 @@ fn youtube_account_gate_and_shared_links() {
         for path in ["/v1/audio/audius/abc123","/v1/search?q=x","/v1/resolve"] {
             assert!(!t.s.admit(&req(path,None),path.contains("audio")).await.unwrap(),"{path}");
         }
-        // Through someone's short link the sharer's account counts.
+        // A public link does not confer the owner's media permissions.
         let mut guest = Request::new(Method::Get,"/v1/audio/youtube/abcdefghijk",vec![],vec![],Some("link-listener".into()));
         assert_eq!(t.s.admit(&guest,true).await.unwrap_err().status,401);
         guest.share_owner = Some("u_sharer".into());
-        assert!(t.s.admit(&guest,true).await.unwrap());
+        assert_eq!(t.s.admit(&guest,true).await.unwrap_err().status,401);
     });
+    let (status, video) = call(&t,Method::Get,"/v1/video/resolve?id=abcdefghijk&player=1",serde_json::Value::Null,Some(&session.access_token));
+    assert_eq!(status, 200);
+    let url = video["url"].as_str().unwrap();
+    let audio = video["audio_url"].as_str().unwrap();
+    assert!(!url.contains(&session.access_token));
+    for path in [url, audio] {
+        assert!(block_on(t.s.admit(&req(path,None),true)).unwrap());
+    }
+    for path in [audio.replace("abcdefghijk","12345678901"), audio.replace("/audio/","/download/")] {
+        assert_eq!(block_on(t.s.admit(&req(&path,None),true)).unwrap_err().status,401);
+    }
+    t.h.rt.advance(601_000);
+    assert_eq!(block_on(t.s.admit(&req(url,None),true)).unwrap_err().status,401);
     let probe = Request::new(Method::Get,"/p/AbCd1234/audio/0.m4a",vec![],vec![],Some("link-listener".into()));
     assert_eq!(block_on(t.s.share_audio(&probe)).unwrap_err().status, 404);
-    t.s.update_config(|c| c.youtube_require_account = false);
-    assert!(!block_on(t.s.admit(&req("/v1/audio/youtube/abcdefghijk",None),true)).unwrap());
+    let mut track = crate::testutil::track("abcdefghijk", ProviderId::YouTube, "Get Lucky", "Daft Punk", 369);
+    track.external_ids.insert(ProviderId::YouTube, track.id.clone());
+    let body = serde_json::json!({"track": track, "priority": ["youtube"], "youtube_only": true});
+    track.external_ids.insert(ProviderId::Audius, "track123".into());
+    let both = serde_json::json!({"track": track, "priority": ["youtube", "audius"]});
+    let (_, preferred) = call(&t,Method::Post,"/v1/resolve",both,None);
+    assert_eq!(preferred["source"]["url"], "/v1/audio/audius/track123", "{preferred}");
+    let (status, response) = call(&t,Method::Post,"/v1/resolve",body.clone(),None);
+    assert_eq!(status, 200);
+    assert_eq!(response["source"]["embed_id"], "abcdefghijk", "{response}");
+    for (path, field) in [("/v1/resolve", "source"), ("/v1/download", "")] {
+        let (status, response) = call(&t,Method::Post,path,body.clone(),Some(&session.access_token));
+        assert_eq!(status, 200);
+        let source = if field.is_empty() { &response } else { &response[field] };
+        assert!(source["url"].as_str().unwrap().ends_with("/youtube/abcdefghijk"), "{response}");
+    }
 }
 
 #[test]

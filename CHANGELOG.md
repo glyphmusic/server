@@ -1,3 +1,7 @@
+## Unreleased
+
+- Guests use enabled full-track providers first and the official YouTube player as a fallback, including on public playlist links. YouTube media streams and all music downloads now require a signed-in account.
+
 ## 0.18.7 - 2026-12-21
 
 - Artist biographies now retry missing provider data and choose the best available verified source.

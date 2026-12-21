@@ -75,13 +75,55 @@ function glyphPlayer(base, count) {
       if (top < box.scrollTop || top + r.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTo({ top: top - 8, behavior: "smooth" });
     }
   }
-  let ticket = 0;
+  let ticket = 0, player, frame, timer, youtubeReady;
+  function clearEmbed() {
+    clearInterval(timer);
+    player?.destroy();
+    frame?.remove();
+    player = frame = null;
+  }
+  async function embed(id, mine) {
+    if (!/^[\w-]{11}$/.test(id)) throw new Error("Invalid video");
+    youtubeReady ??= new Promise((resolve, reject) => {
+      window.onYouTubeIframeAPIReady = resolve;
+      const script = document.createElement("script");
+      script.src = "https://www.youtube.com/iframe_api";
+      script.onerror = reject;
+      document.head.append(script);
+    });
+    await youtubeReady;
+    if (mine !== ticket) return;
+    frame = document.createElement("iframe");
+    frame.title = "YouTube";
+    frame.allow = "autoplay; encrypted-media; fullscreen; picture-in-picture";
+    frame.referrerPolicy = "strict-origin-when-cross-origin";
+    frame.style.cssText = "position:fixed;right:12px;bottom:96px;width:min(356px,calc(100vw - 24px));height:200px;border:0;border-radius:12px;z-index:10";
+    frame.src = "https://www.youtube.com/embed/" + id + "?enablejsapi=1&playsinline=1&origin=" + encodeURIComponent(location.origin);
+    body.append(frame);
+    player = new YT.Player(frame, { events: {
+      onReady({ target }) {
+        if (mine !== ticket) return;
+        target.setVolume(a.muted ? 0 : vol * 100);
+        target.playVideo();
+        timer = setInterval(() => progress(target.getCurrentTime(), target.getDuration()), 500);
+      },
+      onStateChange({ data, target }) {
+        if (mine !== ticket) return;
+        body.classList.toggle("playing", data === 1);
+        if (data === 1) fails = 0;
+        if (data === 0) repeat === 2 ? target.playVideo() : start(at + 1);
+      },
+      onError() { if (mine === ticket) a.onerror(); },
+    } });
+  }
   function start(i) {
     if (i >= order.length && repeat === 1) i = 0;
     if (i < 0 || i >= order.length) return;
     at = i;
     const n = order[i], mine = ++ticket;
+    clearEmbed();
     a.pause();
+    body.classList.remove("playing");
     show(n);
     $("nb").textContent = "";
     $("npv").classList.remove("on");
@@ -90,7 +132,8 @@ function glyphPlayer(base, count) {
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then((j) => {
         if (mine !== ticket) return;
-        $("nb").textContent = "[" + j.badge + "]";
+        $("nb").textContent = j.badge;
+        if (j.embed_id) return embed(j.embed_id, mine);
         $("npv").classList.toggle("on", !!j.preview);
         a.src = j.url;
         a.play().catch(() => {});
@@ -100,6 +143,7 @@ function glyphPlayer(base, count) {
   const playSong = (n) => start(order.indexOf(n));
   function toggle() {
     if (at < 0) return start(0);
+    if (frame) return player?.getPlayerState?.() === 1 ? player.pauseVideo() : player?.playVideo?.();
     a.paused ? a.play().catch(() => {}) : a.pause();
   }
   function setShuffle(on, from) {
@@ -138,7 +182,9 @@ function glyphPlayer(base, count) {
   };
   $("pp").onclick = () => { press($("pp").firstElementChild); toggle(); };
   $("nx").onclick = () => { press($("nx")); start(at + 1); };
-  $("pv").onclick = () => { press($("pv")); a.currentTime > 3 ? (a.currentTime = 0) : start(Math.max(0, at - 1)); };
+  $("pv").onclick = () => { press($("pv")); const pos = frame ? player?.getCurrentTime?.() : a.currentTime;
+    if (pos > 3) seek(0);
+    else start(Math.max(0, at - 1)); };
 
   a.onplay = a.onpause = () => body.classList.toggle("playing", !a.paused);
   a.onplaying = () => { fails = 0; };
@@ -168,19 +214,26 @@ function glyphPlayer(base, count) {
     };
     return draw;
   }
-  const drawSeek = bar($("seek"), (f) => { if (a.duration) a.currentTime = f * a.duration; }, false, (f) => fmt(f * (a.duration || 0)));
+  const duration = () => (frame ? player?.getDuration?.() : a.duration) || 0;
+  function seek(f) {
+    if (frame) player?.seekTo?.(f * duration(), true);
+    else if (a.duration) a.currentTime = f * a.duration;
+  }
+  const drawSeek = bar($("seek"), seek, false, (f) => fmt(f * duration()));
   const muteIcon = (m) => { $("mute").querySelector("svg").outerHTML = m
     ? '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" d="M11 5.3v13.4a1 1 0 0 1-1.6.8L6 16.5H4.5a2.5 2.5 0 0 1-2.5-2.5v-4a2.5 2.5 0 0 1 2.5-2.5H6l3.4-3a1 1 0 0 1 1.6.8Z"/><path d="M16 9.5l5 5"/><path d="M21 9.5l-5 5"/></svg>'
     : '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" d="M11 5.3v13.4a1 1 0 0 1-1.6.8L6 16.5H4.5a2.5 2.5 0 0 1-2.5-2.5v-4a2.5 2.5 0 0 1 2.5-2.5H6l3.4-3a1 1 0 0 1 1.6.8Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg>';
     $("mute").dataset.tip = m ? ds.unmute : ds.mute; };
   const drawVol = bar($("vol"), (f) => { vol = f; a.volume = f; a.muted = f <= 0.001; muteIcon(a.muted); }, true, (f) => Math.round(f * 100) + "%");
   $("mute").onclick = () => { a.muted = !a.muted; drawVol(a.muted ? 0 : vol); muteIcon(a.muted); };
-  a.ontimeupdate = () => {
-    const f = a.duration ? a.currentTime / a.duration : 0;
+  a.onvolumechange = () => player?.setVolume?.(a.muted ? 0 : vol * 100);
+  a.ontimeupdate = () => { if (!frame) progress(a.currentTime, a.duration); };
+  function progress(position, length) {
+    const f = length ? position / length : 0;
     if (!$("seek").classList.contains("drag")) drawSeek(f);
     $("mprog").style.width = f * 100 + "%";
-    $("t0").textContent = fmt(a.currentTime);
-    $("t1").textContent = fmt(a.duration);
+    $("t0").textContent = fmt(position);
+    $("t1").textContent = fmt(length);
   };
 
   // Song menu (lists.rs ctx_menu): song name, then Play / Copy title / Copy link.

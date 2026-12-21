@@ -351,7 +351,8 @@ impl Server {
         let ip_key = format!("ip:{ip}");
         let namespace = if media { "media" } else { "api" };
         let base = svc.config.rate_limit_per_min.max(1).saturating_mul(if media { 20 } else { 1 });
-        let has_bearer = req.header("authorization").is_some_and(|h| h.starts_with("Bearer "));
+        let has_credential = req.header("authorization").is_some_and(|h| h.starts_with("Bearer "))
+            || (media && req.query.get("play").is_some());
         let now = svc.rt.now_ms();
         let who = crate::bans::Subject {
             ip: req.client_ip.as_deref(),
@@ -362,8 +363,7 @@ impl Server {
         if let Some(ban) = svc.config.bans.find(&who, now) {
             return Err(banned(ban, now));
         }
-        // A song played through someone's short link: the account that shared
-        // it vouches for the listener, so its bans and YouTube quota apply.
+        // A public link may authorize ordinary audio, never account-only media.
         if let Some(owner) = req.share_owner.as_deref() {
             let who = crate::bans::Subject { account: Some(owner), ..who };
             if let Some(ban) = svc.config.bans.find(&who, now) {
@@ -373,14 +373,10 @@ impl Server {
                 (format!("{namespace}:{ip_key}"), ip_key.clone(), base.saturating_mul(8)),
                 (format!("{namespace}:guest:{ip}"), ip_key, base),
             ], true, None).await?;
-            if media {
-                self.check_companion(req, owner).await?;
-                self.check_youtube_quota(&svc, req, &format!("user:{owner}"), Some(owner), None).await?;
-            }
-            return self.check_account_access(req, true);
+            return self.check_account_access(req, false);
         }
         let is_sync = !media && is_sync_route(&req.path);
-        if self.accounts.is_some() && has_bearer {
+        if self.accounts.is_some() && has_credential {
             if !media && req.path.trim_end_matches('/') == "/mcp" {
                 if let Some(a) = &self.accounts {
                     if let Some(user) = a.abuse_mcp_user(&svc, req).await {
@@ -450,7 +446,6 @@ impl Server {
                 rules.push((format!("{namespace}:{key}"), key, base));
             }
             self.admit_rules_or_track(&svc, req, namespace, &rules, true, None).await?;
-            if media { self.check_youtube_quota(&svc, req, &format!("ip:{ip}"), None, None).await?; }
             self.check_account_access(req, false)
         } else {
             let mut rules = vec![
@@ -462,7 +457,6 @@ impl Server {
                 rules.push((format!("{namespace}:{key}"), key, base));
             }
             self.admit_rules_or_track(&svc, req, namespace, &rules, true, None).await?;
-            if media { self.check_youtube_quota(&svc, req, &format!("ip:{ip}"), None, None).await?; }
             self.check_account_access(req, false)
         }
     }
@@ -634,16 +628,16 @@ impl Server {
             && !(path == "/v1/health" && req.method == Method::Get)
             && path != "/v1/account" && !path.starts_with("/v1/account/")
             && req.method != Method::Options;
-        if self.services().config.require_account && protected && !member {
+        if self.services().config.require_account && protected && !member && req.share_owner.is_none() {
             if self.accounts.is_none() {
                 return Err(ApiErr::with_gx(503, "provider_unavailable", glyph_errors::codes::GX_SYNC_010, "this server requires accounts, but its account backend is unavailable"));
             }
             return Err(ApiErr::new(401, "account_required", "sign in to a Glyph account to use this server"));
         }
-        // YouTube audio runs through the operator's companion and connection;
-        // the operator may keep it for accounts, which carry quotas and bans.
-        if self.services().config.youtube_require_account && youtube_media(path) && !member {
-            return Err(ApiErr::new(401, "account_required", "sign in to a Glyph account to play YouTube songs on this server"));
+        if protected && !member && (path == "/v1/download" || path.starts_with("/v1/download/")
+            || youtube_media(path) || path == "/v1/video/resolve" || path.starts_with("/v1/video/youtube/"))
+        {
+            return Err(ApiErr::new(401, "account_required", "sign in to download music or stream YouTube media through this server"));
         }
         Ok(member)
     }

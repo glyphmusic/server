@@ -259,7 +259,6 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
         config.youtube_daily_budget_units = n;
     }
     config.require_account = secret(env, "REQUIRE_ACCOUNT").is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
-    config.youtube_require_account = secret(env, "YOUTUBE_REQUIRE_ACCOUNT").is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
     if let Some(n) = secret(env, "ACCOUNT_MAX_MB").and_then(|v| v.parse::<u32>().ok()) {
         config.account_max_mb = n.clamp(1, 10_000);
     }
@@ -283,7 +282,6 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
         config.account_max_mb = l.account_max_mb;
         config.max_accounts = l.max_accounts;
         config.youtube_per_day = l.youtube_per_day;
-        config.youtube_require_account = l.youtube_require_account;
         config.min_app_version = l.min_app_version.clone();
         config.stable_app_version = l.stable_app_version.clone();
         config.latest_app_version = l.latest_app_version.clone();
@@ -387,9 +385,10 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
 
     /// The companion runs every provider search natively; here only one small
     /// JSON answer is parsed. Busy or offline: `None`, the Worker resolves itself.
-    async fn resolve(&self, req: &glyph_protocol::ResolveRequest) -> Option<glyph_protocol::ResolveResponse> {
+    async fn resolve(&self, req: &glyph_protocol::ResolveRequest, prefetch_audio: bool) -> Option<glyph_protocol::ResolveResponse> {
         let body = serde_json::to_vec(req).ok()?;
-        let url = format!("{}/internal/resolve", self.url.trim_end_matches('/'));
+        let prefetch = if prefetch_audio { "?prefetch=1" } else { "" };
+        let url = format!("{}/internal/resolve{prefetch}", self.url.trim_end_matches('/'));
         let headers = self.creds.headers("POST", &url, &body).ok()?;
         headers.set("content-type", "application/json").ok()?;
         let mut init = RequestInit::new();
@@ -549,9 +548,7 @@ async fn saved_limits(env: &Env) -> Option<Limits> {
                 if !object.contains_key("require_account") {
                     object.insert("require_account".into(),secret(env, "REQUIRE_ACCOUNT").is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false")).into());
                 }
-                if !object.contains_key("youtube_require_account") {
-                    object.insert("youtube_require_account".into(),secret(env, "YOUTUBE_REQUIRE_ACCOUNT").is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false")).into());
-                }
+                object.insert("youtube_require_account".into(), true.into());
                 if !object.contains_key("account_max_mb") {
                     if let Some(n) = secret(env, "ACCOUNT_MAX_MB").and_then(|v| v.parse::<u32>().ok()) {
                         object.insert("account_max_mb".into(), n.clamp(1, 10_000).into());

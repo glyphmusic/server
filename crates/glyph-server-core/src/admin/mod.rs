@@ -196,7 +196,7 @@ fn limits_of(svc: &Services) -> Limits {
         account_max_mb: svc.config.account_max_mb,
         max_accounts: svc.config.max_accounts,
         youtube_per_day: svc.config.youtube_per_day,
-        youtube_require_account: svc.config.youtube_require_account,
+        youtube_require_account: true,
         min_app_version: svc.config.min_app_version.clone(),
         stable_app_version: svc.config.stable_app_version.clone(),
         latest_app_version: svc.config.latest_app_version.clone(),
@@ -411,7 +411,7 @@ impl Server {
                 if body.get("playlist_max_tracks").is_none() { l.playlist_max_tracks = svc.config.playlist_max_tracks; }
                 if body.get("account_max_mb").is_none() { l.account_max_mb = svc.config.account_max_mb; }
                 if body.get("max_accounts").is_none() { l.max_accounts = svc.config.max_accounts; }
-                if body.get("youtube_require_account").is_none() { l.youtube_require_account = svc.config.youtube_require_account; }
+                l.youtube_require_account = true; // Read-only for older admin clients.
                 if body.get("min_app_version").is_none() {
                     l.min_app_version = svc.config.min_app_version.clone();
                 } else {
@@ -440,9 +440,6 @@ impl Server {
                 }
                 if l.require_account && self.accounts.is_none() {
                     return Err(ApiErr::bad_request("require_account needs an enabled account backend"));
-                }
-                if l.youtube_require_account && self.accounts.is_none() {
-                    return Err(ApiErr::bad_request("youtube_require_account needs an enabled account backend"));
                 }
                 if !(1..=10_000).contains(&l.rate_limit_per_min) {
                     return Err(ApiErr::bad_request("rate_limit_per_min must be between 1 and 10000"));
@@ -489,7 +486,6 @@ impl Server {
                     c.account_max_mb = l.account_max_mb;
                     c.max_accounts = l.max_accounts;
                     c.youtube_per_day = l.youtube_per_day;
-                    c.youtube_require_account = l.youtube_require_account;
                     c.min_app_version = l.min_app_version.clone();
                     c.stable_app_version = l.stable_app_version.clone();
                     c.latest_app_version = l.latest_app_version.clone();

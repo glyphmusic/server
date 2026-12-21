@@ -80,9 +80,6 @@ pub enum RemoteCmd {
         /// YouTube songs per account (or address, for guests) and day; 0 = no limit
         #[arg(long)]
         youtube_per_day: Option<u32>,
-        /// YouTube audio and downloads only for signed-in accounts (true/false; Worker)
-        #[arg(long)]
-        youtube_require_account: Option<bool>,
         /// Max pages per playlist import
         #[arg(long)]
         import_pages: Option<u32>,
@@ -768,7 +765,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             }
             Ok(())
         }
-        RemoteCmd::Limits { require_account, rate, youtube_budget, youtube_per_day, youtube_require_account, import_pages, playlist_max_tracks, audio_days, cloudflare_plan, audio_max_gb, d1_max_mb, account_max_mb, max_accounts, min_app_version, stable_version, latest_version } => {
+        RemoteCmd::Limits { require_account, rate, youtube_budget, youtube_per_day, import_pages, playlist_max_tracks, audio_days, cloudflare_plan, audio_max_gb, d1_max_mb, account_max_mb, max_accounts, min_app_version, stable_version, latest_version } => {
             let c = Client::connect(a.server).await?;
             let old: Limits = c.get("limits").await?;
             let mut l = old.clone();
@@ -776,7 +773,6 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             if let Some(v) = rate { l.rate_limit_per_min = v; }
             if let Some(v) = youtube_budget { l.youtube_daily_budget_units = v; }
             if let Some(v) = youtube_per_day { l.youtube_per_day = v; }
-            if let Some(v) = youtube_require_account { l.youtube_require_account = v; }
             if let Some(v) = import_pages { l.import_max_pages = v; }
             if let Some(v) = playlist_max_tracks { l.playlist_max_tracks = v; }
             if let Some(v) = audio_days { l.audio_cache_days = v; }

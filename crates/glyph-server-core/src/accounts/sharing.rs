@@ -255,12 +255,13 @@ impl Accounts {
         let n: usize = n.parse().map_err(|_| ApiErr::not_found("no such song"))?;
         let p = self.shared(id).await?;
         let track = crate::share::songs(&p.code).into_iter().take(crate::share::MAX_LISTED).nth(n).ok_or_else(|| ApiErr::not_found("no such song"))?;
-        let mut resolved = crate::resolver::resolve(svc, glyph_protocol::ResolveRequest { youtube_only: false, queue_check: false, track, priority: vec![] }).await;
-        if svc.config.proxy_audio {
-            crate::media::proxy_playback(&mut resolved);
-        }
+        let resolved = crate::resolver::resolve_guest(svc, glyph_protocol::ResolveRequest { youtube_only: false, queue_check: false, track, priority: vec![] }, false).await;
         use glyph_protocol::PlaybackSource;
         let (provider, url, preview) = match resolved.source {
+            Some(PlaybackSource::Embed { provider, embed_id })
+                if provider == glyph_protocol::ProviderId::YouTube && req.query.get("json").is_some() => {
+                return Ok(Response::json(200, &serde_json::json!({ "embed_id": embed_id, "badge": provider.badge() })));
+            }
             Some(PlaybackSource::Stream { provider, url, .. }) => (provider, url, false),
             Some(PlaybackSource::Preview { provider, url }) => (provider, url, true),
             _ => return Err(ApiErr::not_found("this song only plays in the Glyph app")),
@@ -268,8 +269,6 @@ impl Accounts {
         // Streamed by this server: through the link, so listeners need no
         // account of their own (see `share_audio`).
         let url = if url.starts_with("/v1/audio/") { format!("/p/{id}/audio/{n}") } else { url };
-        // `?json`: the web players also show the source badge (`[YT]`) and
-        // `[PREVIEW 0:30]` like the app's player bar.
         if req.query.get("json").is_some() {
             let mut r = Response::json(200, &serde_json::json!({ "url": url, "badge": provider.badge(), "preview": preview }));
             r.headers.push(("cache-control".into(), "no-store".into()));
@@ -298,17 +297,15 @@ impl Accounts {
             // This server hands out provider links instead of streaming.
             return Err(redirect(&format!("/p/{id}/listen/{n}"), "no-store"));
         }
-        let mut resolved = crate::resolver::resolve(svc, glyph_protocol::ResolveRequest { youtube_only: false, queue_check: false, track: track.clone(), priority: vec![] }).await;
-        crate::media::proxy_playback(&mut resolved);
+        let resolved = crate::resolver::resolve_guest(svc, glyph_protocol::ResolveRequest { youtube_only: false, queue_check: false, track: track.clone(), priority: vec![] }, false).await;
         use glyph_protocol::PlaybackSource;
         let path = match resolved.source {
             Some(PlaybackSource::Stream { url, .. } | PlaybackSource::Preview { url, .. }) if url.starts_with("/v1/audio/") => url,
             _ => return Err(fail(ApiErr::not_found("this song only plays in the Glyph app"))),
         };
-        let ext = if path.starts_with("/v1/audio/youtube/") { "m4a" } else { "mp3" };
         let mut out = Request::new(req.method, &path, req.headers.clone(), Vec::new(), req.client_ip.clone()).with_transport(req.secure, req.local);
         out.approximate_location = req.approximate_location.clone();
         out.share_owner = Some(share.owner_id);
-        Ok((out, crate::share::audio_disposition(&track, ext)))
+        Ok((out, crate::share::audio_disposition(&track, "mp3")))
     }
 }

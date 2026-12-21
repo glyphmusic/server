@@ -177,13 +177,6 @@ pub fn audio_target(path: &str) -> Option<(&str, usize)> {
     Some((id, n.parse().ok()?))
 }
 
-/// File extension of the audio `/p/<id>/audio/<n>` most likely serves:
-/// free sources hand out MP3, everything else plays from YouTube (M4A).
-pub fn audio_ext(t: &glyph_protocol::Track) -> &'static str {
-    use glyph_protocol::ProviderId::*;
-    match t.source { Audius | Jamendo | Archive => "mp3", _ => "m4a" }
-}
-
 /// `content-disposition` for a song: `inline` (browsers play it), named
 /// "Artist - Title.<ext>" so `yt-dlp`, `curl -OJ` and "Save as" keep the name.
 pub fn audio_disposition(t: &glyph_protocol::Track, ext: &str) -> String {
@@ -195,20 +188,6 @@ pub fn audio_disposition(t: &glyph_protocol::Track, ext: &str) -> String {
     let ascii: String = name.chars().map(|c| if c.is_ascii() && c != '%' && c != ';' { c } else { '_' }).collect();
     let enc: String = url::form_urlencoded::byte_serialize(format!("{name}.{ext}").as_bytes()).collect::<String>().replace('+', "%20");
     format!("inline; filename=\"{ascii}.{ext}\"; filename*=UTF-8''{enc}")
-}
-
-/// One `<audio>` per song, never loaded by the page itself (`preload=none`,
-/// hidden; the player has its own). Tools that read plain HTML find the
-/// songs here: `yt-dlp <link>` downloads them, other players can add them.
-fn audio_tags(songs: &[glyph_protocol::Track], base: &str) -> String {
-    let mut out = String::from(r#"<div hidden aria-hidden="true">"#);
-    for (n, t) in songs.iter().take(MAX_LISTED).enumerate() {
-        let ext = audio_ext(t);
-        let mime = if ext == "mp3" { "audio/mpeg" } else { "audio/mp4" };
-        out.push_str(&format!(r#"<audio preload="none" src="{base}/audio/{n}.{ext}" title="{title}"><source src="{base}/audio/{n}.{ext}" type="{mime}"></audio>"#, title = escape(&format!("{} - {}", t.artist, t.title))));
-    }
-    out.push_str("</div>");
-    out
 }
 
 fn escape(s: &str) -> String {
@@ -468,23 +447,13 @@ fn card_meta(p: &SharedPlaylist, songs: &[glyph_protocol::Track], link: &str, l:
     }
     // Inside <script>: no raw markup characters at all.
     let ld = ld.to_string().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
-    let audio = if songs.is_empty() {
-        String::new()
-    } else {
-        let ext = audio_ext(&songs[0]);
-        format!(
-            r#"<meta property="og:audio" content="{link}/audio/0.{ext}"><meta property="og:audio:type" content="{mime}">"#,
-            link = escape(link),
-            mime = if ext == "mp3" { "audio/mpeg" } else { "audio/mp4" },
-        )
-    };
     format!(
         r##"<meta name="description" content="{desc}">
 <link rel="canonical" href="{link}">
 <meta name="theme-color" content="{color}">
 <meta property="og:site_name" content="Glyph"><meta property="og:type" content="{og_type}"><meta property="og:url" content="{link}"><meta property="og:locale" content="{locale}">
 <meta property="og:title" content="{title}"><meta property="og:description" content="{desc}">
-<meta property="og:image" content="{link}/cover"><meta property="og:image:alt" content="{alt}">{audio}
+<meta property="og:image" content="{link}/cover"><meta property="og:image:alt" content="{alt}">
 <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="{title}"><meta name="twitter:description" content="{desc}"><meta name="twitter:image" content="{link}/cover">
 <link rel="alternate" type="application/json+oembed" href="{origin}/oembed?format=json&amp;url={enc}" title="{title}">
 <script type="application/ld+json">{ld}</script>"##,
@@ -568,7 +537,7 @@ pub const PLAYER_JS: &str = include_str!("site/player.js");
 pub(crate) const GLOW_JS: &str = include_str!("site/glow.js");
 
 /// Pages that play audio: covers and audio come from provider hosts.
-const PLAYER_CSP: &str = "default-src 'none'; img-src 'self' data: https:; media-src 'self' https:; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; base-uri 'none'; form-action 'none'";
+const PLAYER_CSP: &str = "default-src 'none'; img-src 'self' data: https:; media-src 'self' https:; frame-src https://www.youtube.com; connect-src 'self'; script-src 'unsafe-inline' https://www.youtube.com; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; base-uri 'none'; form-action 'none'";
 
 const FONTS: &str = r#"<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;700&display=swap">"#;
 
@@ -805,8 +774,7 @@ pub fn page(found: Option<(&SharedPlaylist, &str)>, l: Lang) -> Response {
 <main class="list"><aside class="left">{art}<div class="info"><span class="kind mono">[{kind}]</span><h1 class="title">{title}</h1><div class="subrow">{by}<span class="meta mono">{meta}</span></div></div>
 <a class="pill" id="open-app" href="glyph://p/{share_id}">{open_app}</a>{actions}<div class="acts2"><button class="ib" id="cp" type="button" data-tip="{copy}" aria-label="{copy}" data-link="{base}">{link_ic}</button><a class="ib" href="/download" data-tip="{dl}" aria-label="{dl}">{dl_ic}</a></div></aside>
 <section class="songs-col">{rows}</section></main>
-{bar}{audio}{js}</body></html>"#,
-        audio = audio_tags(&songs, &base),
+{bar}{js}</body></html>"#,
         go = to_web_player(&escape(split_link(link).1)),
         share_id = escape(split_link(link).1),
         open_app = if l == Lang::De { "In Glyph öffnen" } else { "Open in Glyph" },

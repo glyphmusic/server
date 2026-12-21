@@ -114,7 +114,6 @@ const VARS={
   RATE_LIMIT_PER_MIN:{help:'anonymous requests per minute and IP (default 60)',check:v=>/^\d{1,6}$/.test(v)},
   YOUTUBE_DAILY_BUDGET_UNITS:{help:'YouTube Data API units per day (default 9000)',check:v=>/^\d{1,9}$/.test(v)},
   REQUIRE_ACCOUNT:{help:'true = only signed-in apps may use the API',check:v=>/^(true|false)$/.test(v)},
-  YOUTUBE_REQUIRE_ACCOUNT:{help:'true = YouTube audio and downloads only for signed-in accounts',check:v=>/^(true|false)$/.test(v)},
   ACCOUNT_MAX_MB:{help:'space per account in MB: synced data and pictures (1-10000, default 50)',check:v=>/^\d{1,5}$/.test(v) && Number(v)>=1 && Number(v)<=10000},
   MAX_ACCOUNTS:{help:'maximum total accounts allowed on this server (0 = no limit)',check:v=>/^\d{1,7}$/.test(v) && Number(v)<=1000000},
   MIN_APP_VERSION:{help:'oldest Glyph app version still accepted (e.g. 0.13.0)',check:v=>/^v?\d+(\.\d+){0,2}([+-][0-9A-Za-z.-]+)?$/.test(v) && v.length<=32},

@@ -274,7 +274,7 @@ pub async fn handle(
         return Response::error("companion disabled", 503);
     }
     // Edge hits would bypass the current R2 retention and companion switch.
-    if let Some(hit) = if companion_audio { None } else { cache.get(&cache_req, false).await? } {
+    if let Some(hit) = if companion_audio || is_download { None } else { cache.get(&cache_req, false).await? } {
         let headers = hit.headers().clone();
         headers.set("x-glyph-cache", "HIT")?;
         let hit = hit.with_headers(headers);
@@ -378,7 +378,7 @@ pub async fn handle(
                     let headers = Headers::new();
                     headers.set("content-type", &content_type)?;
                     headers.set("accept-ranges", "bytes")?;
-                    headers.set("cache-control", "public, max-age=3600")?;
+                    headers.set("cache-control", if companion_audio || is_download { "private, no-store" } else { "public, max-age=3600" })?;
                     headers.set("x-content-type-options", "nosniff")?;
                     headers.set("content-security-policy", "default-src 'none'; sandbox")?;
                     headers.set("referrer-policy", "no-referrer")?;
@@ -516,7 +516,7 @@ pub async fn handle(
     for name in ["etag", "last-modified"] {
         if let Some(value) = upstream.headers().get(name)? { headers.set(name, &value)?; }
     }
-    headers.set("cache-control", "public, max-age=3600")?;
+    headers.set("cache-control", if companion_audio || is_download { "private, no-store" } else { "public, max-age=3600" })?;
     headers.set("x-content-type-options", "nosniff")?;
     headers.set("content-security-policy", "default-src 'none'; sandbox")?;
     headers.set("referrer-policy", "no-referrer")?;

@@ -335,11 +335,11 @@ public website/share pages retain their existing behavior. Admin and companion
 endpoints keep their own authentication. The independent shared server access
 token still applies when configured. Health advertises `account_required: true`.
 
-To keep only YouTube for accounts (guests keep every other source), use
-`glyph remote limits --youtube-require-account true` or the Worker variable
-`YOUTUBE_REQUIRE_ACCOUNT="true"`. Guests then get HTTP 401 `account_required`
-on `/v1/audio/youtube/*` and `/v1/download/youtube/*`; health lists the
-capability `youtube_account_required`.
+Guests can stream full tracks from enabled providers. When those sources have no
+match, the player uses the official YouTube iframe. Server downloads from every
+provider and YouTube audio and video streams require a signed-in account. Requests
+without a valid session return HTTP 401 (account_required). Public playlist links
+never grant access to the owner's account-only media.
 
 ### Tests
 

@@ -533,13 +533,35 @@ impl Accounts {
         Ok(Authed { user, device })
     }
 
+    /// HTML media elements cannot set Authorization on range requests. Issue
+    /// a short-lived reference for this video and its matching audio only.
+    pub(crate) async fn player_ticket(&self, svc: &Services, req: &Request, id: &str) -> Result<String, ApiErr> {
+        let session = self.auth(svc, req).await?;
+        let ticket = self.token("gpv_");
+        let key = hash(&format!("{id}:{ticket}"));
+        let expires = session.device.access_exp.min(svc.rt.now_ms() + 10 * 60_000);
+        self.store.mcp_put("_player", &key, &session.device.access_hash, expires).await.map_err(store_err)?;
+        Ok(ticket)
+    }
+
     /// Only a live server-side session grants higher quotas or priority.
     pub(crate) async fn abuse_identity(&self, svc: &Services, req: &Request) -> Option<(String, Device)> {
         let mut headers = req.headers.iter().filter(|(key,_)| key.eq_ignore_ascii_case("authorization"));
-        let token = headers.next()?.1.strip_prefix("Bearer ")?.trim();
-        if headers.next().is_some() { return None; }
-        if token.len() > 128 { return None; }
-        let device = self.device_by_access_or_grace(&hash(token), svc.rt.now_ms()).await.ok()??;
+        let now = svc.rt.now_ms();
+        let access_hash = if let Some((_, header)) = headers.next() {
+            let token = header.strip_prefix("Bearer ")?.trim();
+            if headers.next().is_some() || token.len() > 128 { return None; }
+            hash(token)
+        } else {
+            if req.method != Method::Get || req.share_owner.is_some() { return None; }
+            let id = req.path.strip_prefix("/v1/video/youtube/")
+                .or_else(|| req.path.strip_prefix("/v1/audio/youtube/"))?;
+            let ticket = req.query.get("play")?;
+            if !crate::media::valid_video_id(id) || !ticket.starts_with("gpv_") || ticket.len() > 64 { return None; }
+            let key = hash(&format!("{id}:{ticket}"));
+            self.store.mcp_get("_player", &key, now).await.ok()??
+        };
+        let device = self.device_by_access_or_grace(&access_hash, now).await.ok()??;
         if device.access_exp <= svc.rt.now_ms() { return None; }
         let user = self.store.user(&device.user_id).await.ok()??;
         Some((user.id, device))

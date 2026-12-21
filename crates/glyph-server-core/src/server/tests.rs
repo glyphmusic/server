@@ -301,9 +301,8 @@ fn resolve_and_download_endpoints() {
         youtube_only: true, queue_check: false, track: tr.clone(), priority: vec![ProviderId::YouTube],
     }).unwrap()] {
         let response = block_on(server(&h).handle(Request::new(Method::Post, "/v1/download", vec![], body, None)));
-        assert_eq!(response.status, 200);
-        let value: serde_json::Value = serde_json::from_slice(response.bytes().unwrap()).unwrap();
-        assert_eq!((value["provider"].as_str(), value["url"].as_str()), (Some("youtube"), Some("/v1/download/youtube/abcdefghijk")));
+        assert_eq!(response.status, 401);
+        assert_eq!(json_of(&response)["code"], "account_required");
     }
 
     // Resolve proxy vs ?direct=1.
