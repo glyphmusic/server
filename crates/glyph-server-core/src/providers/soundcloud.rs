@@ -93,6 +93,7 @@ pub async fn search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundCloudArtist {
+    pub description: Option<String>,
     pub verified: bool,
     pub photo: Option<String>,
     pub banner: Option<String>,
@@ -107,6 +108,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<SoundCl
         username: String,
         #[serde(default)]
         full_name: Option<String>,
+        description: Option<String>,
         #[serde(default)]
         verified: Option<bool>,
         #[serde(default)]
@@ -168,7 +170,7 @@ pub async fn lookup_artist(svc: &Services, name: &str) -> PResult<Option<SoundCl
             .visuals
             .and_then(|v| v.visuals.into_iter().find_map(|i| i.visual_url))
             .filter(|b| b.starts_with("https://"));
-        SoundCloudArtist { verified: any_verified, photo, banner, followers: u.followers_count }
+        SoundCloudArtist { verified: any_verified, photo, banner, followers: u.followers_count, description: u.description }
     }))
 }
 

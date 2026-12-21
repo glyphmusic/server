@@ -58,8 +58,13 @@ pub async fn similar(svc: &Services, artist: &str, title: &str) -> PResult<Vec<T
         .collect())
 }
 
-/// Looks up an exact-name artist's listener count from Last.fm `artist.getInfo`.
-pub async fn artist_listeners(svc: &Services, name: &str) -> PResult<Option<u64>> {
+pub(crate) struct ArtistInfo {
+    pub listeners: Option<u64>,
+    pub bio: Option<String>,
+}
+
+/// Reuse the exact-name listener lookup for the Last.fm biography.
+pub(crate) async fn artist_info(svc: &Services, name: &str) -> PResult<Option<ArtistInfo>> {
     #[derive(Deserialize)]
     struct InfoResp {
         artist: Option<InfoArtist>,
@@ -69,6 +74,11 @@ pub async fn artist_listeners(svc: &Services, name: &str) -> PResult<Option<u64>
         #[serde(default)]
         name: String,
         stats: Option<InfoStats>,
+        bio: Option<InfoBio>,
+    }
+    #[derive(Deserialize)]
+    struct InfoBio {
+        summary: Option<String>,
     }
     #[derive(Deserialize)]
     struct InfoStats {
@@ -97,7 +107,13 @@ pub async fn artist_listeners(svc: &Services, name: &str) -> PResult<Option<u64>
     if crate::merge::plain_words(&a.name) != want {
         return Ok(None);
     }
-    Ok(a.stats.and_then(|s| s.listeners).filter(|&n| n > 0))
+    let listeners = a.stats.and_then(|s| s.listeners).filter(|&n| n > 0);
+    // The summary ends with an HTML "Read more" link, even when otherwise empty.
+    let bio = a.bio.and_then(|b| b.summary).and_then(|summary| {
+        let text = summary.split('<').next()?.trim();
+        (!text.is_empty()).then(|| text.replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&"))
+    });
+    Ok(Some(ArtistInfo { listeners, bio }))
 }
 
 #[cfg(test)]
@@ -124,8 +140,10 @@ mod tests {
         h2.http.on(
             "method=artist.getinfo",
             200,
-            r#"{"artist":{"name":"Indie Gem","stats":{"listeners":"14200","playcount":"98000"}}}"#,
+            r#"{"artist":{"name":"Indie Gem","stats":{"listeners":"14200","playcount":"98000"},"bio":{"summary":"Singer &amp; producer. <a href='https://last.fm/'>Read more</a>"}}}"#,
         );
-        assert_eq!(block_on(artist_listeners(&h2.svc, "Indie Gem")).unwrap(), Some(14_200));
+        let artist = block_on(artist_info(&h2.svc, "Indie Gem")).unwrap().unwrap();
+        assert_eq!(artist.listeners, Some(14_200));
+        assert_eq!(artist.bio.as_deref(), Some("Singer & producer."));
     }
 }
