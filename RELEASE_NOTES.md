@@ -1,3 +1,11 @@
+# Glyph server 0.19.1 - 2026-12-22
+
+- Song, artist and playlist radios stay with the music they started from. Artists you like in general only show up when they are related to that music, so a pop radio no longer gets phonk in between.
+- Genres are more precise, so mixes, recommendations and radios fit better. Phonk is recognized from song titles, known artists use Glyph's own genre list instead of rough store genres, and related artists help with the rest.
+- When Last.fm does not answer, the server asks again after a few days instead of keeping rough genres for a month. Rough genres saved earlier are looked up again.
+- Sharing only a broad genre like Pop or Electronic counts less than sharing a specific one.
+- `glyph keys test lastfm` says why Last.fm refused a request.
+
 # Glyph server 0.19.0 - 2026-12-22
 
 - The CLI is easier to read. Output uses a few colors (green works, yellow needs a look, red failed), aligned rows and a waiting line for slow requests. Pipes and files stay plain, and `--no-color` or `NO_COLOR` turns colors off.

@@ -1,4 +1,4 @@
-## Unreleased
+## 0.19.1 - 2026-12-22
 
 - Song, artist and playlist radios stay with the music they started from. Artists you like in general only show up when they are related to that music, so a pop radio no longer gets phonk in between.
 - Genres are more precise, so mixes, recommendations and radios fit better. Phonk is recognized from song titles, known artists use Glyph's own genre list instead of rough store genres, and related artists help with the rest.
