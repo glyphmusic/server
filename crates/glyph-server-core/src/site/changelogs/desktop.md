@@ -1,7 +1,3 @@
-## Unreleased
-
-- Songs no longer get louder or quieter in the middle when the equalizer or bass boost is on and volume normalization is off.
-
 ## 0.21.0 - 2026-12-22
 
 - Windows can reload the affected window if its renderer crashes during playback. Glyph also lets WebView2 manage its JavaScript heap while keeping the desktop RAM budget ([#113](https://github.com/glyphmusic/apps/issues/113)).
