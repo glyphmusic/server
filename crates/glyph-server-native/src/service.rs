@@ -3,6 +3,8 @@
 //! the platform branches use runtime `cfg!` so the code is type-checked on
 //! every OS.
 
+use crate::ui;
+use anstream::println;
 use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -156,6 +158,10 @@ fn uid() -> String {
     run("id", &["-u"]).map(|s| s.trim().to_string()).unwrap_or_else(|_| "501".into())
 }
 
+fn not_installed(command: &str) {
+    println!("{} {}", ui::warn("Not installed."), ui::hint(&format!("Install it with `{command}`")));
+}
+
 pub fn handle(cmd: ServiceCmd, config: &Path) -> Result<(), String> {
     match cmd {
         ServiceCmd::Install(a) => install(config, &a),
@@ -183,10 +189,10 @@ fn install(config: &Path, a: &ServiceArgs) -> Result<(), String> {
         std::fs::write(&path, systemd_unit(&s)).map_err(|e| permission_hint(&e, &format!("write {}", path.display())))?;
         systemctl(s.user_mode, &["daemon-reload"])?;
         systemctl(s.user_mode, &["enable", "--now", NAME])?;
-        println!("Installed {} and started it.", path.display());
-        println!("Check it with: glyph service status{}", if s.user_mode { " --user" } else { "" });
+        println!("{} {}", ui::good("Service installed and started."), ui::muted(format!("({})", path.display())));
+        println!("{}", ui::hint(&format!("Check it with `glyph service status{}`", if s.user_mode { " --user" } else { "" })));
         if s.user_mode {
-            println!("To keep it running when you are logged out: sudo loginctl enable-linger $USER");
+            println!("{}", ui::hint("To keep it running when you are logged out: `sudo loginctl enable-linger $USER`"));
         }
         Ok(())
     } else if cfg!(target_os = "macos") {
@@ -198,7 +204,7 @@ fn install(config: &Path, a: &ServiceArgs) -> Result<(), String> {
         let domain = if s.user_mode { format!("gui/{}", uid()) } else { "system".to_string() };
         let _ = run("launchctl", &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")]);
         run("launchctl", &["bootstrap", &domain, &path.display().to_string()])?;
-        println!("Installed {} and started it.", path.display());
+        println!("{} {}", ui::good("Service installed and started."), ui::muted(format!("({})", path.display())));
         Ok(())
     } else if cfg!(windows) {
         #[cfg(windows)]
@@ -225,7 +231,7 @@ fn uninstall(a: &ServiceArgs) -> Result<(), String> {
             Err(e) => return Err(permission_hint(&e, &format!("remove {}", path.display()))),
         }
         let _ = systemctl(user_mode, &["daemon-reload"]);
-        println!("Service removed. Your config file and data were not touched.");
+        println!("{} {}", ui::good("Service removed."), ui::muted("Your config file and data were not touched."));
         Ok(())
     } else if cfg!(target_os = "macos") {
         let path = plist_path(user_mode)?;
@@ -238,7 +244,7 @@ fn uninstall(a: &ServiceArgs) -> Result<(), String> {
             }
             Err(e) => return Err(permission_hint(&e, &format!("remove {}", path.display()))),
         }
-        println!("Service removed. Your config file and data were not touched.");
+        println!("{} {}", ui::good("Service removed."), ui::muted("Your config file and data were not touched."));
         Ok(())
     } else if cfg!(windows) {
         #[cfg(windows)]
@@ -257,26 +263,34 @@ fn status(a: &ServiceArgs) -> Result<(), String> {
     if cfg!(target_os = "linux") {
         let path = unit_path(user_mode)?;
         if !path.exists() {
-            println!("Not installed (no {}). Install it with: glyph service install{}", path.display(), if user_mode { " --user" } else { "" });
+            not_installed(&format!("glyph service install{}", if user_mode { " --user" } else { "" }));
             return Ok(());
         }
         let active = systemctl(user_mode, &["is-active", NAME]).unwrap_or_else(|e| e).trim().to_string();
         let enabled = systemctl(user_mode, &["is-enabled", NAME]).unwrap_or_else(|e| e).trim().to_string();
-        println!("Installed: yes ({})\nRunning:   {active}\nAt boot:   {enabled}", path.display());
+        ui::fields([
+            ("Installed", format!("{} {}", ui::good("yes"), ui::muted(format!("({})", path.display())))),
+            ("Running", if active == "active" { ui::good(active) } else { ui::warn(active) }),
+            ("At boot", if enabled == "enabled" { ui::good(enabled) } else { ui::warn(enabled) }),
+        ]);
         Ok(())
     } else if cfg!(target_os = "macos") {
         let path = plist_path(user_mode)?;
         if !path.exists() {
-            println!("Not installed (no {}). Install it with: glyph service install", path.display());
+            not_installed("glyph service install");
             return Ok(());
         }
         let domain = if user_mode { format!("gui/{}", uid()) } else { "system".to_string() };
         match run("launchctl", &["print", &format!("{domain}/{LAUNCHD_LABEL}")]) {
             Ok(t) => {
                 let state = t.lines().find(|l| l.trim_start().starts_with("state =")).unwrap_or("state = unknown").trim().to_string();
-                println!("Installed: yes ({})\nRunning:   {state}", path.display());
+                let state = state.trim_start_matches("state = ");
+                ui::fields([
+                    ("Installed", format!("{} {}", ui::good("yes"), ui::muted(format!("({})", path.display())))),
+                    ("Running", if state == "running" { ui::good(state) } else { ui::warn(state) }),
+                ]);
             }
-            Err(_) => println!("Installed: yes ({}), but not loaded. Reinstall with: glyph service install", path.display()),
+            Err(_) => println!("{} {}", ui::warn("Installed, but not loaded."), ui::hint("Install it again with `glyph service install`")),
         }
         Ok(())
     } else if cfg!(windows) {
@@ -294,6 +308,7 @@ fn status(a: &ServiceArgs) -> Result<(), String> {
 #[cfg(windows)]
 pub mod win {
     use super::*;
+    use anstream::println;
     use std::ffi::OsString;
     use std::time::Duration;
     use windows_service::service::{
@@ -340,7 +355,7 @@ pub mod win {
             })?;
         let _ = svc.set_description("Glyph metadata server (https://github.com/glyphmusic/server)");
         svc.start::<OsString>(&[]).map_err(|e| format!("installed, but could not start: {e}"))?;
-        println!("Windows service \"{WINDOWS_SERVICE}\" installed and started (starts automatically at boot).");
+        println!("{} {}", ui::good("Service installed and started."), ui::muted(format!("(\"{WINDOWS_SERVICE}\", starts at boot)")));
         Ok(())
     }
 
@@ -356,17 +371,22 @@ pub mod win {
             }
         }
         svc.delete().map_err(|e| denied(&e))?;
-        println!("Service removed. Your config file and data were not touched.");
+        println!("{} {}", ui::good("Service removed."), ui::muted("Your config file and data were not touched."));
         Ok(())
     }
 
     pub fn status() -> Result<(), String> {
         let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| denied(&e))?;
         match mgr.open_service(WINDOWS_SERVICE, ServiceAccess::QUERY_STATUS) {
-            Err(_) => println!("Not installed. Install it with (as administrator): glyph service install"),
+            Err(_) => not_installed("glyph service install` (as administrator)`"),
             Ok(svc) => {
                 let st = svc.query_status().map_err(|e| e.to_string())?;
-                println!("Installed: yes\nRunning:   {:?}", st.current_state);
+                let running = st.current_state == ServiceState::Running;
+                let state = format!("{:?}", st.current_state).to_lowercase();
+                ui::fields([
+                    ("Installed", ui::good("yes")),
+                    ("Running", if running { ui::good("yes") } else { ui::warn(state) }),
+                ]);
             }
         }
         Ok(())

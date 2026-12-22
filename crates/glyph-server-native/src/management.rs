@@ -1,4 +1,5 @@
-use crate::{diagnostics, remote, settings::Settings, update};
+use crate::{diagnostics, remote, settings::Settings, ui, update};
+use anstream::println;
 use crate::{
     exit::{self, CliError},
     remote::{emit, Opts},
@@ -47,7 +48,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn print_version(o: Opts) {
     emit(o, &serde_json::json!({"cli":VERSION, "target":update::TARGET}), || {
-        println!("Glyph CLI {VERSION} ({})", update::TARGET);
+        println!("{} {}", ui::title(format!("Glyph CLI {VERSION}")), ui::muted(format!("({})", update::TARGET)));
     });
 }
 
@@ -124,6 +125,7 @@ pub async fn inspect(
     let server = matches!(component, Component::Server | Component::All) && base.is_some();
     let rdlp_only = component == Component::Rdlp;
     let tools = matches!(component, Component::Companion | Component::Rdlp | Component::All);
+    let busy = ui::busy("Checking");
     // CLI and server share a release. Only the companion branch needs a login.
     let (release, health, tools) = tokio::join!(
         async {
@@ -148,6 +150,7 @@ pub async fn inspect(
             }
         },
     );
+    drop(busy);
     let health = health
         .transpose()
         .map_err(|msg| CliError::new(exit::UNREACHABLE, msg))?;
@@ -203,34 +206,30 @@ pub async fn inspect(
             print_version(o);
         }
         if let Some(info) = cli_update {
-            println!("{}", info.message);
+            println!("  {}", update_text(info.update_available, &info.message));
         }
         if let (Some(base), Some(h)) = (&base, health) {
-            println!(
-                "Server {} at {base} (protocol {}, accounts required: {})",
-                h.server_version, h.protocol_version, h.account_required
-            );
+            println!("{} {}", ui::title(format!("Server {}", h.server_version)), ui::muted(format!("({base})")));
+            ui::fields([
+                ("Protocol", h.protocol_version.to_string()),
+                ("Accounts required", ui::yes_no(h.account_required)),
+            ]);
         }
         if let Some(info) = server_update {
-            println!("{}", info.message);
+            println!("  {}", update_text(info.update_available, &info.message));
         }
         if let Some(t) = tools {
-            if base.is_none() {
-                println!("Local companion/tools (use --server <url> for a remote companion)");
-            }
-            if let Some(info) = t.companion_update {
-                println!("Companion update: {}", info.message);
-            }
-            if let Some(info) = t.r_dlp_update {
-                println!("r-dlp update: {}", info.message);
-            }
+            let place = if base.is_none() { "(on this machine, use --server <url> for a remote one)" } else { "(remote)" };
+            println!("{} {}", ui::title(if rdlp_only { "Tools" } else { "Companion" }), ui::muted(place));
             if rdlp_only {
-                println!(
-                    "r-dlp: {}",
-                    t.status.r_dlp.version.as_deref().unwrap_or("not installed")
-                );
+                ui::fields([("r-dlp", t.status.r_dlp.version.clone().unwrap_or_else(|| ui::warn("not installed")))]);
             } else {
                 diagnostics::print(&t.status);
+            }
+            for (name, info) in [("Companion", t.companion_update), ("r-dlp", t.r_dlp_update)] {
+                if let Some(info) = info {
+                    println!("  {} {}", ui::muted(format!("{name} update:")), info.message);
+                }
             }
         }
         if let Some(msg) = problem {
@@ -238,6 +237,11 @@ pub async fn inspect(
         }
     }
     Ok(())
+}
+
+/// Yellow while an update waits, quiet when everything is current.
+fn update_text(available: bool, message: &str) -> String {
+    if available { ui::warn(message) } else { ui::muted(message) }
 }
 
 pub async fn upgrade(
@@ -250,15 +254,19 @@ pub async fn upgrade(
 ) -> Result<(), CliError> {
     match component {
         Component::Cli if check => {
+            let busy = ui::busy("Looking for an update");
             let info = update::check_info(&s.update_repo).await?;
+            drop(busy);
             emit(o, &info, || {
-                println!("{}", info.message);
-                if info.update_available { println!("Run `glyph update` to install it."); }
+                println!("{}", update_text(info.update_available, &info.message));
+                if info.update_available { println!("{}", ui::hint("Run `glyph update` to install it.")); }
             });
         }
         Component::Cli => {
+            let busy = ui::busy("Updating");
             let result = update::apply(&s.update_repo).await?;
-            emit(o, &result, || println!("{}", result.message));
+            drop(busy);
+            emit(o, &result, || println!("{}", ui::good(&result.message)));
         }
         Component::Server => {
             let client = remote::Client::connect(server).await?;
@@ -269,14 +277,14 @@ pub async fn upgrade(
                 } else {
                     client.post("update/check", &serde_json::json!({})).await?
                 };
-                emit(o, &info, || println!("{}", info.message));
+                emit(o, &info, || println!("{}", update_text(info.update_available, &info.message)));
             } else if status.platform == "worker" {
                 return Err("Cloudflare Worker: use `glyph update server --worker-config /path/to/wrangler.json` (requires Cloudflare login)".into());
             } else {
                 let result: UpdateApplyResponse = client.post("update/apply", &serde_json::json!({})).await?;
                 emit(o, &result, || {
-                    println!("{}", result.message);
-                    if result.restart_required { println!("Restart required. Verify the running version with `glyph version server` afterwards."); }
+                    println!("{}", ui::good(&result.message));
+                    if result.restart_required { println!("{}", ui::hint("Restart it, then check with `glyph version server`.")); }
                 });
             }
         }
@@ -290,11 +298,12 @@ pub async fn upgrade(
                     &format!("companion/{target}/{action}"), &serde_json::json!({})).await?
             } else {
                 if rdlp { select_local_rdlp(s); }
+                let _busy = ui::busy(if check { "Looking for an update" } else { "Updating" });
                 diagnostics::maintenance(&s.update_repo, rdlp, !check).await?
             };
             emit(o, &result, || {
                 println!("{}", result.message);
-                if result.restart_required { println!("Restart the companion, then verify with `glyph check companion`."); }
+                if result.restart_required { println!("{}", ui::hint("Restart the companion, then check with `glyph check companion`.")); }
             });
         }
         Component::All => return Err(CliError::new(exit::USAGE, "choose one update target (cli, server, companion or r-dlp). Use `glyph check all` to inspect all components.")),

@@ -260,26 +260,59 @@ pub async fn resolve_guest(svc: &Services, mut req: ResolveRequest, direct: bool
     if req.priority.is_empty() { priority.push(ProviderId::Archive); }
     let youtube = req.youtube_only || priority.contains(&ProviderId::YouTube);
     priority.retain(|p| *p != ProviderId::YouTube);
-    if !priority.is_empty() {
+    let queue_check = req.queue_check;
+    let full = (!priority.is_empty()).then(|| {
         let mut full = req.clone();
         full.youtube_only = false;
         full.priority = priority;
         // Don't exhaust the queue retry budget before trying the iframe.
         if youtube { full.queue_check = false; }
-        let mut response = resolve_inner(svc, full.into(), false).await;
-        let full_match = response.source.as_ref().is_some_and(|s|
-            s.provider() != ProviderId::YouTube && !matches!(s, PlaybackSource::Preview { .. }));
-        if !youtube || full_match {
-            guest_source(&mut response, svc.config.proxy_audio && !direct);
-            return response;
-        }
-    }
+        full
+    });
     req.youtube_only = true;
     req.priority = vec![ProviderId::YouTube];
-    let mut response = resolve_inner(svc, req.into(), false).await;
-    guest_source(&mut response, false);
+    let is_full = |r: &ResolveResponse| r.source.as_ref().is_some_and(|s|
+        s.provider() != ProviderId::YouTube && !matches!(s, PlaybackSource::Preview { .. }));
+    let mut response = match full {
+        None => resolve_inner(svc, req.into(), false, false).await,
+        Some(full) if !youtube => resolve_inner(svc, full.into(), false, false).await,
+        // Nobody waits for a queue check: one lookup after the other.
+        Some(full) if queue_check => {
+            let found = resolve_inner(svc, full.into(), false, true).await;
+            if is_full(&found) { found } else { resolve_inner(svc, req.into(), false, false).await }
+        }
+        Some(full) => {
+            let again = full.clone();
+            let other = std::pin::pin!(resolve_inner(svc, full.into(), false, true));
+            let video = std::pin::pin!(resolve_inner(svc, req.into(), false, false));
+            match futures::future::select(other, video).await {
+                futures::future::Either::Left((found, video)) => if is_full(&found) { found } else { video.await },
+                futures::future::Either::Right((video, other)) if video.source.is_none() => {
+                    let found = other.await;
+                    if is_full(&found) { found } else { video }
+                }
+                // The video is ready: the other sources get a moment more.
+                futures::future::Either::Right((video, other)) => match with_timeout(&*svc.rt, GUEST_GRACE_MS, other).await {
+                    Some(found) if is_full(&found) => found,
+                    Some(_) => video,
+                    None => {
+                        // Finished after the answer went out, so the next play
+                        // finds the full source, or that there is none, stored.
+                        let owned = svc.clone();
+                        svc.rt.defer(Box::pin(async move { resolve_inner(&owned, again.into(), false, true).await; })).await;
+                        video
+                    }
+                },
+            }
+        }
+    };
+    let proxy = is_full(&response) || !youtube;
+    guest_source(&mut response, proxy && svc.config.proxy_audio && !direct);
     response
 }
+
+/// How long the other sources may take once a guest's YouTube video is found.
+const GUEST_GRACE_MS: u64 = 700;
 
 fn guest_source(response: &mut ResolveResponse, proxy: bool) {
     if response.source.as_ref().is_some_and(|s| s.provider() == ProviderId::YouTube) {
@@ -299,10 +332,12 @@ fn guest_source(response: &mut ResolveResponse, proxy: bool) {
 }
 
 pub async fn resolve(svc: &Services, req: impl Into<Claimed<ResolveRequest>>) -> ResolveResponse {
-    resolve_inner(svc, req.into(), true).await
+    resolve_inner(svc, req.into(), true, false).await
 }
 
-async fn resolve_inner(svc: &Services, claim: Claimed<ResolveRequest>, prefetch_audio: bool) -> ResolveResponse {
+/// `accept_miss`: a stored miss or preview is an answer too (guests, who have
+/// YouTube beside it) instead of a reason to search again.
+async fn resolve_inner(svc: &Services, claim: Claimed<ResolveRequest>, prefetch_audio: bool, accept_miss: bool) -> ResolveResponse {
     let req = claim.get();
     let want = &req.track;
     let prio = if req.youtube_only { vec![ProviderId::YouTube] } else { effective_priority(&req.priority) };
@@ -337,15 +372,16 @@ async fn resolve_inner(svc: &Services, claim: Claimed<ResolveRequest>, prefetch_
     // Only full sources are final mappings. A preview or an old miss must
     // retry the higher-priority providers, including on the companion.
     if let Some(mut hit) = cached_hit {
-        if hit.source.as_ref().is_some_and(|source| !matches!(source, PlaybackSource::Preview { .. })) {
+        if accept_miss || hit.source.as_ref().is_some_and(|source| !matches!(source, PlaybackSource::Preview { .. })) {
             hit.unavailable = false;
             personalize(&mut hit, want);
             return hit;
         }
     }
 
-    // Fast path: youtube_only with an already-known valid YouTube video ID needs zero companion/network calls.
-    if req.youtube_only && svc.config.provider_enabled(ProviderId::YouTube) {
+    // Fast path: YouTube comes first and the video ID is already known, so
+    // nothing has to be searched and the companion is not needed.
+    if prio.first() == Some(&ProviderId::YouTube) && svc.config.provider_enabled(ProviderId::YouTube) {
         if let Some(id) = want.claimed_id(ProviderId::YouTube).filter(|id| crate::media::valid_video_id(id)) {
             if let Ok(pb) = providers::playback_for(svc, ProviderId::YouTube, id).await {
                 let mut m = want.clone();
@@ -429,7 +465,10 @@ async fn resolve_inner(svc: &Services, claim: Claimed<ResolveRequest>, prefetch_
         matched: None, source: None, confidence: 0.0, youtube_hint: None, unavailable: false,
     });
     if let Some(shared) = shared_view(&resp, want) {
-        trust::put_shared(&*svc.cache, &key, &shared, ttl(shared.get())).await;
+        let cache = svc.cache.clone();
+        svc.rt.defer(Box::pin(async move {
+            trust::put_shared(&*cache, &key, &shared, ttl(shared.get())).await;
+        })).await;
     }
     resp
 }

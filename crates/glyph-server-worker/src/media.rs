@@ -242,6 +242,8 @@ pub async fn handle(
     } else {
         upstream = None;
     }
+    // The original as one R2 object, looked up beside the chunked copy.
+    let mut stored: Option<Option<worker::Object>> = None;
     let variant = if let Some(id) = core.path.strip_prefix("/v1/audio/youtube/").or_else(|| core.path.strip_prefix("/v1/download/youtube/")) {
         if !media::valid_video_id(id) { return Response::error("invalid video id",400); }
         if !svc.config.companion_enabled { return Response::error("companion disabled",503); }
@@ -249,7 +251,19 @@ pub async fn handle(
             Some(raw) => {
                 let Some(quality)=media::AudioVariant::parse(raw) else { return Response::error("invalid audio quality",400); };
                 if let (Ok(db),Ok(bucket))=(env.d1("GLYPH_DB"),env.bucket("GLYPH_CACHE").or_else(|_| env.bucket("GLYPH_COVERS"))) {
-                    match super::variants::cached(ctx,db,bucket,id,quality,range.as_deref(),req.method()==worker::Method::Head,svc.config.audio_cache_days).await {
+                    let original=(quality==media::AudioVariant::High && range.is_some())
+                        .then(|| env.bucket("GLYPH_CACHE").or_else(|_| env.bucket("GLYPH_COVERS")).ok()).flatten();
+                    let chunks=super::variants::cached(ctx,db,bucket,id,quality,range.as_deref(),req.method()==worker::Method::Head,svc.config.audio_cache_days);
+                    let chunks=match original {
+                        Some(original) => {
+                            let key=format!("audio/youtube/{id}");
+                            let (chunks,found)=futures::join!(chunks, async { original.head(&key).await });
+                            stored=found.ok();
+                            chunks
+                        }
+                        None => chunks.await,
+                    };
+                    match chunks {
                         Ok(Some(hit)) => return Ok(hit),
                         Ok(None) => {},
                         Err(_) => worker::console_error!("audio chunk cache lookup failed; using companion"),
@@ -366,7 +380,11 @@ pub async fn handle(
         let is_head = req.method() == worker::Method::Head;
         // Fast path for Range / HEAD requests: fetch metadata via `head` and read only the requested byte slice from R2.
         if is_head || range.is_some() {
-            if let Ok(Some(meta)) = bucket.head(k).await {
+            let found = match stored.take() {
+                Some(found) => found,
+                None => bucket.head(k).await.ok().flatten(),
+            };
+            if let Some(meta) = found {
                 let age_ms = worker::Date::now().as_millis().saturating_sub(meta.uploaded().as_millis());
                 if age_ms <= max_age_ms {
                     if let Ok(db) = env.d1("GLYPH_DB") {
@@ -429,6 +447,7 @@ pub async fn handle(
             }
         }
     }
+    let companion_url = url.clone();
     let upstream = if let Some(hit) = cached_upstream.take() {
         hit
     } else if companion {
@@ -467,6 +486,18 @@ pub async fn handle(
         }
         headers.set("accept-ranges", "bytes")?;
         headers.set("cache-control", "no-store")?;
+        // The app only asks for ranges, so its songs would never reach R2.
+        let listening = range.as_deref().and_then(range_start).is_some_and(|at| KEEP_FROM.contains(&at));
+        if let (true, false, Some(bucket), Some(key), Ok(db)) = (listening, is_download, audio_bucket, r2_key, env.d1("GLYPH_DB")) {
+            if let Some(creds) = super::CompanionCreds::from_env(env, glyph_server_core::companion_auth::Role::Service) {
+                let (days, cap) = (svc.config.audio_cache_days, u64::from(svc.config.audio_cache_max_gb) * 1_000_000_000);
+                ctx.wait_until(async move {
+                    if keep_song(&creds, companion_url, &db, &bucket, &key, days, cap).await.is_err() {
+                        worker::console_error!("keeping a played song failed; it streams from the companion again");
+                    }
+                });
+            }
+        }
         return Ok(upstream.with_status(206).with_headers(headers));
     }
     if upstream.status_code() != 200 {
@@ -592,6 +623,54 @@ pub async fn handle(
     }
     full.headers_mut().set("x-glyph-cache", if from_r2 { "R2" } else { "MISS" })?;
     range_response(full, range, length)
+}
+
+/// A range that starts here means somebody listens: songs loaded ahead of
+/// time stop after 512 KiB, and one play passes this block only once.
+const KEEP_FROM: std::ops::Range<u64> = 1_310_720..2_359_296;
+
+fn range_start(range: &str) -> Option<u64> {
+    range.strip_prefix("bytes=")?.split_once('-')?.0.parse().ok()
+}
+
+/// Fetches the whole song once and keeps it in R2, so the next play needs
+/// neither the companion nor YouTube. Runs after the answer went out.
+async fn keep_song(
+    creds: &super::CompanionCreds,
+    url: worker::Url,
+    db: &worker::D1Database,
+    bucket: &worker::Bucket,
+    key: &str,
+    days: u32,
+    cap: u64,
+) -> Result<()> {
+    // One download per song and location, also after a failed one.
+    let cache = worker::Cache::default();
+    let lease = format!("https://glyph-cache.invalid/keep/{key}");
+    if cache.get(lease.as_str(), false).await?.is_some() {
+        return Ok(());
+    }
+    let headers = Headers::new();
+    headers.set("cache-control", "public, max-age=600")?;
+    cache.put(lease.as_str(), Response::ok("1")?.with_headers(headers)).await?;
+
+    let mut init = RequestInit::new();
+    init.with_headers(creds.headers("GET", url.as_str(), b"")?)
+        .with_redirect(RequestRedirect::Manual);
+    let mut full = Fetch::Request(worker::Request::new_with_init(url.as_str(), &init)?).send().await?;
+    let content_type = full.headers().get("content-type")?.unwrap_or_default();
+    let length = full.headers().get("content-length")?.and_then(|s| s.parse::<u64>().ok());
+    if full.status_code() != 200
+        || !(content_type.starts_with("audio/") || content_type.starts_with("video/"))
+        || !length.is_some_and(|n| n > 0 && n <= MAX_CACHE_BYTES)
+    {
+        return Ok(());
+    }
+    let bytes = full.bytes().await?;
+    if Some(bytes.len() as u64) == length {
+        super::audio_cache::store(db, bucket, key, bytes, content_type, days, cap).await?;
+    }
+    Ok(())
 }
 
 fn range_response(mut full: Response, range: Option<String>, length: Option<u64>) -> Result<Response> {

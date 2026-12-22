@@ -8,6 +8,7 @@ mod config_cmd;
 mod doctor;
 mod diagnostics;
 mod exit;
+mod help;
 mod management;
 mod host;
 mod logbuf;
@@ -18,8 +19,10 @@ mod serve;
 mod service;
 mod settings;
 mod setup;
+mod ui;
 mod update;
 
+use anstream::{eprintln, println};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,67 +33,103 @@ macro_rules! docs_url { () => { "https://docs.glyph.my/self-hosting/cli" } }
 const DOCS: &str = concat!("Docs: ", docs_url!(), "\nMarkdown (for AI agents): ", docs_url!(), ".md");
 
 const EXAMPLES: &str = concat!("\
-Getting started:
-  glyph commands accounts         search commands and options (also accepts --json)
-  glyph status --quick            check the selected server without loading usage stats
-  glyph doctor --offline          check this machine without contacting external services
-  glyph version all               CLI/server/companion versions
-  glyph check companion           probe companion, r-dlp, yt-dlp and FFmpeg
-  glyph update                    update the CLI
+Your own server:
+  glyph setup                                  answer a few questions
+  glyph serve                                  run it
+  glyph service install                        start it at boot
+  glyph config set rate_limit_per_min 120      change an option
+  glyph doctor --offline                       check this machine only
 
-Own server (server.toml on this machine):
-  glyph setup                     answer a few questions, writes server.toml
-  glyph                           run the server
-  glyph config list               every option, its value and where it comes from
-  glyph config set rate_limit_per_min 120
-  glyph service install           start it automatically at boot
-
-Cloudflare (npm package):
-  glyph setup cloudflare          own Cloudflare deployment
-  glyph deploy                    deploy again
-  glyph cloudflare list|set|unset|secret|domain
-
-A running server, here or anywhere (log in once with the admin password):
+A running server (log in once with the admin password):
   glyph login https://glyph.example.com
+  glyph status --quick                         without usage numbers
   glyph config set rate_limit_per_min 120 --server https://glyph.example.com
-  glyph companion off --server https://glyph.example.com   server stops using YouTube
-  glyph stats
-  glyph accounts list -q alex --all       find every matching account
-  glyph remote accounts max-accounts 100   cap total accounts on this server (0 = no limit)
-  glyph remote accounts storage-limit 50   storage per account in MB
-  glyph remote ban account somehandle      account, its addresses and hardware
-  glyph remote ban ip 203.0.113.0/24
-  glyph remote unban somehandle
-  glyph remote accounts revoke somehandle  sign out its devices
+  glyph companion off --server https://glyph.example.com
+  glyph accounts list -q alex --all
+  glyph accounts revoke somehandle             sign out its devices
   glyph accounts delete somehandle --dry-run   preview permanent deletion
+  glyph ban account somehandle                 account, addresses, hardware
+  glyph ban ip 203.0.113.0/24
+  glyph unban somehandle
   glyph logs -f
 
-The companion machine itself:
-  glyph companion off             answer every Worker request with 403
+Cloudflare (npm package):
+  glyph setup cloudflare                       your own deployment
+  glyph deploy                                 deploy again
+  glyph cloudflare list|set|unset|secret|domain
 
-For scripts and AI agents: --json (machine-readable), --dry-run (change
-nothing), --yes (no questions); exit codes are listed in the docs.
+Versions:
+  glyph update                                 update the CLI
+  glyph check companion                        companion, r-dlp, yt-dlp, FFmpeg
+
+Scripts and AI agents: --json (machine-readable), --dry-run (change nothing),
+--yes (no questions). Exit codes are listed in the docs.
 
 Docs: ", docs_url!(), "
 Markdown (for AI agents): ", docs_url!(), ".md
 All docs for AI agents: https://docs.glyph.my/llms.txt");
 
-/// Puts [`DOCS`] under the help of every subcommand that has no text of its own.
-fn with_docs(mut cmd: clap::Command) -> clap::Command {
+/// Puts `docs` under the help of every subcommand that has no text of its own.
+/// Longer descriptions move down there too: clap would otherwise switch that
+/// command to its long layout with an empty line after every option.
+fn with_docs(mut cmd: clap::Command, docs: &str) -> clap::Command {
     if cmd.get_after_help().is_none() {
-        cmd = cmd.after_help(DOCS);
+        let about = cmd.get_about().map(ToString::to_string).unwrap_or_default();
+        let details = cmd.get_long_about().map(ToString::to_string).unwrap_or_default();
+        let details = details.strip_prefix(&about).unwrap_or(&details).trim();
+        let text = if details.is_empty() { docs.to_owned() } else { format!("{details}\n\n{docs}") };
+        cmd = cmd.long_about(None::<&str>).after_help(text);
     }
-    cmd.mut_subcommands(with_docs)
+    cmd.mut_subcommands(|c| with_docs(c, docs))
+}
+
+/// The colors of [`ui`] for the help and the errors clap writes.
+fn styles() -> clap::builder::Styles {
+    use clap::builder::styling::{AnsiColor, Style, Styles};
+    Styles::styled()
+        .header(Style::new().bold())
+        .usage(Style::new().bold())
+        .literal(AnsiColor::BrightMagenta.on_default())
+        .placeholder(AnsiColor::BrightBlack.on_default())
+        .error(AnsiColor::Red.on_default().bold())
+        .valid(AnsiColor::BrightMagenta.on_default())
+        .invalid(AnsiColor::Yellow.on_default())
+}
+
+/// Section names of the examples in bold.
+fn styled_examples() -> String {
+    EXAMPLES.lines().map(|l| {
+        let heading = l.ends_with(':') && !l.starts_with(' ');
+        if heading { ui::title(l.trim_end_matches(':')) } else if l.starts_with(' ') { l.to_owned() } else { ui::muted(l) }
+    }).collect::<Vec<_>>().join("\n")
 }
 
 fn parse_cli() -> Cli {
     let mut args: Vec<_> = std::env::args_os().collect();
     let json = args.iter().any(|arg| arg == "--json");
-    // Clap treats everything after its built-in help command as a subcommand name.
-    if json && args.get(1).is_some_and(|arg| arg == "help") {
-        args.retain(|arg| arg != "--json");
+    let no_color = args.iter().any(|arg| arg == "--no-color");
+    if no_color {
+        anstream::ColorChoice::Never.write_global();
     }
-    let matches = with_docs(Cli::command()).try_get_matches_from(args).unwrap_or_else(|e| {
+    // Clap treats everything after its built-in help command as a subcommand name.
+    if args.get(1).is_some_and(|arg| arg == "help") {
+        args.retain(|arg| arg != "--json" && arg != "--no-color");
+        if args.len() == 3 && args[2] == "all" {
+            let text = help::build(&Cli::command(), true, &styled_examples());
+            if json {
+                println!("{}", serde_json::json!({"help": anstream::adapter::strip_str(&text).to_string()}));
+            } else {
+                println!("{text}");
+            }
+            std::process::exit(0);
+        }
+    }
+    let mut cmd = with_docs(Cli::command(), &ui::muted(DOCS)).styles(styles());
+    cmd = cmd.override_help(help::build(&Cli::command(), false, ""));
+    if no_color {
+        cmd = cmd.color(clap::ColorChoice::Never);
+    }
+    let matches = cmd.try_get_matches_from(args).unwrap_or_else(|e| {
         if json {
             if e.use_stderr() {
                 exit::fail(exit::CliError::new(exit::USAGE, e.to_string().trim()), true);
@@ -107,137 +146,222 @@ fn parse_cli() -> Cli {
     Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
 }
 
+/// `glyph` typed on a terminal where nothing is set up shows the start page
+/// instead of starting a server. Services, Docker, the `glyph-server` download
+/// and any explicit address or config file still run the server.
+fn show_welcome(cli: &Cli, config_path: &std::path::Path) -> bool {
+    use std::io::IsTerminal;
+    let named_glyph = std::env::var_os("GLYPH_NPM_MANAGED").is_some()
+        || std::env::args_os().next().is_some_and(|a| std::path::Path::new(&a).file_stem().is_some_and(|s| s == "glyph"));
+    cli.command.is_none()
+        && !cli.check_update
+        && !cli.json
+        && !cli.dry_run
+        && cli.bind.is_none()
+        && cli.config.is_none()
+        && std::env::var_os("GLYPH_BIND").is_none()
+        && named_glyph
+        && !config_path.exists()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+}
+
 #[derive(Parser)]
-#[command(name = "glyph", bin_name = "glyph", version, about = "Metadata server of the Glyph music app", after_help = EXAMPLES)]
+#[command(name = "glyph", bin_name = "glyph", version, about = "Run and manage Glyph servers", after_help = EXAMPLES)]
 struct Cli {
     /// Address to listen on (default 0.0.0.0:8787)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     bind: Option<String>,
     /// Path to server.toml (default: ./server.toml)
-    #[arg(long, env = "GLYPH_CONFIG", global = true)]
+    #[arg(long, env = "GLYPH_CONFIG", global = true, help_heading = "Global options")]
     config: Option<PathBuf>,
     /// Same as `check-update` (kept for scripts)
     #[arg(long, hide = true)]
     check_update: bool,
     /// Print machine-readable JSON (errors too, with their exit code)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     json: bool,
     /// Skip confirmation prompts, including permanent account deletion
-    #[arg(long, short = 'y', global = true)]
+    #[arg(long, short = 'y', global = true, help_heading = "Global options")]
     yes: bool,
     /// Show what a change would do, change nothing
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     dry_run: bool,
+    /// Print without colors (the NO_COLOR variable works too)
+    #[arg(long, global = true, help_heading = "Global options")]
+    #[allow(dead_code, reason = "read in parse_cli, before clap prints anything")]
+    no_color: bool,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Search commands and their options. Use --json for arguments and allowed values
+    /// Search all commands and options
+    ///
+    /// Use --json for arguments and allowed values.
     Commands {
         /// Match all these words in a command, description or option
         query: Vec<String>,
     },
-    /// The CLI, the selected server, its users and limits at a glance
+    /// Show the server at a glance
+    ///
+    /// The CLI, the selected server, its users and limits.
     Status {
-        /// Server to show (default: the one from `glyph remote use` / the last login)
+        /// Server to show (default: the selected server)
         #[arg(long)] server: Option<String>,
         /// Skip account, usage and cache statistics
         #[arg(long)] quick: bool,
     },
-    /// Log in once to manage a running server
+    /// Sign in to a running server
     Login(remote::LoginArgs),
-    /// Sign out and forget the stored login
+    /// Sign out and forget the login
     Logout {
         /// Server to sign out of (default: the selected server)
         #[arg(long)] server: Option<String>,
     },
-    /// List saved servers and the current default
+    /// List your saved servers
     Servers,
-    /// Show account, usage and cache statistics
+    /// Switch the selected server
+    Use {
+        /// A server you are signed in to
+        url: String,
+    },
+    /// Show accounts, usage and cache numbers
     Stats {
         /// Server to query (default: the selected server)
         #[arg(long)] server: Option<String>,
     },
-    /// Show recent server log lines or follow new ones
+    /// Show the server log (-f follows it)
     Logs {
         /// Server to query (default: the selected server)
         #[arg(long)] server: Option<String>,
         #[command(flatten)] args: remote::LogArgs,
     },
-    /// Search, inspect and manage accounts on the selected server
+    /// Find and manage accounts
     Accounts {
         /// Server to manage (default: the selected server)
         #[arg(long, global = true)] server: Option<String>,
         #[command(subcommand)] cmd: Option<remote::AccountsCmd>,
     },
-    /// Show installed or running component versions (default: CLI)
+    /// Ban an account, device or address
+    Ban {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: remote::BanCmd,
+    },
+    /// Lift a ban
+    Unban {
+        /// Ban id, @handle (its account and everything banned with it), IP/CIDR or hash
+        target: String,
+        /// Server to manage (default: the selected server)
+        #[arg(long)] server: Option<String>,
+    },
+    /// Show or change limits
+    Limits {
+        /// Server to manage (default: the selected server)
+        #[arg(long)] server: Option<String>,
+        #[command(flatten)] args: Box<remote::LimitsArgs>,
+    },
+    /// Show, set or test API keys
+    Keys {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: Option<remote::KeysCmd>,
+    },
+    /// Show or clear the cache
+    Cache {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: Option<remote::CacheCmd>,
+    },
+    /// Let AI assistants (MCP) control apps through the server
+    Mcp {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: Option<remote::SwitchCmd>,
+    },
+    /// Show versions
+    ///
+    /// Installed or running component versions (default: the CLI).
     Version {
         #[arg(value_enum,default_value="cli")] target:management::Component,
         #[arg(long)] server:Option<String>,
         #[arg(long)] local:bool,
     },
-    /// Check server/companion connectivity, tools and release versions
+    /// Check connection, tools and new versions
     Check {
         #[arg(value_enum,default_value="all")] target:management::Component,
         #[arg(long)] server:Option<String>,
         #[arg(long)] local:bool,
     },
-    /// Update CLI, native server, companion or r-dlp; --check only checks
+    /// Update the CLI, a server or its tools
+    ///
+    /// CLI, native server, companion or r-dlp. --check only looks.
     Update {
         #[arg(value_enum,default_value="cli")] target:management::Component,
         #[arg(long)] check:bool,
         #[arg(long)] server:Option<String>,
         #[arg(long)] local:bool,
     },
-    /// Run the server (the default when no command is given)
+    /// Run the server
     Serve,
-    /// Set the server up step by step (or --non-interactive for scripts/Docker)
+    /// Set up a server step by step
+    ///
+    /// Use --non-interactive for scripts and Docker.
     Setup(setup::SetupArgs),
-    /// Check config, API keys, ports and whether the server is reachable
+    /// Check config, keys, ports and tools
     Doctor {
         /// Skip provider key tests, public reachability and release checks
         #[arg(long)] offline: bool,
     },
-    /// Show or change options: server.toml here, or a running server's live settings with --server
+    /// Show or change options
+    ///
+    /// Options of server.toml here, or the live settings of a running server with --server.
     Config {
         #[command(subcommand)]
         cmd: config_cmd::ConfigCmd,
-        /// A running server (logged in with `glyph remote login`): its limits and keys, applied at once
+        /// A running server (signed in with `glyph login`): its limits and keys, applied at once
         #[arg(long, global = true)]
         server: Option<String>,
     },
-    /// Run the server in the background at boot (systemd, launchd, Windows service)
+    /// Start the server at boot
+    ///
+    /// Runs it in the background with systemd, launchd or as a Windows service.
     Service {
         #[command(subcommand)]
         cmd: service::ServiceCmd,
     },
-    /// Manage a running server with its admin password
+    /// Older long form: `glyph remote ban` is `glyph ban` (kept for scripts)
+    #[command(hide = true)]
     Remote(remote::RemoteArgs),
     /// Print an Argon2id hash of an admin password (for Docker / Cloudflare secrets)
     #[command(hide = true)]
     HashPassword,
-    /// Require a shared server bearer (prompted without echo); --disable makes it public. Applies within seconds.
+    /// Protect the server with a shared token
+    ///
+    /// Asks for the token without showing it. --disable makes the server public again. Applies within seconds.
     Access { #[arg(long)] disable: bool },
-    /// YouTube companion: on this machine (default) or, with --server, whether a server uses it
+    /// Turn the YouTube companion on or off
+    ///
+    /// On this machine (default) or, with --server, whether a server uses it.
     Companion {
         #[command(subcommand)]
         cmd: CompanionCmd,
-        /// A running server (logged in): switch its use of the companion for every user
+        /// A running server (signed in): switch its use of the companion for every user
         #[arg(long, global = true)]
         server: Option<String>,
     },
-    /// Shell completions: glyph completions bash|zsh|fish|powershell|elvish
+    /// Print tab completion for your shell
     Completions { shell: clap_complete::Shell },
-    /// Manual page (roff) on standard output: glyph man > glyph.1
+    /// Print the manual page (glyph man > glyph.1)
     Man,
     /// Deploy the Cloudflare Worker again (npm package)
     Deploy {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         args: Vec<String>,
     },
-    /// Manage Cloudflare options and secrets (npm package)
+    /// Manage Worker options and secrets (npm package)
     Cloudflare {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         args: Vec<String>,
@@ -294,19 +418,22 @@ fn companion_cmd(cmd: CompanionCmd, s: &settings::Settings, o: remote::Opts) {
             }
         }
         remote::emit(o, &serde_json::json!({"enabled":enabled, "dry_run":o.dry_run, "switch":flag}), || {
-            let state = if enabled { "on" } else { "off (requests get 403 Forbidden, YouTube pauses)" };
-            if o.dry_run { println!("Dry run. Would switch the local companion {state}."); }
-            else { println!("companion: {state}"); }
+            let note = if enabled { "" } else { " (requests get 403 Forbidden, YouTube pauses)" };
+            if o.dry_run { println!("{} Would switch the local companion {}{note}.", ui::warn("Dry run."), ui::on_off(enabled)); }
+            else { println!("Companion {}{}", ui::on_off(enabled), ui::muted(note)); }
         });
         return;
     }
     let token = std::env::var("YTDLP_SERVICE_TOKEN").ok().is_some_and(|t| t.len() >= 32);
     remote::emit(o, &serde_json::json!({ "enabled": !flag.exists(), "token": token, "ytdlp_path": s.ytdlp_path, "switch": flag }), || {
-        println!("companion: {}", if flag.exists() { "off (403)" } else { "on" });
-        println!("token:     {}", if token { "set" } else { "missing (YTDLP_SERVICE_TOKEN, companion routes answer 404)" });
-        println!("yt-dlp:    {}", s.ytdlp_path.as_deref().unwrap_or("from PATH"));
-        println!("switch:    {}", flag.display());
-        println!("\nThis is the companion machine. Whether a server uses it: glyph companion status --server <url>");
+        println!("{}", ui::title("Companion on this machine"));
+        ui::fields([
+            ("State", ui::on_off(!flag.exists())),
+            ("Token", if token { ui::good("set") } else { ui::warn("missing (YTDLP_SERVICE_TOKEN, companion routes answer 404)") }),
+            ("yt-dlp", s.ytdlp_path.clone().unwrap_or_else(|| "from PATH".into())),
+            ("Switch", flag.display().to_string()),
+        ]);
+        println!("\n{}", ui::hint("Whether a server uses it: `glyph companion status --server <url>`"));
     });
 }
 
@@ -353,10 +480,13 @@ fn main() {
     if !cli.check_update && matches!(cli.command, Some(Cmd::Version { target: management::Component::Cli, .. })) {
         return management::print_version(opts);
     }
+    let config_path = cli.config.clone().unwrap_or_else(settings::default_config_path);
+    if show_welcome(&cli, &config_path) {
+        return help::welcome(remote::selected_server(None).ok().flatten());
+    }
     let logs = logbuf::LogBuffer::new();
     let serving = matches!(cli.command, None | Some(Cmd::Serve) | Some(Cmd::ServiceRun)) && !cli.check_update;
     init_logs(&logs, !serving);
-    let config_path = cli.config.clone().unwrap_or_else(settings::default_config_path);
 
     if cli.check_update {
         let s = load_settings(&cli);
@@ -401,6 +531,13 @@ fn main() {
         Some(Cmd::Login(args)) => remote(None, remote::RemoteCmd::Login(args)),
         Some(Cmd::Logout { server }) => remote(server, remote::RemoteCmd::Logout),
         Some(Cmd::Servers) => remote(None, remote::RemoteCmd::List),
+        Some(Cmd::Use { url }) => remote(None, remote::RemoteCmd::Use { url }),
+        Some(Cmd::Ban { server, cmd }) => remote(server, remote::RemoteCmd::Ban { cmd }),
+        Some(Cmd::Unban { server, target }) => remote(server, remote::RemoteCmd::Unban { target }),
+        Some(Cmd::Limits { server, args }) => remote(server, remote::RemoteCmd::Limits(args)),
+        Some(Cmd::Keys { server, cmd }) => remote(server, remote::RemoteCmd::Keys { cmd }),
+        Some(Cmd::Cache { server, cmd }) => remote(server, remote::RemoteCmd::Cache { cmd }),
+        Some(Cmd::Mcp { server, cmd }) => remote(server, remote::RemoteCmd::Mcp { cmd }),
         Some(Cmd::Stats { server }) => remote(server, remote::RemoteCmd::Stats),
         Some(Cmd::Logs { server, args }) => remote(server, remote::RemoteCmd::Logs(args)),
         Some(Cmd::Accounts { server, cmd }) => remote(server, remote::RemoteCmd::Accounts { cmd }),
@@ -417,21 +554,24 @@ fn main() {
             }
             let mut file = settings::load_file(&config_path, false).unwrap_or_else(|e| fail(e));
             file.server_bearer_hash = if disable { None } else {
-                let token = dialoguer::Password::new().with_prompt("Server bearer (32-256 characters)").with_confirmation("Confirm bearer", "Bearers differ").interact().unwrap_or_else(|e| fail(e));
+                let token = dialoguer::Password::with_theme(ui::theme()).with_prompt("Server bearer (32-256 characters)").with_confirmation("Confirm bearer", "Bearers differ").interact().unwrap_or_else(|e| fail(e));
                 if !glyph_server_core::access::valid_token(&token) { fail("use 32-256 ASCII bearer characters"); }
                 Some(glyph_server_core::access::token_hash(&token))
             };
-            for warning in settings::save(&config_path, &file).unwrap_or_else(|e| fail(e)) { eprintln!("{warning}"); }
+            for warning in settings::save(&config_path, &file).unwrap_or_else(|e| fail(e)) { eprintln!("{} {warning}", ui::warn("warning:")); }
             remote::emit(opts, &serde_json::json!({"bearer_required": !disable, "path":config_path}), || {
-                println!("Server access updated. A running server applies it within a few seconds (GLYPH_SERVER_BEARER in its environment still wins).");
+                println!("{}", ui::good("Server access updated."));
+                println!("{}", ui::muted("A running server applies it within a few seconds (GLYPH_SERVER_BEARER in its environment still wins)."));
             });
         }
         None | Some(Cmd::Serve) => {
             let s = load_settings(&cli);
             if !s.config_path.exists() {
                 eprintln!(
-                    "note: no {} found, running with defaults (key-free sources only).\n      Run `glyph setup` to add API keys, HTTPS and remote management.",
-                    s.config_path.display()
+                    "{} no {} found, running with defaults (key-free sources only).\n      {}",
+                    ui::warn("note:"),
+                    s.config_path.display(),
+                    ui::hint("Run `glyph setup` to add API keys, HTTPS and remote management.")
                 );
             }
             let r = runtime().block_on(serve::run(s, logs, async {
@@ -481,11 +621,11 @@ fn main() {
         Some(Cmd::Config { cmd, server: None }) => done(config_cmd::run(cmd, &config_path, opts)),
         Some(Cmd::Status { server, quick }) => done(runtime().block_on(remote::overview(server, quick, opts))),
         Some(Cmd::Completions { shell }) => {
-            let mut cmd = with_docs(Cli::command());
+            let mut cmd = with_docs(Cli::command(), DOCS);
             clap_complete::generate(shell, &mut cmd, "glyph", &mut std::io::stdout());
         }
         Some(Cmd::Man) => {
-            if let Err(e) = clap_mangen::Man::new(with_docs(Cli::command())).render(&mut std::io::stdout()) {
+            if let Err(e) = clap_mangen::Man::new(with_docs(Cli::command(), DOCS)).render(&mut std::io::stdout()) {
                 fail(e);
             }
         }
@@ -551,8 +691,8 @@ mod cli_tests {
         let shortcut = Cli::try_parse_from(["glyph","accounts","delete","@Kasto","--server","x.example","--json","--dry-run"]).unwrap();
         assert!(shortcut.json && shortcut.dry_run && !shortcut.yes);
         assert!(matches!(shortcut.command, Some(Cmd::Accounts { server: Some(_), cmd: Some(remote::AccountsCmd::Delete { handle }) }) if handle == "kasto"));
-        let rendered = with_docs(Cli::command()).render_help().to_string();
-        assert!(!rendered.contains("self-update") && !rendered.contains("hash-password"), "legacy commands stay hidden");
-        assert!(rendered.contains("(npm package)"));
+        assert!(matches!(Cli::try_parse_from(["glyph","ban","ip","203.0.113.7","--server","x.example"]).unwrap().command, Some(Cmd::Ban { server: Some(_), .. })));
+        assert!(matches!(Cli::try_parse_from(["glyph","remote","ban","ip","203.0.113.7"]).unwrap().command, Some(Cmd::Remote(_))), "old long forms keep working");
+        assert!(matches!(Cli::try_parse_from(["glyph","limits","--rate","120","--no-color"]).unwrap().command, Some(Cmd::Limits { .. })));
     }
 }

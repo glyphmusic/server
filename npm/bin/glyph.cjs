@@ -2,15 +2,16 @@
 'use strict';
 const {spawnSync} = require('node:child_process');
 const path = require('node:path');
+const ui = require('../lib/ui.cjs');
 // Same reference the native `glyph --help` ends with.
 const DOCS='\nDocs: https://docs.glyph.my/self-hosting/cli\nMarkdown (for AI agents): https://docs.glyph.my/self-hosting/cli.md';
 async function main() {
   const raw = process.argv.slice(2);
   const json = raw.includes('--json'), dryRun = raw.includes('--dry-run');
   // Only strip global flags for npm commands. Pass the original argv to Clap.
-  const args = raw.filter(arg=>arg!=='--json' && arg!=='--dry-run');
-  const help = text => console.log(json ? JSON.stringify({help:text+DOCS}) : text+DOCS);
-  const preview = action => console.log(json ? JSON.stringify({dry_run:true,action}) : `Dry run. Would ${action}. Nothing changed.`);
+  const args = raw.filter(arg=>!['--json','--dry-run','--no-color'].includes(arg));
+  const help = text => console.log(json ? JSON.stringify({help:text+DOCS}) : text+ui.muted(DOCS));
+  const preview = action => console.log(json ? JSON.stringify({dry_run:true,action}) : `${ui.warn('Dry run.')} Would ${action}. Nothing changed.`);
   if(args.length===1 && ['--version','-V'].includes(args[0])) {
     const cli=require('../package.json').version;
     console.log(json ? JSON.stringify({cli,target:require('../lib/install.cjs').target()}) : `glyph ${cli}`);
@@ -41,7 +42,7 @@ async function main() {
         console.log(JSON.stringify({current:require('../package.json').version,latest:result.stdout.trim()}));
         return;
       }
-      console.log(`Installed CLI: ${require('../package.json').version}`);
+      console.log(`${ui.muted('Installed')}  ${require('../package.json').version}`);
       process.exitCode = result.status ?? 1; return;
     }
     const output = {stdio:json ? ['inherit','ignore','inherit'] : 'inherit'};
@@ -56,7 +57,7 @@ async function main() {
       const file=await require('../lib/install.cjs').install();
       const verified=spawnSync(file,['--version'],output);
       if(verified.status!==0) throw new Error('npm finished, but the installed CLI could not be verified');
-      console.log(json ? JSON.stringify({verified:true}) : 'CLI updated and verified. Running servers/companions retain their current version until restarted.');
+      console.log(json ? JSON.stringify({verified:true}) : `${ui.good('CLI updated.')} ${ui.muted('Running servers and companions keep their version until you restart them.')}`);
     }
     process.exitCode = result.status ?? 1; return;
   }
@@ -113,6 +114,6 @@ async function main() {
 main().catch(error => {
   const code=error.message.startsWith('Usage:') ? 2 : 1;
   if(process.argv.slice(2).includes('--json')) console.log(JSON.stringify({error:{code,kind:code===2?'usage':'error',message:error.message,hint:null}}));
-  else console.error(`glyph: ${error.message}`);
+  else console.error(`${ui.bad('error:')} ${error.message}`);
   process.exitCode=code;
 });

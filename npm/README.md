@@ -11,8 +11,8 @@ Node.js 22+ is required. Installation downloads the exact matching native releas
 checks its SHA-256 and version, and supports Windows x64, macOS x64/arm64 and glibc
 Linux x64/arm64. Rust is not required. `glyph-server` remains a compatibility alias.
 
-Use `glyph help` for the main commands and `glyph help accounts list` for
-search and paging options. The [CLI reference](https://docs.glyph.my/self-hosting/cli)
+Use `glyph help` for the main commands, `glyph help all` for every command and
+`glyph help accounts list` for one command in detail. The [CLI reference](https://docs.glyph.my/self-hosting/cli)
 is also available [as Markdown](https://docs.glyph.my/self-hosting/cli.md).
 
 ## Your own server
@@ -55,7 +55,7 @@ glyph check companion
 
 `glyph status --quick` skips usage statistics. Run `glyph status` for the full
 overview. Pass `--server <url>` to select another server for one command or
-use `glyph remote use <url>` to change the default. `glyph logout` forgets
+use `glyph use <url>` to change the default. `glyph logout` forgets
 the selected login. On a native server, `glyph logs -n 50 -f` follows logs.
 
 Use `glyph check companion --local` to inspect this machine's tools.
@@ -66,7 +66,7 @@ from an image tag or an already-loaded persistent worker.
 ## Accounts
 
 On a Worker with accounts enabled, search by part of a handle or inspect one
-account. The existing `glyph remote accounts` commands still work.
+account. The longer `glyph remote accounts` form still works.
 
 ```sh
 glyph accounts list -q ali --all --json

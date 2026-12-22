@@ -218,8 +218,8 @@ your password. Remote logins require HTTPS and lock for 15 minutes after
 five wrong passwords.
 
 The last login selects the default server. Use `--server <url>` to override
-it for one command. `glyph accounts` accepts the same subcommands as
-`glyph remote accounts`. Search with `glyph commands accounts --json` for
+it for one command. The longer `glyph remote accounts`
+form still works. Search with `glyph commands accounts --json` for
 the options supported by your installed CLI.
 
 Note: the admin login verifies the Argon2id hash on the Worker. That is heavier
@@ -269,8 +269,8 @@ Use `expected_id` to pin the ID verified earlier. See the
 
 ### Other limits
 
-`glyph remote limits` shows the general limits. Use
-`glyph remote limits --rate 120 --import-pages 3 --dry-run --json` to
+`glyph limits` shows the general limits. Use
+`glyph limits --rate 120 --import-pages 3 --dry-run --json` to
 review the proposed changes before applying them without `--dry-run`.
 `glyph companion off|on --server <url>` switches the yt-dlp companion
 (YouTube); while off, YouTube search is empty and YouTube audio answers 503.

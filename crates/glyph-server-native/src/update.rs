@@ -5,6 +5,8 @@
 //! and tag passed (`glyph_protocol::release`); r-dlp updates likewise. The
 //! archive must contain the `glyph-server[.exe]` binary.
 
+use crate::ui;
+use anstream::println;
 use glyph_server_core::admin::types::{UpdateApplyResponse, UpdateInfo};
 use semver::Version;
 use serde::Deserialize;
@@ -113,7 +115,7 @@ pub async fn check(repo: &str) -> Result<Option<Version>, String> {
     let info = check_info(repo).await?;
     println!("{}", info.message);
     if info.update_available {
-        println!("run `glyph update` to install it");
+        println!("{}", ui::hint("Run `glyph update` to install it."));
     }
     Ok(info.latest.filter(|_| info.update_available).and_then(|v| Version::parse(&v).ok()))
 }
@@ -229,7 +231,7 @@ pub async fn apply(repo: &str) -> Result<UpdateApplyResponse, String> {
 }
 
 pub async fn self_update(repo: &str) -> Result<(), String> {
-    println!("{}", apply(repo).await?.message);
+    println!("{}", ui::good(apply(repo).await?.message));
     Ok(())
 }
 

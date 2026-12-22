@@ -12,6 +12,8 @@
 //! `--dry-run` only shows what would change).
 
 use crate::exit::{self, CliError};
+use crate::ui;
+use anstream::{eprintln, println};
 use clap::{Args, Subcommand};
 use glyph_server_core::admin::types::*;
 use glyph_server_core::bans::{Ban, BanKind};
@@ -66,54 +68,8 @@ pub enum RemoteCmd {
         #[command(subcommand)]
         cmd: Option<CacheCmd>,
     },
-    /// Show or change rate limits
-    Limits {
-        /// Require a signed-in account for API and media access (true/false)
-        #[arg(long)]
-        require_account: Option<bool>,
-        /// Requests per minute per client
-        #[arg(long)]
-        rate: Option<u32>,
-        /// YouTube API units per day
-        #[arg(long)]
-        youtube_budget: Option<u64>,
-        /// YouTube songs per account (or address, for guests) and day; 0 = no limit
-        #[arg(long)]
-        youtube_per_day: Option<u32>,
-        /// Max pages per playlist import
-        #[arg(long)]
-        import_pages: Option<u32>,
-        /// Maximum songs per playlist (1-50000)
-        #[arg(long)]
-        playlist_max_tracks: Option<usize>,
-        /// Days companion audio stays in R2 (Worker)
-        #[arg(long)]
-        audio_days: Option<u32>,
-        /// Cloudflare plan: auto (daily self check), free or paid (Worker)
-        #[arg(long, value_parser = ["auto", "free", "paid"])]
-        cloudflare_plan: Option<String>,
-        /// Total R2 storage ceiling in GB (Worker)
-        #[arg(long = "r2-max-gb", visible_alias = "audio-max-gb")]
-        audio_max_gb: Option<u32>,
-        /// Independent D1 database ceiling in MB (Worker)
-        #[arg(long)]
-        d1_max_mb: Option<u32>,
-        /// Space one account may use in MB (synced data and pictures)
-        #[arg(long)]
-        account_max_mb: Option<u32>,
-        /// Maximum total accounts allowed on this server; 0 = no limit
-        #[arg(long)]
-        max_accounts: Option<u32>,
-        /// Oldest Glyph app version still accepted (e.g. 0.13.0), or `none` for every version
-        #[arg(long)]
-        min_app_version: Option<String>,
-        /// App release the Stable update channel offers (e.g. 0.12.10), or `none` to let GitHub decide
-        #[arg(long)]
-        stable_version: Option<String>,
-        /// App release the Latest update channel offers, or `none` for the newest
-        #[arg(long)]
-        latest_version: Option<String>,
-    },
+    /// Show or change limits
+    Limits(Box<LimitsArgs>),
     /// Same as `glyph companion on|off|status --server <url>` (kept for scripts)
     #[command(hide = true)]
     Companion {
@@ -145,6 +101,55 @@ pub enum RemoteCmd {
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct LimitsArgs {
+    /// Require a signed-in account for API and media access (true/false)
+    #[arg(long)]
+    require_account: Option<bool>,
+    /// Requests per minute per client
+    #[arg(long)]
+    rate: Option<u32>,
+    /// YouTube API units per day
+    #[arg(long)]
+    youtube_budget: Option<u64>,
+    /// YouTube songs per account (or address, for guests) and day; 0 = no limit
+    #[arg(long)]
+    youtube_per_day: Option<u32>,
+    /// Max pages per playlist import
+    #[arg(long)]
+    import_pages: Option<u32>,
+    /// Maximum songs per playlist (1-50000)
+    #[arg(long)]
+    playlist_max_tracks: Option<usize>,
+    /// Days companion audio stays in R2 (Worker)
+    #[arg(long)]
+    audio_days: Option<u32>,
+    /// Cloudflare plan: auto (daily self check), free or paid (Worker)
+    #[arg(long, value_parser = ["auto", "free", "paid"])]
+    cloudflare_plan: Option<String>,
+    /// Total R2 storage ceiling in GB (Worker)
+    #[arg(long = "r2-max-gb", visible_alias = "audio-max-gb")]
+    audio_max_gb: Option<u32>,
+    /// Independent D1 database ceiling in MB (Worker)
+    #[arg(long)]
+    d1_max_mb: Option<u32>,
+    /// Space one account may use in MB (synced data and pictures)
+    #[arg(long)]
+    account_max_mb: Option<u32>,
+    /// Maximum total accounts allowed on this server; 0 = no limit
+    #[arg(long)]
+    max_accounts: Option<u32>,
+    /// Oldest Glyph app version still accepted (e.g. 0.13.0), or `none` for every version
+    #[arg(long)]
+    min_app_version: Option<String>,
+    /// App release the Stable update channel offers (e.g. 0.12.10), or `none` to let GitHub decide
+    #[arg(long)]
+    stable_version: Option<String>,
+    /// App release the Latest update channel offers, or `none` for the newest
+    #[arg(long)]
+    latest_version: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -274,7 +279,7 @@ pub struct BanOpts {
     /// Note for yourself (never shown to the banned user)
     #[arg(long)]
     reason: Option<String>,
-    /// Lift the ban after this many days (default: until `glyph remote unban`)
+    /// Lift the ban after this many days (default: until `glyph unban`)
     #[arg(long)]
     days: Option<u32>,
 }
@@ -383,7 +388,7 @@ fn store_token(url: &str, token: &str, make_default: bool) -> Result<(), String>
         Ok(()) => p.fallback_tokens.remove(url).is_some(),
         Err(e) => {
             if !p.fallback_tokens.contains_key(url) {
-                eprintln!("note: no system keychain available ({e}); keeping the login in {}", profile_path().display());
+                eprintln!("{} no system keychain available ({e}); keeping the login in {}", ui::warn("note:"), profile_path().display());
             }
             p.fallback_tokens.insert(url.to_string(), token.to_string());
             true
@@ -461,7 +466,7 @@ fn client() -> reqwest::Client {
 
 fn unreachable(base: &str, e: reqwest::Error) -> CliError {
     CliError::new(exit::UNREACHABLE, format!("cannot reach {base}: {}", e.without_url()))
-        .hint(format!("Check the address and that the server runs: glyph check server --server {base}"))
+        .hint(format!("Check the address and that the server runs: `glyph check server --server {base}`"))
 }
 
 async fn error_of(r: reqwest::Response) -> CliError {
@@ -469,10 +474,10 @@ async fn error_of(r: reqwest::Response) -> CliError {
     let body = r.text().await.unwrap_or_default();
     let msg = serde_json::from_str::<glyph_protocol::ApiError>(&body).map(|e| e.message).unwrap_or(body);
     match status {
-        401 => CliError::new(exit::DENIED, format!("not logged in or the login expired ({msg})")).hint("Log in again: glyph remote login <url>"),
+        401 => CliError::new(exit::DENIED, format!("not logged in or the login expired ({msg})")).hint("Sign in again: `glyph login <url>`"),
         403 => CliError::new(exit::DENIED, format!("forbidden: {msg}")),
         404 => CliError::new(exit::NOT_FOUND, format!("not found: {msg}"))
-            .hint("An older server may not know this command yet: glyph remote update"),
+            .hint("An older server may not know this command yet: `glyph update server`"),
         429 => CliError::new(exit::GENERAL, format!("too many attempts: {msg}")),
         501 => CliError::new(exit::GENERAL, format!("this server cannot do that: {msg}")),
         _ => CliError::new(exit::GENERAL, format!("HTTP {status}: {msg}")),
@@ -484,12 +489,13 @@ impl Client {
         let base = match server {
             Some(s) => normalize_url(&s)?,
             None => load_profile().default.ok_or_else(|| {
-                CliError::new(exit::NOT_LOGGED_IN, "no server yet").hint("Run `glyph remote login <url>` first.")
+                CliError::new(exit::NOT_LOGGED_IN, "no server yet").hint("Sign in first: `glyph login <url>`")
             })?,
         };
         let refresh = read_token(&base).ok_or_else(|| {
-            CliError::new(exit::NOT_LOGGED_IN, format!("not logged in to {base}")).hint(format!("Run `glyph remote login {base}`."))
+            CliError::new(exit::NOT_LOGGED_IN, format!("not logged in to {base}")).hint(format!("Sign in with `glyph login {base}`"))
         })?;
+        let _busy = ui::busy("Connecting");
         let http = client();
         let r = http
             .post(format!("{base}/admin/v1/refresh"))
@@ -507,6 +513,7 @@ impl Client {
     }
 
     async fn send<T: for<'de> Deserialize<'de>>(&self, req: reqwest::RequestBuilder) -> Result<T, CliError> {
+        let _busy = ui::busy("Loading");
         let r = req.bearer_auth(&self.access).send().await.map_err(|e| unreachable(&self.base, e))?;
         if !r.status().is_success() {
             return Err(error_of(r).await);
@@ -531,7 +538,7 @@ impl Client {
 
 fn ask_secret(prompt: &str) -> Result<String, String> {
     if std::io::stdin().is_terminal() {
-        dialoguer::Password::new().with_prompt(prompt).interact().map_err(|e| e.to_string())
+        dialoguer::Password::with_theme(ui::theme()).with_prompt(prompt).interact().map_err(|e| e.to_string())
     } else {
         let mut s = String::new();
         std::io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
@@ -558,7 +565,7 @@ pub fn emit<T: Serialize>(o: Opts, value: &T, text: impl FnOnce()) {
 
 pub fn preview(o: Opts, what: &str) {
     emit(o, &serde_json::json!({"dry_run":true, "action":what}), || {
-        println!("Dry run. Would {what}. Nothing changed.");
+        println!("{} Would {what}. Nothing changed.", ui::warn("Dry run."));
     });
 }
 
@@ -584,7 +591,7 @@ fn confirm(o: Opts, what: &str, reach: &str) -> Result<bool, CliError> {
     if !interactive(o) {
         return Ok(true);
     }
-    let ok = dialoguer::Confirm::new()
+    let ok = dialoguer::Confirm::with_theme(ui::theme())
         .with_prompt(format!("{}{reach} Continue?", capitalize(what)))
         .default(false)
         .interact()
@@ -639,8 +646,8 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             let pair: TokenPair = r.json().await.map_err(|e| e.to_string())?;
             store_token(&base, &pair.refresh_token, true)?;
             emit(o, &serde_json::json!({ "server": base, "default": true }), || {
-                println!("Logged in to {base}. The login stays valid for up to 30 days.");
-                println!("Try: glyph remote status");
+                println!("{} {}", ui::good(format!("Signed in to {base}.")), ui::muted("Valid for up to 30 days."));
+                println!("{}", ui::hint("Next: `glyph status`"));
             });
             Ok(())
         }
@@ -657,17 +664,18 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 let _: Result<serde_json::Value, _> = c.post("logout", &serde_json::json!({})).await;
             }
             forget_token(&base);
-            emit(o, &serde_json::json!({ "logged_out": base }), || println!("Logged out of {base}."));
+            emit(o, &serde_json::json!({ "logged_out": base }), || println!("{}", ui::good(format!("Signed out of {base}."))));
             Ok(())
         }
         RemoteCmd::List => {
             let p = load_profile();
             emit(o, &serde_json::json!({ "default": p.default, "servers": p.servers }), || {
                 if p.servers.is_empty() {
-                    println!("Not logged in anywhere. Run `glyph remote login <url>`.");
+                    println!("No saved servers. {}", ui::hint("Sign in with `glyph login <url>`"));
                 }
                 for s in &p.servers {
-                    println!("{} {s}", if p.default.as_deref() == Some(s.as_str()) { "*" } else { " " });
+                    let selected = p.default.as_deref() == Some(s.as_str());
+                    println!("{} {}", if selected { ui::good("*") } else { " ".into() }, if selected { ui::title(s) } else { s.clone() });
                 }
             });
             Ok(())
@@ -679,12 +687,12 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 return Ok(());
             }
             if read_token(&base).is_none() {
-                return Err(CliError::new(exit::NOT_LOGGED_IN, format!("not logged in to {base}")).hint(format!("Run `glyph remote login {base}`.")));
+                return Err(CliError::new(exit::NOT_LOGGED_IN, format!("not logged in to {base}")).hint(format!("Sign in with `glyph login {base}`")));
             }
             let mut p = load_profile();
             p.default = Some(base.clone());
             save_profile(&p)?;
-            emit(o, &serde_json::json!({ "default": base }), || println!("Default server: {base}"));
+            emit(o, &serde_json::json!({ "default": base }), || println!("{}", ui::good(format!("Selected {base}."))));
             Ok(())
         }
         RemoteCmd::Status => {
@@ -705,10 +713,9 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 KeysCmd::List => {
                     let k: KeysResponse = c.get("keys").await?;
                     emit(o, &k, || {
-                        for k in &k.keys {
-                            println!("  {:<26} {}", k.name, if k.set { k.masked.clone().unwrap_or_else(|| "set".into()) } else { "-".into() });
-                        }
-                        println!("\nSet one with: glyph remote keys set <NAME>");
+                        println!("{}", ui::title("API keys"));
+                        ui::fields(k.keys.iter().map(|k| (&k.name, if k.set { ui::good(k.masked.as_deref().unwrap_or("set")) } else { ui::muted("not set") })));
+                        println!("\n{}", ui::hint("Set one with `glyph keys set <name>`"));
                     });
                 }
                 KeysCmd::Set { name, value } => {
@@ -727,22 +734,22 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                     let r: SetKeysResponse = c.put("keys", &SetKeysRequest { values: BTreeMap::from([(name.clone(), value)]) }).await?;
                     emit(o, &r, || {
                         for w in &r.warnings {
-                            println!("warning: {w}");
+                            println!("{} {w}", ui::warn("warning:"));
                         }
-                        println!("Saved {name}. It is active right away.");
+                        println!("{} {}", ui::good(format!("Saved {name}.")), ui::muted("It is active right away."));
                     });
                 }
                 KeysCmd::Unset { name } => {
                     let name = name.to_lowercase();
                     if !confirm(o, &format!("remove {name} from {} (its source stops working)", c.base), "")? { return Ok(()); }
                     let r: SetKeysResponse = c.put("keys", &SetKeysRequest { values: BTreeMap::from([(name.clone(), String::new())]) }).await?;
-                    emit(o, &r, || println!("Removed {name}."));
+                    emit(o, &r, || println!("{}", ui::good(format!("Removed {name}."))));
                 }
                 KeysCmd::Test { provider } => {
                     let id = crate::setup::parse_provider(&provider)
                         .ok_or_else(|| CliError::new(exit::USAGE, format!("unknown source `{provider}` (e.g. youtube, jamendo, spotify, soundcloud, lastfm)")))?;
                     let r: TestResult = c.post("keys/test", &TestKeysRequest { provider: id, values: None }).await?;
-                    emit(o, &r, || println!("{}: {} {}", id.display_name(), if r.ok { "OK" } else { "FAILED" }, r.message));
+                    emit(o, &r, || println!("{}  {}  {}", if r.ok { ui::good("ok  ") } else { ui::bad("fail") }, id.display_name(), r.message));
                 }
             }
             Ok(())
@@ -753,19 +760,23 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 CacheCmd::Stats => {
                     let r: CacheStatsResponse = c.get("cache/stats").await?;
                     emit(o, &r, || match &r.stats {
-                        Some(s) => println!("{}", serde_json::to_string_pretty(s).unwrap_or_default()),
-                        None => println!("this server does not report cache statistics"),
+                        Some(s) => {
+                            println!("{}", ui::title("Cache"));
+                            ui::fields(ui::json_rows(&serde_json::json!(s)));
+                        }
+                        None => println!("This server does not report cache statistics."),
                     });
                 }
                 CacheCmd::Clear => {
                     if !confirm(o, &format!("clear the cache of {}", c.base), " Songs and searches load slower until it fills again.")? { return Ok(()); }
                     let r: CacheClearResponse = c.post("cache/clear", &serde_json::json!({})).await?;
-                    emit(o, &r, || println!("{}", if r.cleared { "Cache cleared." } else { "This server cannot clear its cache." }));
+                    emit(o, &r, || println!("{}", if r.cleared { ui::good("Cache cleared.") } else { ui::warn("This server cannot clear its cache.") }));
                 }
             }
             Ok(())
         }
-        RemoteCmd::Limits { require_account, rate, youtube_budget, youtube_per_day, import_pages, playlist_max_tracks, audio_days, cloudflare_plan, audio_max_gb, d1_max_mb, account_max_mb, max_accounts, min_app_version, stable_version, latest_version } => {
+        RemoteCmd::Limits(args) => {
+            let LimitsArgs { require_account, rate, youtube_budget, youtube_per_day, import_pages, playlist_max_tracks, audio_days, cloudflare_plan, audio_max_gb, d1_max_mb, account_max_mb, max_accounts, min_app_version, stable_version, latest_version } = *args;
             let c = Client::connect(a.server).await?;
             let old: Limits = c.get("limits").await?;
             let mut l = old.clone();
@@ -798,7 +809,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 None => Some(old),
             }) else { return Ok(()) };
             emit(o, &serde_json::json!({ "mcp_relay": l.mcp_relay }), || {
-                println!("mcp {}", if l.mcp_relay { "on (assistants sign in at /oauth/authorize, endpoint /mcp)" } else { "off (/mcp answers 404)" })
+                println!("AI assistants (MCP) {} {}", ui::on_off(l.mcp_relay), ui::muted(if l.mcp_relay { "(they sign in at /oauth/authorize, endpoint /mcp)" } else { "(/mcp answers 404)" }))
             });
             Ok(())
         }
@@ -820,7 +831,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                         }
                         None => c.get("account-defaults").await?,
                     };
-                    emit(o, &d, || println!("Devices per account (default)  {}", d.device_limit));
+                    emit(o, &d, || ui::fields([("Devices per account (default)", d.device_limit)]));
                 }
                 AccountsCmd::MaxAccounts { limit } => {
                     let old: Limits = c.get("limits").await?;
@@ -829,7 +840,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                         None => Some(old),
                     }) else { return Ok(()) };
                     emit(o, &serde_json::json!({ "max_accounts": l.max_accounts }), || {
-                        println!("Max accounts  {}", if l.max_accounts == 0 { "no limit".to_string() } else { l.max_accounts.to_string() });
+                        ui::fields([("Max accounts", ui::or_no_limit(l.max_accounts))]);
                     });
                 }
                 AccountsCmd::StorageLimit { mb } => {
@@ -839,7 +850,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                         None => Some(old),
                     }) else { return Ok(()) };
                     emit(o, &serde_json::json!({ "account_max_mb": l.account_max_mb }), || {
-                        println!("Space per account (MB)  {}", l.account_max_mb);
+                        ui::fields([("Space per account", format!("{} MB", l.account_max_mb))]);
                     });
                 }
                 AccountsCmd::Show { handle } => {
@@ -911,15 +922,15 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             let target = target.trim().to_string();
             let preview: BansResponse = c.post("bans/remove", &UnbanRequest { target: target.clone(), dry_run: true }).await?;
             if !o.json && !preview.changed.is_empty() {
-                println!("Matching bans:");
+                println!("{}", ui::title("Matching bans"));
                 print_bans(&preview.changed);
             }
-            if (o.dry_run && o.json) || !confirm(o, &format!("lift {} ban(s)", preview.changed.len()), "")? {
+            if (o.dry_run && o.json) || !confirm(o, &format!("lift {}", bans_text(preview.changed.len())), "")? {
                 emit(o, &preview, || {});
                 return Ok(());
             }
             let r: BansResponse = c.post("bans/remove", &UnbanRequest { target, dry_run: false }).await?;
-            emit(o, &r, || println!("Lifted {} ban(s). They apply on every location within a minute.", r.changed.len()));
+            emit(o, &r, || println!("{} {}", ui::good(format!("Lifted {}.", bans_text(r.changed.len()))), ui::muted("Applies everywhere within a minute.")));
             Ok(())
         }
         RemoteCmd::Logs(LogArgs { lines, follow }) => {
@@ -927,7 +938,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             let mut r: LogsResponse = c.get(&format!("logs?n={}", lines.clamp(1, 1000))).await?;
             let show = |r: &LogsResponse| {
                 for l in &r.lines {
-                    if o.json { println!("{}", serde_json::json!({ "line": l })); } else { println!("{l}"); }
+                    if o.json { println!("{}", serde_json::json!({ "line": l })); } else { println!("{}", ui::log_line(l)); }
                 }
             };
             show(&r);
@@ -950,9 +961,9 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 if !confirm(o, &format!("install the latest server release on {} (it restarts)", c.base), "")? { return Ok(()); }
                 let r: UpdateApplyResponse = c.post("update/apply", &serde_json::json!({})).await?;
                 emit(o, &r, || {
-                    println!("{}", r.message);
+                    println!("{}", ui::good(&r.message));
                     if r.restart_required {
-                        println!("Restart the server to finish (a service restarts it automatically).");
+                        println!("{}", ui::muted("Restart the server to finish (a service restarts it automatically)."));
                     }
                 });
             } else {
@@ -960,7 +971,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
                 emit(o, &r, || {
                     println!("{}", r.message);
                     if r.update_available {
-                        println!("Install it with: glyph remote update --apply");
+                        println!("{}", ui::hint("Install it with `glyph update server`"));
                     }
                 });
             }
@@ -979,9 +990,9 @@ async fn save_limits(c: &Client, o: Opts, old: &Limits, new: Limits) -> Result<O
             (key, serde_json::json!({"from": before[key], "to": after[key]}))
         }).collect();
         emit(o, &serde_json::json!({"dry_run":true, "server":c.base, "changes":fields}), || {
-            println!("Dry run for {}. Nothing changed.", c.base);
+            println!("{} Nothing changed on {}.", ui::warn("Dry run."), c.base);
             if changes.is_empty() { println!("The requested settings are already active."); }
-            for (key, from, to) in changes { println!("  {key}: {from} -> {to}"); }
+            print_changes(&changes);
         });
         return Ok(None);
     }
@@ -989,18 +1000,24 @@ async fn save_limits(c: &Client, o: Opts, old: &Limits, new: Limits) -> Result<O
         return Ok(Some(new));
     }
     if !o.json {
-        for (k, a, b) in &changes {
-            println!("  {k}: {a} -> {b}");
-        }
+        print_changes(&changes);
     }
     let what = format!("change {} on {}", changes.iter().map(|(k, _, _)| k.as_str()).collect::<Vec<_>>().join(", "), c.base);
     let impact = if interactive(o) { reach(c).await } else { String::new() };
     confirm(o, &what, &impact)?;
     let saved: Limits = c.put("limits", &new).await?;
     if !o.json {
-        println!("Saved. Active at once (other Cloudflare locations within 30 seconds).");
+        println!("{} {}", ui::good("Saved."), ui::muted("Active at once (other Cloudflare locations within 30 seconds)."));
     }
     Ok(Some(saved))
+}
+
+fn print_changes(changes: &[(String, String, String)]) {
+    ui::fields(changes.iter().map(|(key, from, to)| (key, format!("{} -> {}", ui::muted(from), ui::accent(to)))));
+}
+
+fn bans_text(n: usize) -> String {
+    format!("{n} ban{}", if n == 1 { "" } else { "s" })
 }
 
 fn diff(old: &Limits, new: &Limits) -> Vec<(String, String, String)> {
@@ -1018,7 +1035,7 @@ pub async fn companion(server: Option<String>, cmd: Option<SwitchCmd>, o: Opts) 
         None => Some(old),
     }) else { return Ok(()) };
     emit(o, &serde_json::json!({ "server": c.base, "companion_enabled": l.companion_enabled }), || {
-        println!("companion {} ({})", if l.companion_enabled { "on" } else { "off: YouTube on this server answers 503" }, c.base)
+        println!("Companion {} {}", ui::on_off(l.companion_enabled), ui::muted(format!("({}{})", c.base, if l.companion_enabled { "" } else { ", YouTube answers 503" })))
     });
     Ok(())
 }
@@ -1030,10 +1047,9 @@ async fn delete_account(c: &Client, handle: &str, o: Opts) -> Result<(), CliErro
         return Err(CliError::new(exit::GENERAL, "the server returned a different account, nothing changed"));
     }
     if !o.json {
-        println!("Server        {}", c.base);
-        print_account_summary(&account, None);
-        println!("Permanent deletion removes the profile, sync data, uploads, shares, follows and sign-ins.");
-        println!("The handle stays reserved for 30 days. This cannot be undone.");
+        print_account_summary(&account, None, Some(&c.base));
+        println!("\n{}", ui::warn("This permanently deletes the profile, sync data, uploads, shares, follows and sign-ins."));
+        println!("{}", ui::warn("It cannot be undone. The handle stays reserved for 30 days."));
     }
     if o.dry_run {
         let preview = serde_json::json!({
@@ -1042,7 +1058,7 @@ async fn delete_account(c: &Client, handle: &str, o: Opts) -> Result<(), CliErro
             "devices": account.devices.len(), "used_bytes": account.used_bytes,
             "followers": account.followers, "following": account.following,
         });
-        emit(o, &preview, || println!("Dry run. Nothing changed."));
+        emit(o, &preview, || println!("{} Nothing changed.", ui::warn("Dry run.")));
         return Ok(());
     }
     if !o.yes {
@@ -1050,7 +1066,7 @@ async fn delete_account(c: &Client, handle: &str, o: Opts) -> Result<(), CliErro
             return Err(CliError::new(exit::USAGE, "permanent account deletion requires confirmation")
                 .hint("Check the target with --dry-run. Pass --yes to confirm deletion without a prompt."));
         }
-        let typed = dialoguer::Input::<String>::new()
+        let typed = dialoguer::Input::<String>::with_theme(ui::theme())
             .with_prompt(format!("Type @{handle} to delete this account or press Enter to cancel"))
             .allow_empty(true)
             .interact_text()
@@ -1064,7 +1080,7 @@ async fn delete_account(c: &Client, handle: &str, o: Opts) -> Result<(), CliErro
     if !response.deleted || response.id != account.id || response.handle != handle {
         return Err(CliError::new(exit::GENERAL, "the server did not confirm deletion of the selected account"));
     }
-    emit(o, &response, || println!("Deleted @{handle} from {}.", c.base));
+    emit(o, &response, || println!("{}", ui::good(format!("Deleted @{handle} from {}.", c.base))));
     Ok(())
 }
 
@@ -1091,10 +1107,10 @@ async fn ban(server: Option<String>, cmd: BanCmd, o: Opts) -> Result<(), CliErro
     let preview: BansResponse = c.post("bans", &req).await?;
     if !o.json {
         if preview.changed.is_empty() {
-            println!("Already banned.");
+            println!("{}", ui::muted("Already banned."));
             return Ok(());
         }
-        println!("New bans:");
+        println!("{}", ui::title("New bans"));
         print_bans(&preview.changed);
     }
     if (o.dry_run && o.json) || !confirm(o, &what, " Banned clients get 403 on every request.")? {
@@ -1103,7 +1119,7 @@ async fn ban(server: Option<String>, cmd: BanCmd, o: Opts) -> Result<(), CliErro
     }
     req.dry_run = false;
     let r: BansResponse = c.post("bans", &req).await?;
-    emit(o, &r, || println!("Banned. Active at once here, on every location within a minute. Undo: glyph remote unban <id>"));
+    emit(o, &r, || println!("{} {}", ui::good("Banned."), ui::hint("Applies everywhere within a minute. Undo: `glyph unban <id>`")));
     Ok(())
 }
 
@@ -1114,84 +1130,96 @@ fn request(target: BanTarget, value: &str, opts: BanOpts) -> BanRequest {
 // ------------------------------------------------------------------ printing
 
 fn print_status(base: &str, s: &StatusResponse) {
-    println!("Server     {base}");
-    println!("Version    {} (protocol v{}, {})", s.server_version, s.protocol_version, s.platform);
+    println!("{} {}", ui::title(format!("Glyph server {}", s.server_version)), ui::muted(format!("(protocol v{}, {})", s.protocol_version, s.platform)));
+    let mut rows = vec![("Address", ui::accent(base))];
     if let Some(u) = s.uptime_s {
-        println!("Uptime     {}", uptime(u));
+        rows.push(("Uptime", uptime(u)));
     }
-    println!(
-        "Limits     {} req/min per client · YouTube {} units/day · {} import pages · {} MB/account",
-        s.limits.rate_limit_per_min, s.limits.youtube_daily_budget_units, s.limits.import_max_pages, s.limits.account_max_mb
-    );
+    rows.push(("Requests", format!("{} per minute and client", s.limits.rate_limit_per_min)));
+    rows.push(("YouTube", format!("{} units per day", s.limits.youtube_daily_budget_units)));
+    rows.push(("Imports", format!("{} pages", s.limits.import_max_pages)));
+    rows.push(("Space", format!("{} MB per account", s.limits.account_max_mb)));
     if s.limits.max_accounts > 0 {
-        println!("Accounts   max {}", s.limits.max_accounts);
+        rows.push(("Max accounts", s.limits.max_accounts.to_string()));
     }
     if let Some(min) = &s.limits.min_app_version {
-        println!("Min app    {min}");
+        rows.push(("Min app", min.clone()));
     }
-    println!("Companion  {}", if s.limits.companion_enabled { "on" } else { "off" });
-    println!("\nSources");
-    for p in &s.providers {
+    rows.push(("Companion", ui::on_off(s.limits.companion_enabled)));
+    ui::fields(rows);
+    println!("\n{}", ui::title("Sources"));
+    ui::fields(s.providers.iter().map(|p| {
         let state = match (p.enabled, p.skipped) {
-            (true, true) => "paused (error or quota, retries in a few minutes)",
-            (true, false) => "on",
-            (false, _) if p.needs_key => "off (no key: glyph remote keys set …)",
-            (false, _) => "off",
+            (true, true) => ui::warn("paused (error or quota, tries again in a few minutes)"),
+            (true, false) => ui::good("on"),
+            (false, _) if p.needs_key => ui::muted("off (needs a key)"),
+            (false, _) => ui::muted("off"),
         };
-        println!("  {:<18} {state}", p.name);
-    }
+        (&p.name, state)
+    }));
 }
 
 pub(crate) fn print_stats(s: &StatsResponse) {
+    println!("{}", ui::title("Usage"));
+    let mut rows = Vec::new();
     if let Some(u) = s.uptime_s {
-        println!("Uptime              {}", uptime(u));
+        rows.push(("Uptime", uptime(u)));
     }
     match &s.accounts {
         Some(a) => {
-            if s.max_accounts > 0 {
-                println!("Accounts            {} / {}", a.accounts, s.max_accounts);
-            } else {
-                println!("Accounts            {}", a.accounts);
-            }
-            println!("Devices             {}", a.devices);
-            println!("Active (1/7/30 d)   {} / {} / {}", a.active_1d, a.active_7d, a.active_30d);
+            rows.push(("Accounts", if s.max_accounts > 0 { format!("{} / {}", a.accounts, s.max_accounts) } else { a.accounts.to_string() }));
+            rows.push(("Devices", a.devices.to_string()));
+            rows.push(("Active (1/7/30 days)", format!("{} / {} / {}", a.active_1d, a.active_7d, a.active_30d)));
         }
-        None => println!("Accounts            not enabled on this server"),
+        None => rows.push(("Accounts", ui::muted("not enabled on this server"))),
     }
-    println!("Bans                {}", s.bans);
-    println!("Companion           {}", if s.companion_enabled { "on" } else { "off" });
-    println!("YouTube per day     {}", if s.youtube_per_day == 0 { "no limit".to_string() } else { s.youtube_per_day.to_string() });
+    rows.push(("Bans", s.bans.to_string()));
+    rows.push(("Companion", ui::on_off(s.companion_enabled)));
+    rows.push(("YouTube songs per day", ui::or_no_limit(s.youtube_per_day)));
+    ui::fields(rows);
     if let Some(c) = &s.cache {
-        println!("Cache               {}", serde_json::to_string(c).unwrap_or_default());
+        println!("\n{}", ui::title("Cache"));
+        ui::fields(ui::json_rows(&serde_json::json!(c)));
     }
 }
 
 fn print_limits(l: &Limits) {
-    println!("Account required               {}", l.require_account);
-    println!("Max accounts                    {}", if l.max_accounts == 0 { "no limit".to_string() } else { l.max_accounts.to_string() });
-    println!("Requests per minute per client  {}", l.rate_limit_per_min);
-    println!("YouTube units per day           {}", l.youtube_daily_budget_units);
-    println!("YouTube songs per user and day  {}", if l.youtube_per_day == 0 { "no limit".to_string() } else { l.youtube_per_day.to_string() });
-    println!("YouTube only for accounts       {}", l.youtube_require_account);
-    println!("Songs per playlist              {}", l.playlist_max_tracks);
-    println!("Space per account (MB)          {}", l.account_max_mb);
-    println!("Pages per playlist import       {}", l.import_max_pages);
-    println!("Min app version                 {}", l.min_app_version.as_deref().unwrap_or("every version"));
-    println!("Stable app version              {}", l.stable_app_version.as_deref().unwrap_or("GitHub decides"));
-    println!("Latest app version              {}", l.latest_app_version.as_deref().unwrap_or("newest"));
-    println!("yt-dlp companion                {}", if l.companion_enabled { "on" } else { "off" });
-    println!("AI assistants (MCP relay)       {}", if l.mcp_relay { "on" } else { "off" });
-    println!("Companion audio in R2 (days)    {}", l.audio_cache_days);
-    println!("R2 total ceiling (GB)          {}", l.audio_cache_max_gb);
-    println!("R2 working target (GB)         {:.3}", f64::from(l.audio_cache_max_gb) - 0.5);
-    println!("D1 database ceiling (MB)       {}", l.d1_max_mb);
-    println!("D1 working target (MB)         {}", l.d1_max_mb - 50.min(l.d1_max_mb/10));
+    let version = |v: &Option<String>, none: &str| v.clone().unwrap_or_else(|| ui::muted(none));
+    println!("{}", ui::title("Access"));
+    ui::fields([
+        ("Account required", ui::yes_no(l.require_account)),
+        ("Requests per minute and client", l.rate_limit_per_min.to_string()),
+        ("AI assistants (MCP)", ui::on_off(l.mcp_relay)),
+        ("Oldest app version", version(&l.min_app_version, "every version")),
+        ("Stable app version", version(&l.stable_app_version, "GitHub decides")),
+        ("Latest app version", version(&l.latest_app_version, "newest")),
+    ]);
+    println!("\n{}", ui::title("Accounts"));
+    ui::fields([
+        ("Max accounts", ui::or_no_limit(l.max_accounts)),
+        ("Space per account", format!("{} MB", l.account_max_mb)),
+        ("Songs per playlist", l.playlist_max_tracks.to_string()),
+        ("Pages per playlist import", l.import_max_pages.to_string()),
+    ]);
+    println!("\n{}", ui::title("YouTube"));
+    ui::fields([
+        ("Companion", ui::on_off(l.companion_enabled)),
+        ("Only for accounts", ui::yes_no(l.youtube_require_account)),
+        ("Songs per user and day", ui::or_no_limit(l.youtube_per_day)),
+        ("API units per day", l.youtube_daily_budget_units.to_string()),
+    ]);
+    println!("\n{}", ui::title("Cloudflare storage"));
+    let mut rows = vec![
+        ("Audio stays in R2", format!("{} days", l.audio_cache_days)),
+        ("R2 limit", format!("{} GB {}", l.audio_cache_max_gb, ui::muted(format!("(target {:.3} GB)", f64::from(l.audio_cache_max_gb) - 0.5)))),
+        ("D1 limit", format!("{} MB {}", l.d1_max_mb, ui::muted(format!("(target {} MB)", l.d1_max_mb - 50.min(l.d1_max_mb / 10))))),
+    ];
     if let Some(cf) = &l.cloudflare {
         use glyph_server_core::config::CloudflarePlan as P;
         let found = match cf.detected { Some(P::Paid) => "Paid", Some(P::Free) => "Free", _ => "not checked yet" };
-        let set = match l.cloudflare_plan { P::Auto => format!("auto (found: {found})"), P::Free => "free".into(), P::Paid => "paid".into() };
-        println!("Cloudflare plan                 {set}");
+        rows.push(("Plan", match l.cloudflare_plan { P::Auto => format!("auto (found: {found})"), P::Free => "free".into(), P::Paid => "paid".into() }));
     }
+    ui::fields(rows);
 }
 
 fn print_bans(bans: &[Ban]) {
@@ -1207,7 +1235,7 @@ fn print_bans(bans: &[Ban]) {
         let what = b.label.clone().unwrap_or_else(|| if b.kind == BanKind::Ip { b.value.clone() } else { format!("{}…", &b.value[..b.value.len().min(12)]) });
         let until = b.expires_at.map(|t| format!(" until {}", date(t))).unwrap_or_default();
         let reason = b.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
-        println!("  {:<11} {:<12} {what}{until}{reason}", b.id, kind);
+        println!("  {} {:<12} {what}{}", ui::accent(format!("{:<11}", b.id)), kind, ui::muted(format!("{until}{reason}")));
     }
 }
 
@@ -1305,7 +1333,7 @@ fn print_accounts_list(r: &AdminAccountsResponse, query: &str, server: &str) {
         return;
     }
     let w = r.accounts.iter().map(|a| a.handle.len() + 1).max().unwrap_or(6).max(6);
-    println!("  {:<w$}  {:<9} {:<9} {:<10} {:<10} {}", "HANDLE", "DEVICES", "SYNC", "LAST SEEN", "CREATED", "STATUS");
+    println!("{}", ui::title(format!("  {:<w$}  {:<9} {:<9} {:<10} {:<10} {}", "Handle", "Devices", "Sync", "Last seen", "Created", "Status")));
     for a in &r.accounts {
         let handle = format!("@{}", a.handle);
         let devs = format!("{}/{}", a.devices, a.device_limit);
@@ -1313,66 +1341,74 @@ fn print_accounts_list(r: &AdminAccountsResponse, query: &str, server: &str) {
         let seen = a.last_seen.map(date).unwrap_or_else(|| "-".into());
         let created = date(a.created_at);
         let status = match (a.banned, a.admin) {
-            (true, _) => "banned",
-            (false, true) => "admin",
-            (false, false) => "active",
+            (true, _) => ui::bad("banned"),
+            (false, true) => ui::accent("admin"),
+            (false, false) => ui::good("active"),
         };
         println!("  {handle:<w$}  {devs:<9} {sync:<9} {seen:<10} {created:<10} {status}");
     }
     let start = u64::from(r.offset) + 1;
     let end = u64::from(r.offset) + r.accounts.len() as u64;
-    println!("\nShowing {start}-{end} of {} account(s).", r.total);
+    println!("\n{}", ui::muted(format!("Showing {start}-{end} of {}", r.total)));
     if end < r.total {
         let filter = if query.is_empty() { String::new() } else if query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             format!(" -q {query}")
         } else {
             " -q <search>".into()
         };
-        println!("Next page: glyph accounts list{filter} --limit {} --offset {end} --server {server}", r.limit);
+        println!("{}", ui::hint(&format!("Next page: `glyph accounts list{filter} --limit {} --offset {end} --server {server}`", r.limit)));
     }
 }
 
-fn print_account_summary(a: &AdminAccount, cap_mb: Option<u32>) {
-    let own = match a.device_limit_set {
-        Some(_) => "own limit",
-        None => "server default",
-    };
-    println!("@{}  ({})", a.handle, a.id);
+fn print_account_summary(a: &AdminAccount, cap_mb: Option<u32>, server: Option<&str>) {
+    println!("{} {}", ui::title(format!("@{}", a.handle)), ui::muted(format!("({})", a.id)));
+    let mut rows = Vec::new();
+    if let Some(server) = server {
+        rows.push(("Server", ui::accent(server)));
+    }
     if a.banned {
-        println!("Status        banned");
+        rows.push(("Status", ui::bad("banned")));
     }
     if a.admin {
-        println!("Role          admin (dashboard in the app)");
+        rows.push(("Role", ui::accent("admin (dashboard in the app)")));
     }
     if a.companion_blocked {
-        println!("Companion     blocked");
+        rows.push(("Companion", ui::bad("blocked")));
     }
     if !a.badges.is_empty() {
-        println!("Badges        {}", a.badges.join(", "));
+        rows.push(("Badges", a.badges.join(", ")));
     }
     if let (Some(followers), Some(following)) = (a.followers, a.following) {
-        println!("Follows       {followers} followers, {following} following");
+        rows.push(("Follows", format!("{followers} followers, {following} following")));
     }
-    println!("Created       {}", date(a.created_at));
-    match cap_mb {
-        Some(mb) => println!("Storage       {} / {} MB", format_bytes(a.used_bytes), mb),
-        None => println!("Storage       {}", format_bytes(a.used_bytes)),
-    }
-    println!("Device limit  {} ({own})", a.device_limit);
-    println!("Devices       {}", a.devices.len());
+    rows.push(("Created", date(a.created_at)));
+    rows.push(("Storage", match cap_mb {
+        Some(mb) => format!("{} / {mb} MB", format_bytes(a.used_bytes)),
+        None => format_bytes(a.used_bytes),
+    }));
+    let own = if a.device_limit_set.is_some() { "own limit" } else { "server default" };
+    rows.push(("Devices", format!("{} of {} {}", a.devices.len(), a.device_limit, ui::muted(format!("({own})")))));
+    ui::fields(rows);
 }
 
 fn print_account(a: &AdminAccount, cap_mb: Option<u32>) {
-    print_account_summary(a, cap_mb);
+    print_account_summary(a, cap_mb, None);
+    if !a.devices.is_empty() {
+        println!("\n{}", ui::title("Devices"));
+    }
     for d in &a.devices {
         let ver = d.app_version.as_deref().map(|v| format!(" v{v}")).unwrap_or_default();
-        println!("  {:<20} {:<24} {:<8}{:<10} last seen {}", d.id, d.name, d.platform, ver, date(d.last_seen));
+        println!("  {:<20} {:<24} {:<8}{:<10} {}", d.id, d.name, d.platform, ver, ui::muted(format!("last seen {}", date(d.last_seen))));
         if let Some(h) = &d.hardware {
-            println!("  {:<20} hardware {h}", "");
+            println!("  {:<20} {}", "", ui::muted(format!("hardware {h}")));
         }
     }
     if !a.devices.is_empty() {
-        println!("\nSign one out: glyph remote accounts revoke {} <id>   Ban: glyph remote ban device {} <id>", a.handle, a.handle);
+        println!();
+        ui::fields([
+            ("Sign one out", ui::accent(format!("glyph accounts revoke {} <id>", a.handle))),
+            ("Ban one", ui::accent(format!("glyph ban device {} <id>", a.handle))),
+        ]);
     }
 }
 
@@ -1397,13 +1433,11 @@ pub async fn config(server: Option<String>, cmd: crate::config_cmd::ConfigCmd, o
             let (limits, keys) = tokio::try_join!(c.get::<Limits>("limits"), c.get::<KeysResponse>("keys"))?;
             let data = serde_json::json!({ "server": c.base, "limits": limits, "keys": keys.keys });
             emit(o, &data, || {
-                if let Some(map) = data["limits"].as_object() {
-                    for (k, v) in map { println!("{k:<28} {}", display(v)); }
-                }
-                for k in &keys.keys {
-                    println!("{:<28} {}", format!("keys.{}", k.name), if k.set { k.masked.as_deref().unwrap_or("set") } else { "-" });
-                }
-                println!("\nLive settings of {} apply at once.", c.base);
+                println!("{} {}\n", ui::title("Live settings"), ui::muted(format!("({})", c.base)));
+                let mut rows: Vec<(String, String)> = data["limits"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), display(v))).collect();
+                rows.extend(keys.keys.iter().map(|k| (format!("keys.{}", k.name), if k.set { ui::good(k.masked.as_deref().unwrap_or("set")) } else { ui::muted("not set") })));
+                ui::fields(rows);
+                println!("\n{}", ui::hint("Changes apply at once: `glyph config set <option> <value> --server <url>`"));
             });
             return Ok(());
         }
@@ -1433,7 +1467,7 @@ pub async fn config(server: Option<String>, cmd: crate::config_cmd::ConfigCmd, o
             return Err(CliError::new(exit::USAGE, "use config unset to remove a key"));
         }
         let r: SetKeysResponse = c.put("keys", &SetKeysRequest { values: BTreeMap::from([(name.to_string(), value)]) }).await?;
-        emit(o, &r, || println!("{} {name}. Active at once.", if unset { "Removed" } else { "Saved" }));
+        emit(o, &r, || println!("{} {}", ui::good(format!("{} {name}.", if unset { "Removed" } else { "Saved" })), ui::muted("Active at once.")));
         return Ok(());
     }
 
@@ -1474,21 +1508,20 @@ pub async fn overview(server: Option<String>, quick: bool, o: Opts) -> Result<()
     let base = selected_server(server)?;
     let Some(base) = base else {
         emit(o, &serde_json::json!({ "cli": cli, "server": null }), || {
-            println!("CLI        {cli}");
-            println!("Server     none selected (glyph remote login <url>, or --server <url>)");
+            ui::fields([("CLI", cli.to_owned()), ("Server", ui::warn("none selected"))]);
+            println!("\n{}", ui::hint("Sign in with `glyph login <url>`, or set one up with `glyph setup`"));
         });
         return Ok(());
     };
     let c = Client::connect(Some(base.clone())).await?;
     let (status, stats) = fetch_overview(&c, quick).await?;
     emit(o, &serde_json::json!({ "cli": cli, "server": base, "status": status, "stats": stats }), || {
-        println!("CLI        {cli}");
         print_status(&base, &status);
         if let Some(s) = &stats {
             println!();
             print_stats(s);
         }
-        println!("\nDeeper checks: glyph doctor (this machine), glyph check all --server {base}");
+        println!("\n{}", ui::hint(&format!("CLI {cli}. More checks: `glyph check all --server {base}`")));
     });
     Ok(())
 }
@@ -1566,20 +1599,20 @@ mod tests {
         #[derive(Parser)] struct Cli { #[command(flatten)] remote: super::RemoteArgs }
         for (value, expected) in [("true", true), ("false", false)] {
             let cli = Cli::try_parse_from(["test", "limits", "--require-account", value]).unwrap();
-            let super::RemoteCmd::Limits { require_account, .. } = cli.remote.cmd else { panic!("wrong command") };
-            assert_eq!(require_account, Some(expected));
+            let super::RemoteCmd::Limits(limits) = cli.remote.cmd else { panic!("wrong command") };
+            assert_eq!(limits.require_account, Some(expected));
         }
         assert!(Cli::try_parse_from(["test", "limits", "--require-account"]).is_err());
 
         let cli = Cli::try_parse_from(["test", "limits", "--playlist-max-tracks", "8000", "--youtube-per-day", "200"]).unwrap();
-        let super::RemoteCmd::Limits { playlist_max_tracks, youtube_per_day, .. } = cli.remote.cmd else { panic!("wrong command") };
-        assert_eq!((playlist_max_tracks, youtube_per_day), (Some(8000), Some(200)));
+        let super::RemoteCmd::Limits(limits) = cli.remote.cmd else { panic!("wrong command") };
+        assert_eq!((limits.playlist_max_tracks, limits.youtube_per_day), (Some(8000), Some(200)));
 
         for flag in ["--r2-max-gb", "--audio-max-gb"] {
             let args = Cli::try_parse_from(["test", "limits", "--d1-max-mb", "250", flag, "20"]).unwrap();
             match args.remote.cmd {
-                super::RemoteCmd::Limits { d1_max_mb, audio_max_gb, .. } => {
-                    assert_eq!((d1_max_mb, audio_max_gb), (Some(250), Some(20)));
+                super::RemoteCmd::Limits(limits) => {
+                    assert_eq!((limits.d1_max_mb, limits.audio_max_gb), (Some(250), Some(20)));
                 }
                 _ => panic!("wrong command"),
             }
@@ -1603,8 +1636,8 @@ mod tests {
             assert!(Cli::try_parse_from(args).is_ok());
         }
         let lim = Cli::try_parse_from(["t", "limits", "--max-accounts", "250", "--account-max-mb", "100", "--min-app-version", "0.13.0"]).unwrap();
-        let super::RemoteCmd::Limits { max_accounts, account_max_mb, min_app_version, .. } = lim.remote.cmd else { panic!("wrong command") };
-        assert_eq!((max_accounts, account_max_mb, min_app_version.as_deref()), (Some(250), Some(100), Some("0.13.0")));
+        let super::RemoteCmd::Limits(limits) = lim.remote.cmd else { panic!("wrong command") };
+        assert_eq!((limits.max_accounts, limits.account_max_mb, limits.min_app_version.as_deref()), (Some(250), Some(100), Some("0.13.0")));
     }
 
     #[test]

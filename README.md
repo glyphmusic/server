@@ -177,7 +177,7 @@ Workers Paid: the Worker finds its plan by itself. Once a day the scheduled run 
 D1 queries in one go; Free stops after 50, Paid answers all of them. On Paid one request may do
 more work: more album tracklists per artist page, more rating lookups, more live tag lookups
 for recommendations, and cache cleanup deletes up to 20,000 files a minute (Free: 3,000).
-Override the check with `glyph remote limits --cloudflare-plan free|paid` (back with `auto`)
+Override the check with `glyph limits --cloudflare-plan free|paid` (back with `auto`)
 or in the app under Server, Limits. The check needs saved limits; until then the Worker uses
 the Free budget. The native server has no such limits and always uses the larger budget.
 
@@ -316,8 +316,8 @@ the Cloudflare Worker with `GLYPH_DB` and `PUBLIC_ORIGIN`), enable the signed-in
 account requirement through the authenticated admin CLI:
 
 ```
-glyph remote limits --require-account true
-glyph remote limits --require-account false
+glyph limits --require-account true
+glyph limits --require-account false
 ```
 
 The setting is persisted with the other server limits. Worker locations pick up
@@ -384,8 +384,8 @@ MIT OR Apache-2.0, see `LICENSE-MIT` and `LICENSE-APACHE`.
 D1 and R2 have independent storage budgets. Configure both with the native CLI:
 
 ```sh
-glyph remote limits --server https://api.glyph.my --d1-max-mb 500 --r2-max-gb 10
-glyph remote limits --server https://api.glyph.my
+glyph limits --server https://api.glyph.my --d1-max-mb 500 --r2-max-gb 10
+glyph limits --server https://api.glyph.my
 ```
 
 `--audio-max-gb` remains an alias for `--r2-max-gb`. The JSON field

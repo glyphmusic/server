@@ -2,7 +2,8 @@
 //! Every option is listed with its default and the environment variable that
 //! overrides it; API keys are never printed, only whether they are set.
 
-use crate::{exit::{self, CliError}, remote::{emit, Opts}, settings::{self, FileConfig}};
+use crate::{exit::{self, CliError}, remote::{emit, Opts}, settings::{self, FileConfig}, ui};
+use anstream::{eprintln, println};
 use clap::Subcommand;
 use std::path::Path;
 
@@ -257,7 +258,7 @@ fn change<'a>(path: &'a Path, key: &str, value: Option<&str>, dry_run: bool) -> 
         .map_err(|_: toml::de::Error| "invalid configuration, check the setting types in server.toml")?;
     if !dry_run {
         for warning in settings::save(path, &cfg)? {
-            eprintln!("warning: {warning}");
+            eprintln!("{} {warning}", ui::warn("warning:"));
         }
     }
     Ok(result)
@@ -276,11 +277,20 @@ pub fn run(cmd: ConfigCmd, path: &Path, o: Opts) -> Result<(), CliError> {
                 println!("{}", serde_json::json!({"path":path, "settings":settings}));
             } else {
                 let width = settings.iter().map(|s| s.key.len()).max().unwrap_or_default();
-                println!("{}\n", path.display());
-                for s in settings {
-                    println!("{:width$}  {}  ({})\n{:width$}  {}", s.key, s.value, s.source, "", s.help);
+                println!("{} {}", ui::title("Options"), ui::muted(format!("({})", path.display())));
+                let (default, changed): (Vec<_>, Vec<_>) = settings.into_iter().partition(|s| s.source == "default");
+                if !changed.is_empty() {
+                    println!("\n{}", ui::title("Changed"));
+                    for s in changed {
+                        println!("  {:width$}  {}  {}", s.key, ui::accent(&s.value), ui::muted(ui::fit(&format!("({}) {}", s.source, s.help), width + s.value.len() + 6)));
+                    }
                 }
-                println!("\nChange with `glyph config set <option> <value>`, reset with `glyph config unset <option>`.");
+                println!("\n{}", ui::title("Default"));
+                let values = default.iter().map(|s| s.value.len()).max().unwrap_or_default();
+                for s in default {
+                    println!("  {:width$}  {:values$}  {}", s.key, s.value, ui::muted(ui::fit(s.help, width + values + 6)));
+                }
+                println!("\n{}", ui::hint("Change one with `glyph config set <option> <value>`, reset it with `glyph config unset <option>`."));
             }
             return Ok(());
         }
@@ -299,7 +309,7 @@ pub fn run(cmd: ConfigCmd, path: &Path, o: Opts) -> Result<(), CliError> {
             let value = match read_value(value, stdin)? {
                 Some(v) => v,
                 None if opt.kind == Kind::Secret && o.dry_run => "preview".to_owned(),
-                None if opt.kind == Kind::Secret && !o.json => dialoguer::Password::new()
+                None if opt.kind == Kind::Secret && !o.json => dialoguer::Password::with_theme(ui::theme())
                     .with_prompt(opt.key).interact().map_err(|e| e.to_string())?,
                 None => return Err(usage(format!("provide a value or pipe it to `glyph config set {} --stdin`", opt.key))),
             };
@@ -307,10 +317,10 @@ pub fn run(cmd: ConfigCmd, path: &Path, o: Opts) -> Result<(), CliError> {
         }
     };
     emit(o, &edit, || {
-        println!("{}: {} -> {}", edit.key, edit.previous.as_deref().unwrap_or("unset"), edit.value.as_deref().unwrap_or("unset"));
-        if o.dry_run { println!("Dry run for {}. Nothing changed.", path.display()); }
-        else { println!("Saved to {}. Restart the server to apply.", path.display()); }
-        if let Some(name) = edit.overridden_by { println!("Note that {name} overrides this setting."); }
+        println!("  {}  {} -> {}", edit.key, ui::muted(edit.previous.as_deref().unwrap_or("unset")), ui::accent(edit.value.as_deref().unwrap_or("unset")));
+        if o.dry_run { println!("{} Nothing changed in {}.", ui::warn("Dry run."), path.display()); }
+        else { println!("{} {}", ui::good("Saved."), ui::muted(format!("Restart the server to apply ({}).", path.display()))); }
+        if let Some(name) = edit.overridden_by { println!("{} {name} overrides this setting.", ui::warn("note:")); }
     });
     Ok(())
 }

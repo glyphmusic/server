@@ -778,7 +778,7 @@ impl Server {
             }
             BanTarget::Hardware => {
                 if value.len() != 64 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(ApiErr::bad_request("use the 64-character hardware hash from `glyph remote accounts show`"));
+                    return Err(ApiErr::bad_request("use the 64-character hardware hash from `glyph accounts show`"));
                 }
                 wanted.push((BanKind::Hardware, value.to_ascii_lowercase(), None, None));
             }
@@ -795,7 +795,7 @@ impl Server {
                 }
                 let chosen: Vec<_> = devices.iter().filter(|d| b.target == BanTarget::Account || b.device.as_deref() == Some(d.id.as_str())).collect();
                 if b.target == BanTarget::Device && chosen.is_empty() {
-                    return Err(ApiErr::not_found("no such device on this account (see glyph remote accounts show)"));
+                    return Err(ApiErr::not_found("no such device on this account (see glyph accounts show)"));
                 }
                 for d in chosen {
                     let l = Some(format!("{label} / {}", d.name));
@@ -857,7 +857,7 @@ impl Server {
         };
         let changed: Vec<_> = list.bans.iter().filter(|&x| hit(x)).cloned().collect();
         if changed.is_empty() {
-            return Err(ApiErr::not_found("no ban matches; list them with glyph remote ban list"));
+            return Err(ApiErr::not_found("no ban matches; list them with glyph ban list"));
         }
         if !b.dry_run {
             list.bans.retain(|x| !hit(x));

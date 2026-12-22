@@ -1,5 +1,5 @@
 //! In-memory ring buffer of the most recent log lines, served by
-//! `GET /admin/v1/logs` and `glyph-server remote logs`. Lines are also
+//! `GET /admin/v1/logs` and `glyph logs`. Lines are also
 //! printed to stderr. Nothing secret is ever logged: request lines contain
 //! method, path (no query string, no IP) and status only.
 
@@ -62,7 +62,15 @@ pub struct LineWriter {
 impl Write for LineWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.pending.extend_from_slice(data);
-        let _ = std::io::stderr().write_all(data);
+        // Only a terminal gets colors; files, journald and the buffer stay plain.
+        if crate::ui::stderr_color() {
+            let text = String::from_utf8_lossy(data);
+            let line = text.trim_end_matches('\n');
+            let end = &text[line.len()..];
+            let _ = anstream::stderr().write_all(format!("{}{end}", crate::ui::log_line(line)).as_bytes());
+        } else {
+            let _ = std::io::stderr().write_all(data);
+        }
         Ok(data.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {

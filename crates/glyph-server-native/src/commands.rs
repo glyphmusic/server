@@ -1,5 +1,6 @@
 //! Searchable reference generated from the same argument definitions as the parser.
-use crate::{remote::Opts, Cli};
+use crate::{remote::Opts, ui, Cli};
+use anstream::println;
 use clap::{Arg, Command, CommandFactory};
 use serde::Serialize;
 
@@ -105,29 +106,13 @@ pub fn print(query: &[String], opts: Opts) {
         );
         return;
     }
-    // Keep distinct commands like `remote status` and `remote update`. Show the short
-    // forms of shared commands once, unless the search matched only their remote form.
-    let paths = entries
-        .iter()
-        .map(|e| e.path.clone())
-        .collect::<std::collections::HashSet<_>>();
-    entries.retain(|e| {
-        let Some(remote) = e.path.strip_prefix("glyph remote ") else {
-            return true;
-        };
-        match remote.split_whitespace().next() {
-            Some("login" | "logout" | "stats" | "accounts" | "logs") => !paths.contains(&format!("glyph {remote}")),
-            Some("list") => !paths.contains("glyph servers"),
-            _ => true,
-        }
-    });
     if entries.is_empty() {
-        println!("No matching commands. Run `glyph commands` to list them all.");
+        println!("No matching commands. {}", ui::hint("Run `glyph commands` to list them all."));
     } else {
         let width = entries.iter().map(|e| e.path.len()).max().unwrap_or_default();
         for entry in entries {
-            println!("{:width$}  {}", entry.path, entry.about);
+            println!("{}  {}", ui::accent(format!("{:width$}", entry.path)), entry.about);
         }
-        println!("\nAdd --help to a command for its arguments, or use `glyph commands --json`.");
+        println!("\n{}", ui::hint("Add `--help` to a command for its arguments, or use `glyph commands --json`."));
     }
 }

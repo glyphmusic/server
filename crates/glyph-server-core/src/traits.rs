@@ -291,6 +291,7 @@ impl CommandRunner for NoCommands {
 }
 
 /// Everything a request handler needs.
+#[derive(Clone)]
 pub struct Services {
     pub http: Arc<dyn HttpClient>,
     pub cache: Arc<dyn Cache>,

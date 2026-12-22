@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.4 - 2026-12-22
+
+- CLI JSON output includes the User-Agent needed to consume a resolved stream URL from an external r-dlp process.
+
 ## 0.3.3 - 2026-12-14
 
 - Update Serde to 1.0.230 and refresh the Windows dependency lock.

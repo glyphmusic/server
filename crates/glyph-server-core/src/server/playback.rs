@@ -18,17 +18,24 @@ pub(super) async fn resolve(server: &Server, svc: &Services, req: &Request, memb
     let priority = r.priority.clone();
     // Web players use provider URLs and the YouTube iframe directly.
     let direct = matches!(req.query.get("direct"), Some("1" | "true"));
-    let mut resolved = if member {
-        let mut response = resolver::resolve(svc, r).await;
-        if svc.config.proxy_audio && !direct { crate::media::proxy_playback(&mut response); }
-        response
-    } else {
-        resolver::resolve_guest(svc, r, direct).await
+    let lookup = async {
+        if member {
+            let mut response = resolver::resolve(svc, r).await;
+            if svc.config.proxy_audio && !direct { crate::media::proxy_playback(&mut response); }
+            response
+        } else {
+            resolver::resolve_guest(svc, r, direct).await
+        }
     };
     // Not part of the cached answer: hints change independently.
-    resolved.youtube_hint = crate::hints::lookup(svc, &wanted).await;
+    let (mut resolved, hint) = futures::join!(lookup, crate::hints::lookup(svc, &wanted));
+    resolved.youtube_hint = hint;
     if resolved.source.is_some() {
-        crate::availability::clear(server.accounts.as_deref(), svc, &wanted).await;
+        // The song is waiting for this answer; the mark is for other listeners.
+        let (accounts, shared) = (server.accounts.clone(), server.services());
+        svc.rt.defer(Box::pin(async move {
+            crate::availability::clear(accounts.as_deref(), &shared, &wanted).await;
+        })).await;
         resolved.unavailable = false;
     } else if !youtube_only && resolver::has_healthy_provider(svc, &priority).await {
         crate::availability::mark(server.accounts.as_deref(), svc, &wanted, Some("no_source")).await;

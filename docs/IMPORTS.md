@@ -4,7 +4,7 @@ The server operator sets the maximum number of songs per playlist. The default
 is 5,000. Change it through the authenticated management API or CLI:
 
 ```sh
-glyph-server remote limits --playlist-max-tracks 8000
+glyph limits --playlist-max-tracks 8000
 ```
 
 The setting accepts 1–50,000 songs. For a native server it is also available as

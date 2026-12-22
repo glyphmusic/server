@@ -3,6 +3,8 @@
 
 use crate::platform::ReqwestClient;
 use crate::settings::{self, Settings};
+use crate::ui;
+use anstream::println;
 use glyph_server_core::admin::auth;
 use glyph_server_core::Config;
 
@@ -59,18 +61,27 @@ impl Report {
                 })
             );
         } else {
-            let mut section = "";
+            println!("{}\n", ui::title(format!("glyph {} doctor{}", env!("CARGO_PKG_VERSION"), if offline { " (offline)" } else { "" })));
+            let width = self.checks.iter().map(|c| c.section.len()).max().unwrap_or_default();
             for c in self.checks {
-                if c.section != section {
-                    section = c.section;
-                    println!("\n{section}");
-                }
-                println!("  {:7}  {}", c.status, c.message);
+                // Only the status word is loud, and passing rows step back.
+                let (status, message) = match c.status {
+                    "ok" => (ui::good("ok  "), ui::muted(c.message)),
+                    "warning" => (ui::warn("warn"), c.message),
+                    _ => (ui::bad("fail"), c.message),
+                };
+                println!("  {status}  {:width$}  {message}", c.section);
                 if let Some(fix) = c.fix {
-                    println!("           {fix}");
+                    println!("        {:width$}  {}", "", ui::hint(&fix));
                 }
             }
-            println!("\n{failures} failed, {warnings} warnings.");
+            let count = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+            println!("\n{}", match (failures, warnings) {
+                (0, 0) => ui::good("No problems found."),
+                (0, w) => ui::warn(format!("No problems found, {}.", count(w, "warning"))),
+                (f, 0) => ui::bad(format!("{} found.", count(f, "problem"))),
+                (f, w) => ui::bad(format!("{} found, {}.", count(f, "problem"), count(w, "warning"))),
+            });
         }
         ok
     }
@@ -92,13 +103,7 @@ pub async fn run(s: &Settings, offline: bool, json: bool) -> bool {
         section: "Config",
         checks: Vec::new(),
     };
-    if !json {
-        println!(
-            "glyph {} doctor{}",
-            env!("CARGO_PKG_VERSION"),
-            if offline { " (offline)" } else { "" }
-        );
-    }
+    let busy = ui::busy("Checking");
     if s.config_path.exists() {
         r.ok(format!("{} found", s.config_path.display()));
         if settings::is_world_readable(&s.config_path) {
@@ -160,7 +165,7 @@ pub async fn run(s: &Settings, offline: bool, json: bool) -> bool {
             r.fail(
                 format!("{} key: {}", id.display_name(), o.message),
                 format!(
-                    "fix it with `glyph remote keys set` or edit {}",
+                    "fix it with `glyph keys set` or edit {}",
                     s.config_path.display()
                 ),
             );
@@ -196,7 +201,7 @@ pub async fn run(s: &Settings, offline: bool, json: bool) -> bool {
     match &s.admin_password_hash {
         None => r.warn(
             "off (no admin password)",
-            "run `glyph setup` to set one, then use `glyph remote`",
+            "run `glyph setup` to set one, then sign in with `glyph login <url>`",
         ),
         Some(h) if auth::is_valid_hash(h) => r.ok("on"),
         Some(_) => r.fail(
@@ -209,7 +214,7 @@ pub async fn run(s: &Settings, offline: bool, json: bool) -> bool {
     match local {
         None => r.warn(
             format!("nothing is listening on {} yet", s.bind),
-            "start it with `glyph-server` or `glyph service install`",
+            "start it with `glyph serve` or `glyph service install`",
         ),
         Some(Ok(h)) => r.ok(format!("server {} is running on {}", h.server_version, s.bind)),
         Some(Err(_)) if s.tls.is_some() => r.ok(format!("{} is in use (HTTPS configured)", s.bind)),
@@ -254,5 +259,6 @@ pub async fn run(s: &Settings, offline: bool, json: bool) -> bool {
             ),
         }
     }
+    drop(busy);
     r.finish(offline, json)
 }

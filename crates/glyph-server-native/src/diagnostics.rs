@@ -172,22 +172,20 @@ pub async fn maintenance(
     }
 }
 pub fn print(status: &CompanionStatus) {
-    println!("Companion {} ({})", status.version, status.target);
-    println!("Enabled: {}  Ready: {}", status.enabled, status.ready);
+    use crate::ui;
+    let mut rows = vec![
+        ("Companion", format!("{} {}", status.version, ui::muted(format!("({})", status.target)))),
+        ("Enabled", ui::yes_no(status.enabled)),
+        ("Ready", if status.ready { ui::good("yes") } else { ui::warn("no") }),
+    ];
     for (name, tool) in [
         ("r-dlp", &status.r_dlp),
         ("yt-dlp", &status.yt_dlp),
         ("FFmpeg", &status.ffmpeg),
     ] {
-        println!(
-            "{name}: {}{}",
-            tool.version.as_deref().unwrap_or("not available"),
-            if tool.configured {
-                ""
-            } else {
-                " (not selected for the companion)"
-            }
-        );
+        let version = tool.version.clone().unwrap_or_else(|| ui::warn("not available"));
+        let note = if tool.configured { String::new() } else { ui::muted(" (not selected for the companion)") };
+        rows.push((name, format!("{version}{note}")));
     }
-    println!("Tool versions describe installed executables; persistent workers are reloaded after a managed r-dlp update.");
+    ui::fields(rows);
 }

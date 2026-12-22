@@ -1,6 +1,7 @@
 'use strict';
 const {spawnSync}=require('node:child_process');
 const path=require('node:path');
+const ui=require('./ui.cjs');
 function docker(args,{capture=false,optional=false}={}) {
   const result=spawnSync('docker',args,{encoding:'utf8',stdio:capture?['ignore','pipe','pipe']:'inherit',maxBuffer:4*1024*1024});
   if(result.error || result.status!==0) {
@@ -29,7 +30,8 @@ function manage(dir,apply,{run=docker}={}) {
     || run(['exec',id,'glyph-server','--version'],{capture:true});
   const rdlp=run(['exec',id,'r-dlp','--version'],{capture:true,optional:true});
   const health=state.State.Health?.Status;
-  console.log(`Companion: ${glyph}\nr-dlp: ${rdlp||'not installed'}\nImage: ${state.Image}\n${apply?'Pulled configured image is running.':'Container is running.'} Health: ${health||'no healthcheck configured'}`);
+  for(const [label,value] of [['Companion',glyph],['r-dlp',rdlp||ui.warn('not installed')],['Image',state.Image],['State',ui.good(apply?'updated and running':'running')],['Health',health||'no healthcheck configured']])
+    console.log(`  ${ui.muted(label.padEnd(9))}  ${value}`);
   return {glyph,rdlp,image:state.Image,health};
 }
 module.exports={manage,docker};

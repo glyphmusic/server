@@ -2,6 +2,8 @@
 //! rely on these numbers; they are listed in the CLI reference
 //! (https://docs.glyph.my/self-hosting/cli#exit-codes), so never reuse one.
 
+use crate::ui;
+use anstream::{eprintln, println};
 use serde::Serialize;
 
 pub const GENERAL: i32 = 1;
@@ -83,12 +85,10 @@ pub fn fail(e: CliError, json: bool) -> ! {
         let out = Out { error: Inner { code: e.code, kind: e.kind(), message: &e.msg, hint: e.hint.as_deref() } };
         println!("{}", serde_json::to_string(&out).unwrap_or_default());
     } else {
-        eprintln!("error: {}", e.msg);
+        let label = if e.code == CANCELLED { ui::warn("cancelled:") } else { ui::bad("error:") };
+        eprintln!("{label} {}", e.msg.trim_start_matches("cancelled, "));
         if let Some(h) = &e.hint {
-            eprintln!("help: {h}");
-        }
-        if e.code != CANCELLED {
-            eprintln!("docs: {}/self-hosting/cli#exit-codes", glyph_server_core::site::docs_url());
+            eprintln!("{} {}", ui::muted("help:"), ui::hint(h));
         }
     }
     std::process::exit(e.code);

@@ -833,7 +833,13 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
         else if path == "/internal/resolve" { RESOLVE_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16))) }
         else if path == "/internal/lyrics" || path == "/internal/surround" { LYRICS_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16))) }
         else { SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))) };
-    let Ok(_permit) = slots.clone().try_acquire_owned() else { return plain(StatusCode::TOO_MANY_REQUESTS, "busy, retry later") };
+    let permit = if path.starts_with("/internal/audio/") {
+        // A song just clicked: one of the other transfers usually ends at once.
+        tokio::time::timeout(std::time::Duration::from_millis(1500), slots.clone().acquire_owned()).await.ok().and_then(Result::ok)
+    } else {
+        slots.clone().try_acquire_owned().ok()
+    };
+    let Some(_permit) = permit else { return plain(StatusCode::TOO_MANY_REQUESTS, "busy, retry later") };
     let svc = server.services();
     if let Some(id) = path.strip_prefix("/internal/audio/") {
         if method != Method::Get || !glyph_server_core::media::valid_video_id(id) { return plain(StatusCode::BAD_REQUEST, "invalid video request"); }

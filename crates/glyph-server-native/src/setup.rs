@@ -2,8 +2,10 @@
 //! scripts/Docker) that writes `server.toml`.
 
 use crate::settings::{self, FileConfig, FileKeys, FileTls};
+use crate::ui;
+use anstream::println;
 use clap::{Args, ValueEnum};
-use dialoguer::{Confirm, Input, Password, Select};
+use dialoguer::{Confirm, Input, MultiSelect, Password, Select};
 use glyph_protocol::ProviderId;
 use glyph_server_core::admin::{auth, keytest};
 use glyph_server_core::{HttpClient, Secrets};
@@ -224,41 +226,46 @@ fn prompt_err(e: dialoguer::Error) -> String {
 /// Ask for the keys of every provider the user wants, testing each live.
 /// `secrets` is updated in place. Shared with `cloudflare setup`.
 pub async fn ask_provider_keys(http: &dyn HttpClient, secrets: &mut Secrets, run_tests: bool) -> Result<(), String> {
-    println!("\nProviders. Audius, Deezer, Internet Archive and LRCLIB need no key and are always on.");
-    println!("The others are optional: press Enter to skip any you do not have; you can add them later\n(`glyph remote keys set <provider>`).");
-    for help in PROVIDER_HELP.iter() {
+    println!("\n{}", ui::title("Music sources"));
+    println!("{}", ui::hint("Audius, Deezer, Internet Archive and LRCLIB always work. The others need your own free key."));
+    println!("{}", ui::hint("You can add them later with `glyph config set <key>`."));
+    let names: Vec<_> = PROVIDER_HELP.iter().map(|h| {
+        let have = h.fields.iter().all(|(k, _)| secrets.get(k).is_some());
+        format!("{}{}", h.id.display_name(), if have { " (already set)" } else { "" })
+    }).collect();
+    let picked = MultiSelect::with_theme(ui::theme())
+        .with_prompt("Which keys do you want to add now? (Space picks, Enter goes on)")
+        .items(&names)
+        .interact()
+        .map_err(prompt_err)?;
+    for help in picked.into_iter().map(|i| &PROVIDER_HELP[i]) {
         let name = help.id.display_name();
-        println!("\n{name}: {}\n  Get it here: {}", help.what, help.url);
-        let have = help.fields.iter().all(|(k, _)| secrets.get(k).is_some());
-        let prompt = if have { format!("{name} is already set. Replace it?") } else { format!("Set up {name} now?") };
-        if !Confirm::new().with_prompt(prompt).default(false).interact().map_err(prompt_err)? {
-            continue;
-        }
+        println!("\n{}\n{}\n{} {}", ui::title(name), help.what, ui::muted("Get it here:"), ui::accent(help.url));
         loop {
             let mut candidate = secrets.clone();
             for (key, label) in help.fields {
-                let v = Password::new().with_prompt(format!("{label} (input is hidden)")).allow_empty_password(true).interact().map_err(prompt_err)?;
+                let v = Password::with_theme(ui::theme()).with_prompt(format!("{label} (input is hidden)")).allow_empty_password(true).interact().map_err(prompt_err)?;
                 if !v.trim().is_empty() {
                     candidate.set(key, Some(v));
                 }
             }
             if help.fields.iter().any(|(k, _)| candidate.get(k).is_none()) {
-                println!("Skipped {name}: not all values were entered.");
+                println!("{}", ui::warn(format!("Skipped {name}: not all values were entered.")));
                 break;
             }
             if !run_tests {
                 *secrets = candidate;
                 break;
             }
-            print!("Testing {name} ... ");
+            let busy = ui::busy("Testing the key");
             let o = keytest::test_provider(http, &candidate, help.id).await;
-            println!("{}", if o.ok { "OK" } else { "FAILED" });
-            println!("  {}", o.message);
+            drop(busy);
+            println!("{}", key_result(name, &o));
             if o.ok {
                 *secrets = candidate;
                 break;
             }
-            let choice = Select::new()
+            let choice = Select::with_theme(ui::theme())
                 .with_prompt("What now?")
                 .items(&["Enter the key again", "Save it anyway", "Skip this provider"])
                 .default(0)
@@ -277,20 +284,27 @@ pub async fn ask_provider_keys(http: &dyn HttpClient, secrets: &mut Secrets, run
     Ok(())
 }
 
+/// `ok  Jamendo  message` for a tested key.
+pub fn key_result(name: &str, o: &keytest::Outcome) -> String {
+    let (status, message) = if o.ok { (ui::good("ok  "), ui::muted(&o.message)) } else { (ui::bad("fail"), o.message.clone()) };
+    format!("  {status}  {name}  {message}")
+}
+
 pub fn ask_admin_password() -> Result<Option<String>, String> {
-    println!("\nRemote administration lets you manage this server from any computer with `glyph remote ...`.");
-    if !Confirm::new().with_prompt("Turn it on? (recommended)").default(true).interact().map_err(prompt_err)? {
+    println!("\n{}", ui::title("Remote administration"));
+    println!("{}", ui::hint("Lets you manage this server from any computer after `glyph login <url>`."));
+    if !Confirm::with_theme(ui::theme()).with_prompt("Turn it on? (recommended)").default(true).interact().map_err(prompt_err)? {
         return Ok(None);
     }
     loop {
-        let pw = Password::new()
+        let pw = Password::with_theme(ui::theme())
             .with_prompt("Choose an admin password (at least 10 characters)")
             .with_confirmation("Repeat the password", "The two passwords do not match, try again")
             .interact()
             .map_err(prompt_err)?;
         match hash_new_password(&pw) {
             Ok(h) => return Ok(Some(h)),
-            Err(p) => println!("Please choose another password: {p}."),
+            Err(p) => println!("{}", ui::warn(format!("Please choose another password: {p}."))),
         }
     }
 }
@@ -306,7 +320,7 @@ pub async fn run(config_path: PathBuf, args: SetupArgs, http: &dyn HttpClient, j
         if args.non_interactive || !std::io::stdin().is_terminal() {
             return Err(format!("{} already exists; use --force to overwrite it", config_path.display()));
         }
-        let ok = Confirm::new()
+        let ok = Confirm::with_theme(ui::theme())
             .with_prompt(format!("{} already exists. Overwrite it?", config_path.display()))
             .default(false)
             .interact()
@@ -324,7 +338,7 @@ pub async fn run(config_path: PathBuf, args: SetupArgs, http: &dyn HttpClient, j
                 if json {
                     checks.push(serde_json::json!({"provider":id, "ok":o.ok, "message":o.message}));
                 } else {
-                    println!("{}: {} {}", id.display_name(), if o.ok { "OK" } else { "FAILED" }, o.message);
+                    println!("{}", key_result(id.display_name(), &o));
                 }
             }
         }
@@ -345,39 +359,47 @@ pub async fn run(config_path: PathBuf, args: SetupArgs, http: &dyn HttpClient, j
         println!("{}", serde_json::json!({"path":abs, "admin":cfg.admin.password_hash.is_some(), "checks":checks, "warnings":warnings}));
         return Ok(());
     }
-    for w in warnings { println!("warning: {w}"); }
-    println!("\nSaved {} (readable only by you).", abs.display());
-    println!("\nNext steps:");
-    println!("  1. Start the server:        glyph-server --config {}", abs.display());
-    println!("  2. Keep it running forever: glyph service install --config {}", abs.display());
-    println!("  3. Check everything:        glyph doctor --config {}", abs.display());
+    for w in warnings { println!("{} {w}", ui::warn("warning:")); }
+    println!("\n{} {}", ui::good("Saved."), ui::muted(format!("{} (readable only by you)", abs.display())));
+    // The default file in this folder needs no --config.
+    let here = config_path == settings::default_config_path();
+    let quoted = if abs.display().to_string().contains(' ') { format!("\"{}\"", abs.display()) } else { abs.display().to_string() };
+    let flag = if here { String::new() } else { format!(" --config {quoted}") };
+    println!("\n{}", ui::title("Next"));
+    let mut next = vec![
+        ("Start the server", ui::accent(format!("glyph serve{flag}"))),
+        ("Start it at boot", ui::accent(format!("glyph service install{flag}"))),
+        ("Check everything", ui::accent(format!("glyph doctor{flag}"))),
+    ];
     if cfg.admin.password_hash.is_some() {
-        println!("  4. Manage it remotely:      glyph remote login <your server URL>");
+        next.push(("Manage it from anywhere", ui::accent("glyph login <your server URL>")));
     }
+    ui::fields(next);
     Ok(())
 }
 
 async fn interactive(http: &dyn HttpClient, args: &SetupArgs) -> Result<Answers, String> {
-    println!("Welcome to glyph setup. Press Enter to accept the suggestion in [brackets].\n");
+    println!("{}", ui::title("Glyph server setup"));
+    println!("{}\n", ui::muted("Press Enter to accept a suggestion."));
     let modes = [
         "Cloudflare Tunnel (recommended: no router settings, free HTTPS)",
         "Built-in HTTPS with my own domain (Let's Encrypt, needs ports 80/443 open)",
         "Behind my own reverse proxy (Caddy, nginx, ...)",
         "Only on this computer / my home network for now",
     ];
-    let pick = Select::new().with_prompt("How will the Glyph app reach this server?").items(&modes).default(0).interact().map_err(prompt_err)?;
+    let pick = Select::with_theme(ui::theme()).with_prompt("How will the Glyph app reach this server?").items(&modes).default(0).interact().map_err(prompt_err)?;
     let mode = [Mode::Tunnel, Mode::Tls, Mode::Proxy, Mode::Local][pick];
 
     let (mut tls_domain, mut tls_email) = (args.tls_domain.clone(), args.tls_email.clone());
     if mode == Mode::Tls {
         tls_domain = Some(
-            Input::<String>::new()
+            Input::<String>::with_theme(ui::theme())
                 .with_prompt("Your domain (its DNS A/AAAA record must point to this machine)")
                 .validate_with(|s: &String| if s.contains('.') && !s.contains('/') && !s.contains(' ') { Ok(()) } else { Err("enter a domain like glyph.example.com") })
                 .interact_text()
                 .map_err(prompt_err)?,
         );
-        let e = Input::<String>::new().with_prompt("E-mail for Let's Encrypt expiry notices (optional)").allow_empty(true).interact_text().map_err(prompt_err)?;
+        let e = Input::<String>::with_theme(ui::theme()).with_prompt("E-mail for Let's Encrypt expiry notices (optional)").allow_empty(true).interact_text().map_err(prompt_err)?;
         tls_email = Some(e).filter(|e| !e.trim().is_empty());
     }
 
@@ -386,7 +408,7 @@ async fn interactive(http: &dyn HttpClient, args: &SetupArgs) -> Result<Answers,
         Mode::Local => "0.0.0.0:8787",
         _ => "127.0.0.1:8787",
     };
-    let listen = Input::<String>::new()
+    let listen = Input::<String>::with_theme(ui::theme())
         .with_prompt("Address and port to listen on")
         .default(args.listen.clone().unwrap_or_else(|| default_listen.to_string()))
         .validate_with(|s: &String| validate_listen(s).map(|_| ()))
@@ -401,7 +423,7 @@ async fn interactive(http: &dyn HttpClient, args: &SetupArgs) -> Result<Answers,
             Mode::Proxy => "Public URL, e.g. https://glyph.example.com (Enter to add it later)",
             _ => "Public URL (Enter to skip)",
         };
-        let u = Input::<String>::new()
+        let u = Input::<String>::with_theme(ui::theme())
             .with_prompt(hint)
             .allow_empty(true)
             .validate_with(|s: &String| if s.trim().is_empty() { Ok(()) } else { validate_public_url(s).map(|_| ()) })
@@ -420,7 +442,7 @@ async fn interactive(http: &dyn HttpClient, args: &SetupArgs) -> Result<Answers,
 pub fn hash_password_cli(from_env: Option<String>) -> Result<String, String> {
     let pw = match from_env {
         Some(p) => p,
-        None if std::io::stdin().is_terminal() => Password::new()
+        None if std::io::stdin().is_terminal() => Password::with_theme(ui::theme())
             .with_prompt("Admin password")
             .with_confirmation("Repeat the password", "The two passwords do not match")
             .interact()

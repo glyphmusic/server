@@ -1,6 +1,12 @@
-## Unreleased
+## 0.19.0 - 2026-12-22
 
+- The CLI is easier to read. Output uses a few colors (green works, yellow needs a look, red failed), aligned rows and a waiting line for slow requests. Pipes and files stay plain, and `--no-color` or `NO_COLOR` turns colors off.
+- `glyph help` shows the most used commands in groups and `glyph help all` lists everything. `glyph` alone shows what to do first when nothing is set up on this computer. Use `glyph serve` to start a server with default settings.
+- Commands for a running server work without `remote`: `glyph ban`, `unban`, `limits`, `keys`, `cache`, `mcp` and `use`. The long forms still work.
+- `glyph setup` asks once which music source keys you want to add instead of asking for every source.
 - Guests use enabled full-track providers first and the official YouTube player as a fallback, including on public playlist links. YouTube media streams and all music downloads now require a signed-in account.
+- Song lookups answer sooner: a known YouTube video no longer goes through the companion, side work runs after the answer, and guests' sources are searched together.
+- Songs played in the apps are kept in the R2 audio cache again. The apps ask for parts of a file, and those plays were never stored, so every play went back to the companion.
 
 ## 0.18.7 - 2026-12-21
 

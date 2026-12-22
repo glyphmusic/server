@@ -998,7 +998,7 @@ impl Accounts {
             if self.store.delete_device(&u.id, &d.id).await.map_err(store_err)? { removed += 1; }
         }
         if removed == 0 && device.is_some() {
-            return Err(ApiErr::not_found("no such device on this account (see glyph remote accounts show)"));
+            return Err(ApiErr::not_found("no such device on this account (see glyph accounts show)"));
         }
         self.admin_account(handle, bans, now).await
     }

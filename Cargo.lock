@@ -1428,14 +1428,14 @@ dependencies = [
 
 [[package]]
 name = "glyph-errors"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "glyph-protocol"
-version = "0.20.6"
+version = "0.21.0"
 dependencies = [
  "minisign-verify",
  "serde",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-core"
-version = "0.18.7"
+version = "0.19.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1467,8 +1467,9 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-native"
-version = "0.18.7"
+version = "0.19.0"
 dependencies = [
+ "anstream",
  "async-trait",
  "axum",
  "axum-server",
@@ -1507,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-server-worker"
-version = "0.18.7"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "console_error_panic_hook",

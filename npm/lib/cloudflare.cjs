@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
 const pkg = require('../package.json');
+const ui = require('./ui.cjs');
 function wrangler(args,{capture=false}={}) {
   let command='npx', prefix=[];
   if(process.platform==='win32') {
@@ -105,8 +106,8 @@ async function deploy(file,{run=wrangler,copy=copyPayload,healthFetch=fetch}={})
     const health=await response.json();
     if(!response.ok || health.server_version!==pkg.version) throw new Error(`Deployed, but running version ${health.server_version||'unknown'} does not match ${pkg.version}; verify before retrying.`);
     if(config?.d1_databases?.some(db=>db.binding==='GLYPH_DB') && !health.accounts) throw new Error('Deployed, but accounts are unavailable. Check PUBLIC_ORIGIN and GLYPH_DB before using this instance.');
-    console.log(`Verified Glyph ${health.server_version}: ${origin}\nNext: glyph remote login ${origin}`);
-  } else console.log('Deployment finished. Check your configured public URL with glyph version server --server <url>.');
+    console.log(`${ui.good(`Glyph ${health.server_version} is live.`)} ${origin}\n${ui.hint(`Next: \`glyph login ${origin}\``)}`);
+  } else console.log(`${ui.good('Deployment finished.')} ${ui.hint('Check your public URL with `glyph version server --server <url>`')}`);
 }
 // Options of a deployed Worker. Plain values live in wrangler.json `vars`
 // (applied by the next `glyph deploy`); secrets go to Cloudflare directly.
@@ -163,12 +164,12 @@ function configure(file,action,name,value,{run=wrangler,log=console.log,json=fal
   const config=readConfig(file);config.vars=config.vars||{};
   const key=String(name||'').toUpperCase();
   const warnings=[];
-  const warn=message=>json?warnings.push(message):log(message);
+  const warn=message=>json?warnings.push(message):log(ui.warn(message));
   const save=(key,previous)=>{
     if(!dryRun) writeConfig(file,config);
     if(json) log(JSON.stringify({path:file,key,previous:previous??null,value:config.vars[key]??null,dry_run:dryRun,warnings}));
-    else if(dryRun) log(`Dry run. Would change ${key} from ${previous??'(default)'} to ${config.vars[key]??'(default)'} in ${file}.`);
-    else log(`${key} ${action==='unset'?'removed':'= '+config.vars[key]} in ${file}. Run glyph deploy --config ${file} to apply.`);
+    else if(dryRun) log(`${ui.warn('Dry run.')} Would change ${key} from ${previous??'(default)'} to ${config.vars[key]??'(default)'} in ${file}.`);
+    else log(`${key} ${action==='unset'?'removed':'= '+config.vars[key]} in ${file}. ${ui.hint(`Run \`glyph deploy --config ${file}\` to apply.`)}`);
   };
   if(action==='get') {
     if(!VARS[key]) throw new Error('Unknown Worker setting. See glyph cloudflare --help.');
@@ -182,7 +183,7 @@ function configure(file,action,name,value,{run=wrangler,log=console.log,json=fal
       log(JSON.stringify({path:file,settings,domains}));
       return;
     }
-    for(const [k,v] of Object.entries(VARS)) log(`${k} = ${config.vars[k]??'(default)'}\n    ${v.help}`);
+    for(const [k,v] of Object.entries(VARS)) log(`${k} = ${config.vars[k]===undefined?ui.muted('(default)'):ui.accent(config.vars[k])}\n    ${ui.muted(v.help)}`);
     const custom=Object.keys(config.vars).filter(k=>!VARS[k]);
     if(custom.length) log(`other vars: ${custom.join(', ')}`);
     log(`custom domain: ${(config.routes||[]).filter(r=>r.custom_domain).map(r=>r.pattern).join(', ')||'none (workers.dev)'}`);
@@ -205,12 +206,12 @@ function configure(file,action,name,value,{run=wrangler,log=console.log,json=fal
     if(!SECRETS[key]) throw new Error(`Unknown secret ${name||''}. ${VARS[key]?`${key} is a plain value: glyph cloudflare set ${key} <value>`:'See glyph cloudflare --help.'}`);
     if(key==='GLYPH_SERVER_BEARER') warn(BEARER_WARNING);
     if(dryRun) {
-      log(json?JSON.stringify({key,dry_run:true,warnings}):`Dry run. Would store ${key} in Cloudflare.`);
+      log(json?JSON.stringify({key,dry_run:true,warnings}):`${ui.warn('Dry run.')} Would store ${key} in Cloudflare.`);
       return;
     }
     if(json) throw new Error('Interactive secret entry requires text mode. Drop --json.');
     run(['secret','put',key,'--config',file]);
-    log(`${key} stored in Cloudflare; the Worker uses it right away.`);
+    log(`${ui.good(`Stored ${key} in Cloudflare.`)} ${ui.muted('The Worker uses it right away.')}`);
     return;
   }
   if(action==='domain') {
