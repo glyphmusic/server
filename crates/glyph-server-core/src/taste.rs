@@ -156,7 +156,12 @@ fn soft_tag_vector_affinity(
             // otherwise wide hub genres like Electronic, which border almost
             // everything, would pull every taste towards them.
             if best_sim >= 0.55 {
-                let w = if best_sim >= 0.999 { 1.0 } else { best_sim * best_sim };
+                // Sharing only "Electronic" or "Pop" says little, too.
+                let w = match (best_sim >= 0.999, cg.as_str()) {
+                    (true, "Electronic" | "Dance" | "EDM" | "Pop" | "Rock" | "Alternative" | "Indie") => 0.7,
+                    (true, _) => 1.0,
+                    _ => best_sim * best_sim,
+                };
                 sum += best_score * w;
             }
         }

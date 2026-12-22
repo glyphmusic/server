@@ -384,3 +384,84 @@ async fn theme_req(
 ) -> Result<TasteThemeResponse, ApiErr> {
     super::theme(&h.svc, voter, TasteThemeRequest { theme: theme.clone(), hide_explicit: false, taste, query: None }).await
 }
+
+/// The listener also loves phonk: a radio of a pop song must not get it, even
+/// though both artists are tagged "Electronic".
+#[test]
+fn radio_leaves_out_favourites_that_are_not_related_to_the_seed() {
+    let h = harness(Default::default());
+    for (artist, top) in [("Pop Friend", "Pop Song"), ("Phonk Act", "Phonk Song")] {
+        let tracks = vec![mk_track(top, artist)];
+        block_on(cache::put_json(&*h.svc.cache, &format!("tastetop:v1:{}", canonical_artist_key(artist)), &SimilarResponse { tracks }, DAY));
+    }
+    for (artist, genre, similar) in [
+        ("Pop Seed", "Pop", vec!["Pop Friend".to_string()]),
+        ("Phonk Fan Pick", "Dance", vec!["Phonk Act".to_string()]),
+        ("Phonk Act", "Electronic", vec![]),
+    ] {
+        let tags = glyph_protocol::taste::ArtistTags {
+            artist: artist.into(),
+            genres: vec![genre.into(), "Electronic".into()],
+            similar,
+            ..Default::default()
+        };
+        block_on(cache::put_json(&*h.svc.cache, &format!("tastetag:v1:{}", canonical_artist_key(artist)), &tags, DAY));
+    }
+    let community = TasteCollabRequest {
+        positive: vec![sig("Phonk Fan Pick", 0.9), sig("Phonk Act", 0.9)],
+        contribute: true,
+        ..Default::default()
+    };
+    block_on(collab(&h.svc, Some("acc:community1"), community)).unwrap();
+
+    let req = TasteRecommendRequest {
+        purpose: TastePurpose::Radio,
+        positive_artists: vec![sig("Phonk Fan Pick", 1.0)],
+        seed_tracks: vec![TasteSeedTrack { title: "Seed Song".into(), artist: "Pop Seed".into(), album: None, weight: 1.0, is_session: true }],
+        genre_scores: vec![TasteTagSignal { tag: "Electronic".into(), score: 1.0 }],
+        ..Default::default()
+    };
+    let resp = block_on(recommend(&h.svc, Some("acc:tester"), req)).unwrap();
+    assert!(resp.collab.recommendations.iter().any(|r| r.artist == "Phonk Act"));
+    let artists: Vec<&str> = resp.recommendations.iter().map(|r| r.track.artist.as_str()).collect();
+    assert_eq!(artists, ["Pop Friend"]);
+}
+
+/// Without Last.fm, Deezer only says "electronic" or "pop". Song titles and
+/// Glyph's own list must fill in, also for answers older servers cached.
+#[test]
+fn rough_genres_are_refined_when_lastfm_refuses() {
+    let h = harness(all_secrets());
+    h.http.on("ws.audioscrobbler.com", 403, r#"{"error":26,"message":"suspended"}"#);
+    h.http.on("search/artist?q=Phonk", 200, r#"{"data":[{"id":1,"name":"Phonk Maker"}]}"#);
+    h.http.on("search/artist?q=Pop", 200, r#"{"data":[{"id":2,"name":"Pop Singer"}]}"#);
+    h.http.on("/albums", 200, r#"{"data":[{"genre_id":106}]}"#);
+    h.http.on("/related", 200, r#"{"data":[]}"#);
+    let top = |titles: &[&str], artist: &str| SimilarResponse { tracks: titles.iter().map(|t| mk_track(t, artist)).collect() };
+    let phonk = top(&["MONTAGEM X (Slowed)", "RED FUNK (Ultra Slowed)", "BREGA Y", "Veneno"], "Phonk Maker");
+    let pop = top(&["Love", "Love (Phonk)", "Winter", "Home", "Star"], "Pop Singer");
+    block_on(cache::put_json(&*h.svc.cache, "tastetop:v1:phonk maker", &phonk, DAY));
+    block_on(cache::put_json(&*h.svc.cache, "tastetop:v1:pop singer", &pop, DAY));
+    for (name, genre) in [("Phonk Maker", "Electronic"), ("NewJeans", "Soundtrack")] {
+        let old = glyph_protocol::taste::ArtistTags {
+            artist: name.into(),
+            genres: vec![genre.into()],
+            tags: vec![genre.to_lowercase()],
+            ..Default::default()
+        };
+        block_on(cache::put_json(&*h.svc.cache, &format!("tastetag:v1:{}", canonical_artist_key(name)), &old, DAY));
+    }
+
+    let ask = || {
+        let artists = vec!["Phonk Maker".into(), "Pop Singer".into(), "NewJeans".into()];
+        block_on(tags_batch(&h.svc, TasteTagsRequest { artists })).unwrap().items
+    };
+    let items = ask();
+    assert_eq!(items[0].genres, ["Brazilian Phonk"]);
+    assert_eq!(items[1].genres, ["Electronic"]);
+    assert_eq!(items[2].genres[0], "K-Pop");
+    // The refreshed answers are kept: no new requests for the same artists.
+    let calls = h.http.call_count("");
+    ask();
+    assert_eq!(h.http.call_count(""), calls);
+}

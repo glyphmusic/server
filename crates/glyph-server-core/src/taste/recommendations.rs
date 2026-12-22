@@ -1,8 +1,8 @@
 //! Retrieve, score and diversify tracks for Home, Radio and Discovery.
 
 use super::catalog::{
-    cached_or_builtin_tags, fetch_artist_top_tracks, fetch_chart_cached, fetch_similar_tracks_cached,
-    refine_artist_tags, lookup_artist_tags,
+    cached_or_builtin_tags, cached_tags, fetch_artist_top_tracks, fetch_chart_cached, fetch_similar_tracks_cached,
+    lookup_artist_tags,
 };
 use super::intent::{analyze_session_intent, bucket_aligned_moods};
 use super::misfits::{self, genre_place, place_key};
@@ -11,7 +11,6 @@ use super::{
     base_song_key, canonical_artist_key, canonical_song_key, collab, daily_jitter, primary_artist_display,
     soft_tag_vector_affinity, MAX_AVOIDED_TAGS, MAX_NEGATIVE_SIGNALS, MAX_POSITIVE_SIGNALS,
 };
-use crate::cache;
 use crate::error::ApiErr;
 use crate::traits::Services;
 use glyph_protocol::taste::{
@@ -229,16 +228,18 @@ pub async fn recommend(
     // follow `svc.config.budget()` so the Cloudflare Free subrequest limit holds.
     let mut tag_targets: Vec<String> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
-    for ev in req.session.recent_events.iter().take(8) {
-        let k = canonical_artist_key(&ev.artist);
+    // Radio depends on its seeds' related artists: look those up first.
+    let seed_artists = req.seed_tracks.iter().take(6).map(|s| s.artist.as_str());
+    let session_artists = req.session.recent_events.iter().take(8).map(|ev| ev.artist.as_str());
+    let first_artists: Vec<&str> = if req.purpose == TastePurpose::Radio {
+        seed_artists.chain(session_artists).collect()
+    } else {
+        session_artists.chain(seed_artists).collect()
+    };
+    for a in first_artists {
+        let k = canonical_artist_key(a);
         if !k.is_empty() && seen_targets.insert(k) {
-            tag_targets.push(primary_artist_display(&ev.artist));
-        }
-    }
-    for s in req.seed_tracks.iter().take(6) {
-        let k = canonical_artist_key(&s.artist);
-        if !k.is_empty() && seen_targets.insert(k) {
-            tag_targets.push(primary_artist_display(&s.artist));
+            tag_targets.push(primary_artist_display(a));
         }
     }
     for a in req.positive_artists.iter().take(12) {
@@ -250,8 +251,8 @@ pub async fn recommend(
     tag_targets.truncate(16);
 
     let cached_checks = futures::future::join_all(tag_targets.iter().map(|a| {
-        let key = format!("tastetag:v1:{}", canonical_artist_key(a));
-        async move { cache::get_json::<ArtistTags>(&*svc.cache, &key).await }
+        let key = canonical_artist_key(a);
+        async move { cached_tags(svc, &key).await }
     }))
     .await;
 
@@ -259,10 +260,12 @@ pub async fn recommend(
     let mut to_fetch_live: Vec<String> = Vec::new();
     for (artist, cached) in tag_targets.into_iter().zip(cached_checks) {
         let k = canonical_artist_key(&artist);
-        if let Some(mut hit) = cached {
-            hit.artist = artist;
-            refine_artist_tags(&k, &mut hit);
+        if let Some((mut hit, stale)) = cached {
+            hit.artist = artist.clone();
             tags_by_artist.insert(k, hit);
+            if stale && to_fetch_live.len() < svc.config.budget().live_tag_lookups() {
+                to_fetch_live.push(artist);
+            }
         } else if to_fetch_live.len() < svc.config.budget().live_tag_lookups() {
             to_fetch_live.push(artist);
         } else if let Some(builtin) = cached_or_builtin_tags(svc, &artist).await {
@@ -339,10 +342,23 @@ pub async fn recommend(
     seed_list.truncate(max_sim_seeds);
 
     // Channel B: Top collaborative & bridge artists -> top cover-rich tracks.
+    // These come from the listener's whole taste, so a radio only takes the ones
+    // related to its seeds. Genres cannot tell them apart: phonk and Russian pop
+    // can both be tagged "Electronic".
+    let radio_related: Option<HashSet<String>> = (req.purpose == TastePurpose::Radio).then(|| {
+        seed_list
+            .iter()
+            .filter_map(|s| tags_by_artist.get(&canonical_artist_key(&s.artist)))
+            .flat_map(|m| m.similar.iter().map(|a| canonical_artist_key(a)))
+            .collect()
+    });
     let mut collab_targets: Vec<(String, f32, Vec<String>)> = collab_resp
         .recommendations
         .iter()
-        .filter(|r| !analysis.repelled_artists.contains(&canonical_artist_key(&r.artist)))
+        .filter(|r| {
+            let k = canonical_artist_key(&r.artist);
+            !analysis.repelled_artists.contains(&k) && radio_related.as_ref().is_none_or(|rel| rel.contains(&k))
+        })
         .take(5)
         .map(|r| (r.artist.clone(), r.score.clamp(0.0, 2.5) * collab_trust, r.because_of.clone()))
         .collect();
@@ -350,10 +366,14 @@ pub async fn recommend(
     // For Radio, also pull related artists of the radio seed artists so Radio works
     // seamlessly even when Last.fm API key is missing!
     if req.purpose == TastePurpose::Radio && collab_targets.len() < 4 {
+        let per_seed = if seed_list.len() == 1 { 5 } else { 3 };
         for s in &seed_list {
+            if collab_targets.len() >= 5 {
+                break;
+            }
             let sk = canonical_artist_key(&s.artist);
             if let Some(meta) = tags_by_artist.get(&sk) {
-                for sim in meta.similar.iter().take(3) {
+                for sim in meta.similar.iter().take(per_seed) {
                     let sim_k = canonical_artist_key(sim);
                     if !negative_set.contains(&sim_k)
                         && !collab_targets.iter().any(|(x, _, _)| canonical_artist_key(x) == sim_k)
@@ -583,8 +603,10 @@ pub async fn recommend(
             ListeningMode::Discovery => 0.65,
             _ => 0.90,
         };
+        // A radio follows its seeds; the listener's overall taste only nudges it.
+        let taste_scale = if req.purpose == TastePurpose::Radio { 0.35 } else { 1.0 };
         sc += if a_aff >= 0.0 {
-            a_aff * artist_weight_scale
+            a_aff * artist_weight_scale * taste_scale
         } else {
             a_aff * 2.8
         };
@@ -610,7 +632,7 @@ pub async fn recommend(
             },
             TastePurpose::Discovery => 0.65,
         };
-        sc += long_tag_aff * 0.95;
+        sc += long_tag_aff * 0.95 * taste_scale;
         sc += sess_tag_aff * sess_weight;
         sc += era_aff * 0.28;
         sc += energy_fit * 0.40;

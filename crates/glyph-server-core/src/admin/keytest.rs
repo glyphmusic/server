@@ -153,7 +153,15 @@ async fn lastfm(http: &dyn HttpClient, key: &str) -> Outcome {
         Some(10) => bad("Last.fm says this API key is invalid. Copy the \"API key\" (not the shared secret) again."),
         Some(26) => bad("Last.fm suspended this API key."),
         Some(29) => ok("The key is valid, but Last.fm is rate limiting it right now."),
-        _ => bad(format!("Last.fm answered with HTTP {status}. Try again later.")),
+        Some(code) => bad(format!(
+            "Last.fm refused the request (error {code}): {}",
+            v["message"].as_str().unwrap_or("no reason given")
+        )),
+        None if status == 403 => bad(
+            "Last.fm blocks requests from this server (HTTP 403 without a key error). \
+             Radio and recommendations use Deezer until it answers again.",
+        ),
+        None => bad(format!("Last.fm answered with HTTP {status}. Try again later.")),
     }
 }
 
