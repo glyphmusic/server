@@ -6,7 +6,6 @@
 use crate::server::{Body, Response};
 
 const GH: &str = "https://github.com/glyphmusic";
-const GH_API: &str = "https://api.github.com/repos/glyphmusic";
 
 /// (path, where it goes). `/updates/*` answer with the GitHub releases list
 /// the in-app updaters read (redirected, so the JSON comes straight from GitHub).
@@ -101,7 +100,7 @@ mod tests {
         assert_eq!(target("/donate").as_deref(), Some("https://buymeacoffee.com/glyphmusic"));
         assert_eq!(target("/updates/music").as_deref(), Some("https://api.github.com/repos/glyphmusic/apps/releases?per_page=15"));
         assert!(target("/issues/browser").unwrap().starts_with(GH));
-        assert!(target("/updates/browser").unwrap().starts_with(GH_API));
+        assert!(target("/updates/browser").unwrap().starts_with("https://api.github.com/repos/glyphmusic"));
         assert_eq!(target("/status").as_deref(), Some("https://status.glyph.my"));
         let list = handle("/links.json").unwrap();
         assert_eq!(list.status, 200);

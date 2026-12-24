@@ -170,7 +170,7 @@ impl Accounts {
 
         match (path, m) {
             ("/v1/account/login/start", Method::Post) => {
-                self.limit(svc, &format!("acct-start:{ip}"), 10, 600).await?;
+                self.limit(svc, &format!("acct-start:{ip}"), 30, 600).await?;
                 let r: LoginStartRequest = json_body(req, 4096)?;
                 let login_id = b64(&self.random(16));
                 let poll_secret = self.token("gs_");
@@ -203,8 +203,17 @@ impl Accounts {
             }
             ("/v1/account/login/poll", Method::Post) => {
                 let r: LoginPollRequest = json_body(req, 4096)?;
+                let expired = || Ok(Response::json(200, &LoginPollResponse::Expired));
                 let Some(login) = self.store.login(&r.login_id).await.map_err(store_err)? else {
-                    return Ok(Response::json(200, &LoginPollResponse::Expired));
+                    // Finished, but the answer got lost: the same session again.
+                    let Some(done) = self.store.mcp_get(DELIVERED_SCOPE, &r.login_id, now).await.map_err(store_err)? else { return expired() };
+                    let Some(user_id) = done.strip_prefix(&format!("{}:", hash(&r.poll_secret))) else { return Err(unauthorized()) };
+                    let Some(user) = self.store.user(user_id).await.map_err(store_err)? else { return expired() };
+                    let new = NewSession::of_login(&r.login_id, &r.poll_secret);
+                    return match self.delivered_session(&user, &new, now).await? {
+                        Some(session) => Ok(Response::json(200, &LoginPollResponse::Done { session })),
+                        None => expired(),
+                    };
                 };
                 if login.poll_hash != hash(&r.poll_secret) {
                     return Err(unauthorized());
@@ -220,13 +229,20 @@ impl Accounts {
                     self.store.delete_login(&login.id).await.map_err(store_err)?;
                     return Ok(Response::json(200, &LoginPollResponse::Expired));
                 };
-                if self.service_full(&user, &login.device_name).await? {
-                    return Ok(Response::json(200, &LoginPollResponse::DeviceLimit));
-                }
-                if !self.store.claim_login(&login).await.map_err(store_err)? {
-                    return Ok(Response::json(200, &LoginPollResponse::Expired));
-                }
-                let session = self.new_device(&user, &login.device_name, &login.platform, now).await?;
+                // The session comes first and the login goes last, so an error
+                // in between leaves a sign-in the next poll can finish.
+                let new = NewSession::of_login(&login.id, &r.poll_secret);
+                let session = match self.delivered_session(&user, &new, now).await? {
+                    Some(session) => session,
+                    None => {
+                        if self.service_full(&user, &login.device_name).await? {
+                            return Ok(Response::json(200, &LoginPollResponse::DeviceLimit));
+                        }
+                        self.add_session(&user, new, &login.device_name, &login.platform, now).await?
+                    }
+                };
+                let _ = self.store.mcp_put(DELIVERED_SCOPE, &login.id, &format!("{}:{}", login.poll_hash, user.id), now + DELIVERED_TTL).await;
+                self.store.claim_login(&login).await.map_err(store_err)?;
                 Ok(Response::json(200, &LoginPollResponse::Done { session }))
             }
             ("/v1/account/login/approve", Method::Post) => {
@@ -262,7 +278,7 @@ impl Accounts {
                 Ok(Response::json(200, &DevicesResponse { devices: devices.iter().map(|d| wire_device(d, "")).collect(), device_limit: user.device_limit }))
             }
             ("/v1/account/passkey/register/options", Method::Post) => {
-                self.limit(svc, &format!("acct-wa:{ip}"), 20, 600).await?;
+                self.limit(svc, &format!("acct-wa:{ip}"), 60, 600).await?;
                 let r: RegisterOptionsReq = json_body(req, 4096)?;
                 let mut login = self.pending(svc, &r.login_id).await?;
                 let (handle, user_id) = if login.link {
@@ -321,7 +337,7 @@ impl Accounts {
                 self.approve_on_page(req, now, login, &user, Some(recovery)).await
             }
             ("/v1/account/passkey/login/options", Method::Post) => {
-                self.limit(svc, &format!("acct-wa:{ip}"), 20, 600).await?;
+                self.limit(svc, &format!("acct-wa:{ip}"), 60, 600).await?;
                 let r: LoginIdReq = json_body(req, 4096)?;
                 let mut login = self.pending(svc, &r.login_id).await?;
                 let challenge = self.challenge();
@@ -511,6 +527,7 @@ impl Accounts {
                 let user = self.store.user_by_handle(&handle).await.map_err(store_err)?
                     .filter(|u| u.pw_hash.as_deref() == Some(key_hash(&key).as_str()))
                     .ok_or_else(failed)?;
+                self.password_ok(svc, &handle).await;
                 self.approve_on_page(req, now, login, &user, None).await
             }
             ("/v1/account/password/register", Method::Post) => {
@@ -540,6 +557,7 @@ impl Accounts {
                 let user = self.store.user_by_handle(&handle).await.map_err(store_err)?
                     .filter(|u| u.pw_hash.as_deref() == Some(key_hash(&key).as_str()))
                     .ok_or_else(failed)?;
+                self.password_ok(svc, &handle).await;
                 if self.service_full(&user, &r.device_name).await? {
                     return Err(ApiErr::new(409, "device_limit", "remove a device first"));
                 }
@@ -557,6 +575,7 @@ impl Accounts {
                     // 403, not 401: the session itself is fine.
                     return Err(ApiErr::new(403, "wrong_password", "the password is wrong"));
                 }
+                self.password_ok(svc, &a.user.handle).await;
                 Ok(Response::json(200, &serde_json::json!({ "ok": true })))
             }
             ("/v1/account/password", Method::Put) => {
@@ -586,10 +605,11 @@ impl Accounts {
                 d.refresh_exp = now + REFRESH_TTL;
                 d.last_seen = now;
                 if req.approximate_location.is_some() { d.approximate_location = req.approximate_location.clone(); }
-                self.store.put_device(&d).await.map_err(store_err)?;
+                // The way back for a lost answer is stored before the old tokens end.
                 let owner = format!("{}:{}", d.user_id, d.id);
                 let _ = self.store.mcp_put(PREV_ACCESS_SCOPE, &prev_access_hash, &owner, now + PREV_ACCESS_TTL).await;
                 let _ = self.store.mcp_put(PREV_REFRESH_SCOPE, &prev_refresh_hash, &owner, now + PREV_REFRESH_TTL).await;
+                self.store.put_device(&d).await.map_err(store_err)?;
                 Ok(Response::json(
                     200,
                     &Session { access_token: access, refresh_token: refresh, access_expires_in_s: ACCESS_TTL / SEC, device_id: d.id, account: account_of(&user) },

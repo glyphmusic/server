@@ -22,6 +22,16 @@ fn companion_error(upstream: &Response) -> Result<Response> {
             _ => (502, codes::GX_SRV_021, "Media transfer failed"),
         },
     };
+    coded_error(status, code, message)
+}
+
+/// The companion did not answer at all (offline, or the connection broke):
+/// the app plays the song on the device instead.
+fn companion_offline() -> Result<Response> {
+    coded_error(503, glyph_errors::codes::GX_SRV_009, "Companion unavailable")
+}
+
+fn coded_error(status: u16, code: &str, message: &str) -> Result<Response> {
     let mut out = Response::from_json(&serde_json::json!({
         "code": code, "error_code": code, "message": message,
     }))?.with_status(status);
@@ -72,7 +82,9 @@ pub async fn handle_video(
     }
     let mut init = RequestInit::new();
     init.with_headers(headers).with_redirect(RequestRedirect::Manual);
-    let upstream = Fetch::Request(worker::Request::new_with_init(&target, &init)?).send().await?;
+    let Ok(upstream) = Fetch::Request(worker::Request::new_with_init(&target, &init)?).send().await else {
+        return companion_offline();
+    };
     let status = upstream.status_code();
     if !matches!(status, 200 | 206) {
         return companion_error(&upstream);
@@ -195,6 +207,22 @@ async fn origin(mut url: worker::Url, audio: bool) -> Result<Response> {
         }
     }
     Response::error("too many upstream redirects", 502)
+}
+
+/// [`origin`], asked again when the connection broke or, for pictures and
+/// metadata, when the host is busy. MusicBrainz allows one request a second per
+/// address and the Worker shares its addresses, so a short wait often helps.
+async fn patient_origin(url: worker::Url, audio: bool) -> Result<Response> {
+    for wait_ms in [1_100, 2_300] {
+        match origin(url.clone(), audio).await {
+            Ok(resp) if audio || !matches!(resp.status_code(), 429 | 503) => return Ok(resp),
+            _ => worker::Delay::from(std::time::Duration::from_millis(wait_ms)).await,
+        }
+    }
+    match origin(url, audio).await {
+        Ok(resp) => Ok(resp),
+        Err(_) => Response::error("media upstream unavailable", 502),
+    }
 }
 
 pub async fn handle(
@@ -448,6 +476,8 @@ pub async fn handle(
         }
     }
     let companion_url = url.clone();
+    // Song data there hardly changes: ask its busy servers once a day.
+    let max_age = if url.host_str() == Some("musicbrainz.org") { 86_400 } else { 3_600 };
     let upstream = if let Some(hit) = cached_upstream.take() {
         hit
     } else if companion {
@@ -469,11 +499,12 @@ pub async fn handle(
         let mut init = RequestInit::new();
         init.with_headers(headers)
             .with_redirect(RequestRedirect::Manual);
-        Fetch::Request(worker::Request::new_with_init(url.as_str(), &init)?)
-            .send()
-            .await?
+        match Fetch::Request(worker::Request::new_with_init(url.as_str(), &init)?).send().await {
+            Ok(resp) => resp,
+            Err(_) => return companion_offline(),
+        }
     } else {
-        origin(url, is_audio).await?
+        patient_origin(url, is_audio).await?
     };
     if upstream.status_code() == 206 && is_audio && range.is_some() {
         let Some(content_range) = upstream.headers().get("content-range")? else { return Response::error("missing upstream range",502); };
@@ -508,7 +539,8 @@ pub async fn handle(
         };
         return Response::error("media upstream denied the request", status);
     }
-    let length = upstream
+    let mut upstream = upstream;
+    let mut length = upstream
         .headers()
         .get("content-length")?
         .and_then(|s| s.parse::<u64>().ok());
@@ -541,13 +573,30 @@ pub async fn handle(
         ) {
             return Response::error("upstream is not metadata or an image", 502);
         }
+        // Compressed JSON arrives without a length, and only answers with a
+        // known length are cached below: read it first.
+        if length.is_none() && mime == "application/json" {
+            let headers = upstream.headers().clone();
+            let mut body = Vec::new();
+            let mut stream = upstream.stream()?;
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else { return Response::error("media upstream unavailable", 502) };
+                if (body.len() + chunk.len()) as u64 > MAX_CACHE_BYTES {
+                    return Response::error("media exceeds 32 MiB limit", 413);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            length = Some(body.len() as u64);
+            upstream = Response::from_stream(futures::stream::iter([Ok::<_, worker::Error>(body)]))?.with_headers(headers);
+        }
     }
     let headers = Headers::new();
     headers.set("content-type", &content_type)?;
     for name in ["etag", "last-modified"] {
         if let Some(value) = upstream.headers().get(name)? { headers.set(name, &value)?; }
     }
-    headers.set("cache-control", if companion_audio || is_download { "private, no-store" } else { "public, max-age=3600" })?;
+    let cache_control = if companion_audio || is_download { "private, no-store".to_string() } else { format!("public, max-age={max_age}") };
+    headers.set("cache-control", &cache_control)?;
     headers.set("x-content-type-options", "nosniff")?;
     headers.set("content-security-policy", "default-src 'none'; sandbox")?;
     headers.set("referrer-policy", "no-referrer")?;
@@ -556,7 +605,6 @@ pub async fn handle(
         headers.set("accept-ranges", "bytes")?;
     }
     // Rebuild to drop cookies, redirects and provider-specific headers.
-    let mut upstream = upstream;
     let bounded = upstream.stream()?.scan(0u64, |received, chunk| {
         let chunk = chunk.and_then(|v| {
             *received += v.len() as u64;

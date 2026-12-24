@@ -448,7 +448,7 @@ impl JamPush for RoomPush {
 
     async fn playback_states(&self, scope: &str, device: &str, report: Option<&DeviceState>) -> Option<Vec<(String, DeviceState)>> {
         let body = States { device: device.to_string(), report: report.cloned() };
-        let work = async {
+        let work = || async {
             let stub = self.ns.get_by_name(scope)?;
             let headers = Headers::new();
             headers.set("content-type", "application/json")?;
@@ -463,7 +463,12 @@ impl JamPush for RoomPush {
             }
             resp.json::<Vec<(String, DeviceState)>>().await
         };
-        match work.await {
+        // The room may just have moved or restarted; asking twice changes nothing.
+        let states = match work().await {
+            Err(_) => work().await,
+            ok => ok,
+        };
+        match states {
             Ok(states) => Some(states),
             Err(e) => {
                 worker::console_error!("playback states failed: {e}");
@@ -480,16 +485,23 @@ pub async fn connect(env: &Env, code: &str, live: &str) -> Result<worker::Respon
     let role = parts.next().unwrap_or_default();
     let handle = parts.next().unwrap_or_default();
     let v2 = parts.next() == Some("v2");
-    let stub = env.durable_object(BINDING)?.get_by_name(code)?;
-    let headers = Headers::new();
-    headers.set("upgrade", "websocket")?;
-    headers.set("x-glyph-role", role)?;
-    headers.set("x-glyph-handle", handle)?;
-    if v2 {
-        headers.set("x-glyph-live-v", "2")?;
+    let open = || async {
+        let stub = env.durable_object(BINDING)?.get_by_name(code)?;
+        let headers = Headers::new();
+        headers.set("upgrade", "websocket")?;
+        headers.set("x-glyph-role", role)?;
+        headers.set("x-glyph-handle", handle)?;
+        if v2 {
+            headers.set("x-glyph-live-v", "2")?;
+        }
+        let mut init = RequestInit::new();
+        init.with_method(worker::Method::Get).with_headers(headers);
+        let url = if code.starts_with("playback:") { "https://playback-room/connect" } else { "https://jam-room/connect" };
+        stub.fetch_with_request(Request::new_with_init(url, &init)?).await
+    };
+    // The room may just have moved or restarted: try a second time.
+    match open().await {
+        Err(_) => open().await,
+        ok => ok,
     }
-    let mut init = RequestInit::new();
-    init.with_method(worker::Method::Get).with_headers(headers);
-    let url = if code.starts_with("playback:") { "https://playback-room/connect" } else { "https://jam-room/connect" };
-    stub.fetch_with_request(Request::new_with_init(url, &init)?).await
 }

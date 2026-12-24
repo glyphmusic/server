@@ -417,6 +417,8 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
             let status = resp.status_code();
             if status != 200 {
                 let message = resp.text().await.ok().filter(|s| s.len() <= 2048 && !s.trim_start().starts_with('<'))
+                    // The companion answers `{"code", "error"}`; people only need the text.
+                    .map(|s| serde_json::from_str::<serde_json::Value>(&s).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or(s))
                     .unwrap_or_else(|| "companion import failed; check playlist access or retry later".into());
                 return Some(Err(glyph_server_core::ApiErr::new(status, "import_failed", message)));
             }
@@ -586,15 +588,17 @@ std::thread_local! {
 
 /// The ban list (D1 `server_settings`, key 'bans'), re-read like the limits.
 /// The first read creates the list with a random salt, so device address
-/// hashes can be compared from then on.
-async fn saved_bans(env: &Env) -> Arc<BanList> {
+/// hashes can be compared from then on. `fresh`: past the caches, for a
+/// change that saves the whole list again and must not undo another one.
+async fn saved_bans(env: &Env, fresh: bool) -> Arc<BanList> {
     let now = worker::js_sys::Date::now() as u64;
-    if let Some((_, cached)) = LOCAL_BANS.with(|c| c.borrow().clone()).filter(|(exp, _)| *exp > now) {
+    if let Some((_, cached)) = LOCAL_BANS.with(|c| c.borrow().clone()).filter(|(exp, _)| !fresh && *exp > now) {
         return cached;
     }
     let rt: Arc<dyn Runtime> = Arc::new(WorkerRuntime { ctx: None });
     let cache = CacheApi { rt };
-    if let Some(hit) = glyph_server_core::cache::get_json::<BanList>(&cache, BANS_CACHE_KEY).await {
+    let hit = if fresh { None } else { glyph_server_core::cache::get_json::<BanList>(&cache, BANS_CACHE_KEY).await };
+    if let Some(hit) = hit {
         let hit = Arc::new(hit);
         LOCAL_BANS.with(|c| *c.borrow_mut() = Some((now + SETTINGS_CACHE_S * 1000, hit.clone())));
         return hit;
@@ -611,7 +615,7 @@ async fn saved_bans(env: &Env) -> Arc<BanList> {
         Ok(_) => {
             let mut salt = [0u8; 32];
             if getrandom::getrandom(&mut salt).is_err() { return Arc::default(); }
-            let fresh = BanList { salt: salt.iter().map(|b| format!("{b:02x}")).collect(), bans: Vec::new() };
+            let fresh = BanList { salt: salt.iter().map(|b| format!("{b:02x}")).collect(), ..Default::default() };
             let value = serde_json::to_string(&fresh).unwrap_or_default();
             // Another location may create it at the same moment: keep the first.
             if let Ok(stmt) = db.prepare("INSERT OR IGNORE INTO server_settings (key, value) VALUES ('bans', ?1)").bind(&[value.into()]) {
@@ -957,12 +961,15 @@ async fn fetch(req: worker::Request, env: Env, ctx: Context) -> Result<worker::R
             let _ = resp.headers_mut().set("strict-transport-security", "max-age=31536000");
             Ok(resp)
         }
-        Err(e) if page.is_some() => {
+        // Apps get a JSON error they can read.
+        Err(e) => {
             worker::console_error!("request failed: {e}");
-            let resp = glyph_server_core::site::as_page(page, glyph_server_core::Response::error(glyph_server_core::ApiErr::new(500, "internal", "request failed")));
-            let headers = Headers::new();
-            for (k, v) in &resp.headers { headers.set(k, v)?; }
-            Ok(worker::Response::from_bytes(resp.bytes().unwrap_or_default().to_vec())?.with_status(resp.status).with_headers(headers))
+            let api = page.is_none();
+            let mut resp = glyph_server_core::site::as_page(page, glyph_server_core::Response::error(glyph_server_core::ApiErr::new(500, "internal", "request failed")));
+            if api {
+                resp.headers.push(("access-control-allow-origin".into(), "*".into()));
+            }
+            core_to_worker(resp)
         }
         r => r,
     }
@@ -1067,7 +1074,8 @@ async fn serve(mut req: worker::Request, env: Env, ctx: Context) -> Result<worke
         }
     }
 
-    let (limits, bans) = futures::join!(saved_limits(&env), saved_bans(&env));
+    let admin_change = url.path().starts_with("/admin/v1/") && !matches!(method, Method::Get);
+    let (limits, bans) = futures::join!(saved_limits(&env), saved_bans(&env, admin_change));
     let server = build_server(&env, limits, bans, Some(ctx.clone()));
     // Deployed Workers are HTTPS-only; `wrangler dev` serves http://localhost.
     let secure = url.scheme() == "https";

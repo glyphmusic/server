@@ -16,7 +16,7 @@ use crate::ui;
 use anstream::{eprintln, println};
 use clap::{Args, Subcommand};
 use glyph_server_core::admin::types::*;
-use glyph_server_core::bans::{Ban, BanKind};
+use glyph_server_core::bans::{Ban, BanKind, Grace, GraceKind, MAX_GRACE_MIN};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -93,6 +93,11 @@ pub enum RemoteCmd {
     },
     /// Lift bans: a ban id, @handle (its account and everything banned with it), IP/CIDR or hash
     Unban { target: String },
+    /// Lift the automatic limits for testers and agents for a while
+    Grace {
+        #[command(subcommand)]
+        cmd: GraceCmd,
+    },
     /// Recent server log lines
     Logs(LogArgs),
     /// Check for or install a server update
@@ -329,6 +334,59 @@ pub enum BanCmd {
     },
 }
 
+#[derive(Debug, Args)]
+pub struct GraceOpts {
+    /// How long, e.g. 30m, 2h or 7d (at most 90d)
+    #[arg(long = "for", value_name = "TIME", default_value = "24h", value_parser = parse_minutes)]
+    minutes: u32,
+    /// Who or what this is for, shown in the list
+    #[arg(long)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GraceCmd {
+    /// Everyone who has a grace, and for how much longer
+    List,
+    /// This computer's internet address (apps, browsers and agents on it)
+    Me {
+        #[command(flatten)]
+        opts: GraceOpts,
+    },
+    /// An IP address or range, e.g. 203.0.113.7 or 203.0.113.0/24
+    Ip {
+        address: String,
+        #[command(flatten)]
+        opts: GraceOpts,
+    },
+    /// An account, wherever it is signed in
+    Account {
+        #[arg(value_parser = parse_handle)]
+        handle: String,
+        #[command(flatten)]
+        opts: GraceOpts,
+    },
+    /// End a grace early
+    #[command(visible_alias = "revoke")]
+    Remove {
+        /// Id from the list, @handle, address or range, or `me`
+        target: String,
+    },
+}
+
+/// `30m`, `2h`, `7d` in minutes.
+fn parse_minutes(s: &str) -> Result<u32, String> {
+    let s = s.trim().to_ascii_lowercase();
+    let unit = match s.chars().last() {
+        Some('m') => 1,
+        Some('h') => 60,
+        Some('d') => 24 * 60,
+        _ => return Err("use a number with m, h or d, e.g. 30m, 2h or 7d".into()),
+    };
+    let minutes = s[..s.len() - 1].parse::<u32>().ok().and_then(|n| n.checked_mul(unit));
+    minutes.filter(|m| (1..=MAX_GRACE_MIN).contains(m)).ok_or_else(|| "between 1m and 90d, e.g. 30m, 2h or 7d".into())
+}
+
 #[derive(Debug, Clone, Copy, Subcommand)]
 pub enum SwitchCmd {
     On,
@@ -455,13 +513,15 @@ pub(crate) struct Client {
 }
 
 fn client() -> reqwest::Client {
+    client_builder().build().expect("http client")
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("glyph-server-remote/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .expect("http client")
 }
 
 fn unreachable(base: &str, e: reqwest::Error) -> CliError {
@@ -529,6 +589,33 @@ impl Client {
         let request=self.http.post(format!("{}/admin/v1/{path}", self.base)).json(body);
         let request=if path.contains("update") || path.contains("r-dlp") {request.timeout(std::time::Duration::from_secs(180))}else{request};
         self.send(request).await
+    }
+
+    /// `me` is sent over IPv4 and IPv6: the server only sees the address a
+    /// request comes from, and other programs here may use the other one.
+    async fn grace_post<B: Serialize>(&self, path: &str, body: &B, me: bool) -> Result<GraceResponse, CliError> {
+        if !me {
+            return self.post(path, body).await;
+        }
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let mut done: Option<GraceResponse> = None;
+        let mut failed = None;
+        for from in [IpAddr::from(Ipv4Addr::UNSPECIFIED), IpAddr::from(Ipv6Addr::UNSPECIFIED)] {
+            let http = client_builder().local_address(from).build().map_err(|e| e.to_string())?;
+            let via = Self { http, base: self.base.clone(), access: self.access.clone() };
+            match via.post::<_, GraceResponse>(path, body).await {
+                Ok(mut r) => {
+                    if let Some(first) = done.take() {
+                        let more: Vec<_> = first.changed.into_iter().filter(|g| r.changed.iter().all(|x| x.value != g.value)).collect();
+                        r.changed.splice(0..0, more);
+                    }
+                    done = Some(r);
+                }
+                // Many networks have only one of the two.
+                Err(e) => { failed.get_or_insert(e); }
+            }
+        }
+        done.ok_or_else(|| failed.unwrap_or_else(|| "no connection".to_string().into()))
     }
 
     async fn put<B: Serialize, T: for<'de> Deserialize<'de>>(&self, path: &str, body: &B) -> Result<T, CliError> {
@@ -933,6 +1020,7 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             emit(o, &r, || println!("{} {}", ui::good(format!("Lifted {}.", bans_text(r.changed.len()))), ui::muted("Applies everywhere within a minute.")));
             Ok(())
         }
+        RemoteCmd::Grace { cmd } => grace(a.server, cmd, o).await,
         RemoteCmd::Logs(LogArgs { lines, follow }) => {
             let mut c = Client::connect(a.server.clone()).await?;
             let mut r: LogsResponse = c.get(&format!("logs?n={}", lines.clamp(1, 1000))).await?;
@@ -1123,6 +1211,48 @@ async fn ban(server: Option<String>, cmd: BanCmd, o: Opts) -> Result<(), CliErro
     Ok(())
 }
 
+async fn grace(server: Option<String>, cmd: GraceCmd, o: Opts) -> Result<(), CliError> {
+    let c = Client::connect(server).await?;
+    let new = |target, value: &str, opts: GraceOpts| GraceRequest { target, value: value.trim().to_string(), minutes: opts.minutes, note: opts.note, dry_run: false };
+    let req = match cmd {
+        GraceCmd::List => {
+            let r: GraceResponse = c.get("grace").await?;
+            emit(o, &r, || if r.graces.is_empty() { println!("Nobody has a grace. {}", ui::hint("Give this computer one: `glyph grace me`")) } else { print_graces(&r.graces) });
+            return Ok(());
+        }
+        GraceCmd::Remove { target } => {
+            let me = target.trim().eq_ignore_ascii_case("me");
+            let end = |dry_run| EndGraceRequest { target: target.trim().to_string(), dry_run };
+            let preview = c.grace_post("grace/remove", &end(true), me).await?;
+            if !o.json {
+                print_graces(&preview.changed);
+            }
+            if (o.dry_run && o.json) || !confirm(o, "end this grace", " The normal limits apply again.")? {
+                emit(o, &preview, || {});
+                return Ok(());
+            }
+            let r = c.grace_post("grace/remove", &end(false), me).await?;
+            emit(o, &r, || println!("{} {}", ui::good("Ended."), ui::muted("Applies everywhere within a minute.")));
+            return Ok(());
+        }
+        GraceCmd::Me { opts } => new(GraceTarget::Me, "", opts),
+        GraceCmd::Ip { address, opts } => new(GraceTarget::Ip, &address, opts),
+        GraceCmd::Account { handle: h, opts } => new(GraceTarget::Account, &h, opts),
+    };
+    let me = req.target == GraceTarget::Me;
+    let preview = c.grace_post("grace", &GraceRequest { dry_run: true, ..req.clone() }, me).await?;
+    if !o.json {
+        print_graces(&preview.changed);
+    }
+    if (o.dry_run && o.json) || !confirm(o, "lift the automatic limits for this time", " Bans and sign-in protection stay.")? {
+        emit(o, &preview, || {});
+        return Ok(());
+    }
+    let r = c.grace_post("grace", &req, me).await?;
+    emit(o, &r, || println!("{} {}", ui::good("Done."), ui::hint("Applies everywhere within a minute. See all: `glyph grace list`")));
+    Ok(())
+}
+
 fn request(target: BanTarget, value: &str, opts: BanOpts) -> BanRequest {
     BanRequest { target, value: value.trim().to_string(), device: None, reason: opts.reason, days: opts.days, ip: true, hardware: true, dry_run: false }
 }
@@ -1237,6 +1367,29 @@ fn print_bans(bans: &[Ban]) {
         let reason = b.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
         println!("  {} {:<12} {what}{}", ui::accent(format!("{:<11}", b.id)), kind, ui::muted(format!("{until}{reason}")));
     }
+}
+
+fn print_graces(graces: &[Grace]) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    for g in graces {
+        let kind = match g.kind {
+            GraceKind::Account => "account",
+            GraceKind::Ip => "ip",
+        };
+        let note = g.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
+        println!("  {} {:<8} {:<22} {}{}", ui::accent(format!("{:<11}", g.id)), kind, g.label.as_deref().unwrap_or(&g.value), time_left(g.expires_at.saturating_sub(now)), ui::muted(note));
+    }
+}
+
+/// `45 min left`, `3 h 20 min left`, `6 d 4 h left`.
+fn time_left(ms: u64) -> String {
+    let min = ms.div_ceil(60_000);
+    let (big, small, big_unit, small_unit) = match min {
+        0..=59 => return format!("{min} min left"),
+        60..=1439 => (min / 60, min % 60, "h", "min"),
+        _ => (min / 1440, min % 1440 / 60, "d", "h"),
+    };
+    if small == 0 { format!("{big} {big_unit} left") } else { format!("{big} {big_unit} {small} {small_unit} left") }
 }
 
 /// `2026-10-22` from Unix milliseconds.

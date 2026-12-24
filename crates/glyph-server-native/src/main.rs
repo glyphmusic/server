@@ -51,6 +51,8 @@ A running server (log in once with the admin password):
   glyph ban account somehandle                 account, addresses, hardware
   glyph ban ip 203.0.113.0/24
   glyph unban somehandle
+  glyph grace me --for 2h                      no rate limits here while testing
+  glyph grace list                             who has a grace, and how long
   glyph logs -f
 
 Cloudflare (npm package):
@@ -256,6 +258,12 @@ enum Cmd {
         target: String,
         /// Server to manage (default: the selected server)
         #[arg(long)] server: Option<String>,
+    },
+    /// Lift the automatic limits for testers and agents for a while
+    Grace {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: remote::GraceCmd,
     },
     /// Show or change limits
     Limits {
@@ -534,6 +542,7 @@ fn main() {
         Some(Cmd::Use { url }) => remote(None, remote::RemoteCmd::Use { url }),
         Some(Cmd::Ban { server, cmd }) => remote(server, remote::RemoteCmd::Ban { cmd }),
         Some(Cmd::Unban { server, target }) => remote(server, remote::RemoteCmd::Unban { target }),
+        Some(Cmd::Grace { server, cmd }) => remote(server, remote::RemoteCmd::Grace { cmd }),
         Some(Cmd::Limits { server, args }) => remote(server, remote::RemoteCmd::Limits(args)),
         Some(Cmd::Keys { server, cmd }) => remote(server, remote::RemoteCmd::Keys { cmd }),
         Some(Cmd::Cache { server, cmd }) => remote(server, remote::RemoteCmd::Cache { cmd }),

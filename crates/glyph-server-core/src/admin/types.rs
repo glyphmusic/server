@@ -449,6 +449,50 @@ pub struct BansResponse {
     pub dry_run: bool,
 }
 
+/// Who `POST /admin/v1/grace` gives a grace to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraceTarget {
+    /// The address this request comes from.
+    Me,
+    /// `value` = IP address or CIDR range.
+    Ip,
+    /// `value` = handle.
+    Account,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraceRequest {
+    pub target: GraceTarget,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    /// Counted from now, also for someone who already has a grace.
+    pub minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `POST /admin/v1/grace/remove`: a grace id, a handle, an IP/CIDR or `me`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndGraceRequest {
+    pub target: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `GET /admin/v1/grace` and both requests above.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraceResponse {
+    pub graces: Vec<crate::bans::Grace>,
+    /// Graces this request gave, extended or removed.
+    #[serde(default)]
+    pub changed: Vec<crate::bans::Grace>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// `POST /admin/v1/accounts/{handle}/revoke`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RevokeRequest {

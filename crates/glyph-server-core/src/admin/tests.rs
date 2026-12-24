@@ -102,7 +102,7 @@ fn companion_management_routes_require_admin_auth_and_fixed_methods() {
 #[test]
 fn bans_need_admin_auth_preview_block_and_lift() {
     let t = setup(true, TestHost::default());
-    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![] }));
+    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![], ..Default::default() }));
     let pair = login(&t);
     let token = Some(pair.access_token.as_str());
     let body = r#"{"target":"ip","value":"203.0.113.7/24","days":2,"reason":"spam"}"#;
@@ -125,6 +125,51 @@ fn bans_need_admin_auth_preview_block_and_lift() {
     assert_eq!((s, v["changed"].as_array().map(Vec::len)), (200, Some(1)));
     assert!(t.server.services().config.bans.bans.is_empty());
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/bans/remove", r#"{"target":"203.0.113.0/24"}"#, token)).0, 404);
+}
+
+#[test]
+fn a_grace_lifts_limits_until_it_ends_but_never_a_ban() {
+    let t = setup(true, TestHost::default());
+    t.server.update_config(|c| {
+        c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), ..Default::default() });
+        c.rate_limit_per_min = 1;
+    });
+    let pair = login(&t);
+    let token = Some(pair.access_token.as_str());
+    let post = |path: &str, body: &str, token| call(&t, req(Method::Post, path, body, token));
+    let from = |ip: &str| {
+        let r = Request::new(Method::Get, "/v1/lyrics", vec![], vec![], Some(ip.into()));
+        (0..30).filter(|_| block_on(t.server.admit(&r, false)).is_ok()).count()
+    };
+    let body = r#"{"target":"ip","value":"203.0.113.7","minutes":60,"note":"agent"}"#;
+    assert_eq!(post("/admin/v1/grace", body, None).0, 401);
+    assert_eq!(from("203.0.113.7"), 1, "limited and blocked without a grace");
+    assert_eq!(post("/admin/v1/grace", r#"{"target":"ip","value":"203.0.113.7","minutes":60,"dry_run":true}"#, token).0, 200);
+    assert_eq!(from("203.0.113.7"), 0, "a dry run saves nothing");
+    let (s, v, _) = post("/admin/v1/grace", body, token);
+    assert_eq!((s, v["graces"][0]["note"].as_str()), (200, Some("agent")));
+    assert_eq!(from("203.0.113.7"), 30, "also lifts a block that is already running");
+    assert_eq!(from("203.0.113.8"), 1);
+    // Again: extends the same entry. Ranges that cover everyone are refused.
+    assert_eq!(post("/admin/v1/grace", body, token).1["graces"].as_array().map(Vec::len), Some(1));
+    for bad in [r#"{"target":"ip","value":"0.0.0.0/0","minutes":5}"#, r#"{"target":"ip","value":"x","minutes":5}"#, r#"{"target":"ip","value":"203.0.113.7","minutes":0}"#] {
+        assert_eq!(post("/admin/v1/grace", bad, token).0, 400, "{bad}");
+    }
+    assert_eq!(post("/admin/v1/bans", r#"{"target":"ip","value":"203.0.113.7"}"#, token).0, 200);
+    assert_eq!(from("203.0.113.7"), 0, "a ban wins, and banning keeps the grace list");
+    assert_eq!(post("/admin/v1/bans/remove", r#"{"target":"203.0.113.7"}"#, token).0, 200);
+    assert_eq!(from("203.0.113.7"), 30);
+    assert_eq!(post("/admin/v1/grace/remove", r#"{"target":"203.0.113.7"}"#, token).0, 200);
+    assert!(from("203.0.113.7") <= 1);
+    assert_eq!(post("/admin/v1/grace/remove", r#"{"target":"203.0.113.7"}"#, token).0, 404);
+
+    // Ends on its own; an IPv6 address stands for its /64.
+    let mut list = (*t.server.services().config.bans).clone();
+    let now = t.server.services().rt.now_ms();
+    let grace = |expires_at| crate::bans::Grace { id: "g".into(), kind: crate::bans::GraceKind::Ip, value: crate::bans::grace_net("2001:db8:1:2::9").unwrap(), label: None, note: None, created_at: now, expires_at };
+    list.graces = vec![grace(now + 1000)];
+    assert!(list.graced(Some("2001:db8:1:2:aaaa::1"), None, now) && !list.graced(Some("2001:db8:1:3::1"), None, now));
+    assert!(!list.graced(Some("2001:db8:1:2:aaaa::1"), None, now + 1000));
 }
 
 struct T {
@@ -398,7 +443,7 @@ fn accounts_list_and_max_accounts_cap() {
         rp_id: None,
         push: None,
     });
-    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![] }));
+    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![], ..Default::default() }));
     let pair = login(&t);
     let tok = Some(pair.access_token.as_str());
 
@@ -538,7 +583,7 @@ fn dashboard_accounts() -> (T, Arc<crate::accounts::store::MemStore>) {
         rp_id: None,
         push: None,
     });
-    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![] }));
+    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![], ..Default::default() }));
     let hex = |s: &str| Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
     let device = |id: &str, user_id: &str, token: &str| Device {
         approximate_location: None,
@@ -698,7 +743,7 @@ fn admin_lists_profile_images_and_resets_avatar_and_banner() {
         rp_id: None,
         push: None,
     });
-    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![] }));
+    t.server.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![], ..Default::default() }));
 
     let mk_user = |id: &str, handle: &str| User {
         id: id.into(),
@@ -796,7 +841,7 @@ fn admin_blocks_lists_api_rate_limits_abuse_blocks_and_clears_them() {
     let t = setup(true, TestHost::default());
     t.server.update_config(|c| {
         c.rate_limit_per_min = 1;
-        c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![] });
+        c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![], ..Default::default() });
     });
     let pair = login(&t);
     let owner = Some(pair.access_token.as_str());

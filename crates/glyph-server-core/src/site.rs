@@ -467,6 +467,9 @@ pub fn owns(path: &str) -> bool {
 
 pub(crate) const ICON_PNG: &[u8] = include_bytes!("site/icon-256.png");
 
+/// The sign-in page's password module (accounts/page.html loads it).
+pub(crate) const PASSWORD_MODULE: &str = "/argon2-4.11.0.js";
+
 /// Files at fixed paths: (path, content type, cache seconds, bytes). Text
 /// files have `{ORIGIN}` replaced by the origin the request came to.
 const FILES: &[(&str, &str, u32, &[u8])] = &[
@@ -488,6 +491,9 @@ const FILES: &[(&str, &str, u32, &[u8])] = &[
     // The app's font, so the site reads like Glyph (OFL licence next to it).
     ("/fonts/figtree.ttf", "font/ttf", 2592000, include_bytes!("site/figtree.ttf")),
     ("/fonts/figtree-OFL.txt", "text/plain; charset=utf-8", 86400, include_bytes!("site/figtree-OFL.txt")),
+    // Argon2id for the sign-in page (hash-wasm 4.11.0, MIT licence next to it).
+    (PASSWORD_MODULE, "text/javascript; charset=utf-8", 2592000, include_bytes!("site/argon2.umd.min.js")),
+    ("/argon2-LICENSE.txt", "text/plain; charset=utf-8", 86400, include_bytes!("site/argon2-LICENSE.txt")),
     ("/favicon-id.svg", "image/svg+xml", 604800, include_bytes!("site/favicon-id.svg")),
     ("/icon.png", "image/png", 604800, include_bytes!("site/icon-512.png")),
     ("/apple-touch-icon.png", "image/png", 604800, ICON_PNG),

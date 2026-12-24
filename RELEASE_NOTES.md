@@ -1,3 +1,22 @@
+# Glyph server 0.20.0 - 2026-12-24
+
+- Signing in no longer fails because of other traffic. It has its own request budget, so browsing as a guest, or other people on the same network, cannot use it up or block it.
+- A finished sign-in is no longer lost when the answer does not reach the app: the app can fetch it again for two minutes. Short database hiccups are tried again, and signing in needs far fewer database queries.
+- The right password clears earlier wrong tries, and more sign-ins can be started from one network.
+- The sign-in page loads its password module from the Glyph server instead of a CDN that some networks and ad blockers stop. It tries again when the server is busy and says how long to wait.
+- The Glyph ID page no longer signs people out when the server is only busy.
+- Search is much faster on Cloudflare servers with a companion. Songs from YouTube used to arrive only after about six seconds, because the server first waited for an answer that YouTube often does not give to Cloudflare. It now asks the companion right away, and the companion searches YouTube with one request instead of starting yt-dlp. Searching for a song's music videos gets faster the same way. Update the companion too for the full effect.
+- Search learns better from what people play. The song people pick for a search now stays lifted until the end of the search, and a much-searched title lifts only the best-known song instead of every cover with the same name. Songs found on YouTube first are listed with their real title instead of the name of the video.
+- New: `glyph grace` lifts the automatic limits for testers and AI agents for a while, so they do not run into "too many requests" or the 15-minute block. `glyph grace me`, `glyph grace ip <address>` or `glyph grace account <handle>` with `--for 2h`, `glyph grace list` shows who has one and for how long, `glyph grace remove` ends it early. Bans and sign-in protection stay in force.
+- Public profiles can be opened without signing in. Listeners who turn "Public profile" off are visible to signed-in people only.
+- Accepting a follow request works again. It always failed with a server error, and so did turning off follow requests while some were open.
+- Sync recovers within a minute when a phone loses its connection while saving. Before, the account could answer "busy" for up to ten minutes.
+- Song details from MusicBrainz load more reliably: the server waits and asks again when MusicBrainz is busy, and keeps answers for a day.
+- When the Companion cannot be reached, apps get a clear answer and play the song on the device instead of seeing a server error.
+- Connected devices and Jams try again when their live connection is interrupted for a moment.
+- Artist names with letters like the Turkish "İ" can no longer crash a request.
+- A failed playlist import shows a readable message.
+
 # Glyph server 0.19.1 - 2026-12-22
 
 - Song, artist and playlist radios stay with the music they started from. Artists you like in general only show up when they are related to that music, so a pop radio no longer gets phonk in between.

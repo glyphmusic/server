@@ -60,6 +60,9 @@ enum R {
     BansGet,
     BansAdd,
     BansRemove,
+    GraceGet,
+    GraceAdd,
+    GraceRemove,
     BlocksGet,
     BlocksClear,
     JamsList,
@@ -133,6 +136,9 @@ fn route(sub: &str, m: Method) -> Result<R, ApiErr> {
         "bans" if m == Post => (R::BansAdd, Post),
         "bans" => (R::BansGet, Get),
         "bans/remove" => (R::BansRemove, Post),
+        "grace" if m == Post => (R::GraceAdd, Post),
+        "grace" => (R::GraceGet, Get),
+        "grace/remove" => (R::GraceRemove, Post),
         "blocks" => (R::BlocksGet, Get),
         "blocks/clear" => (R::BlocksClear, Post),
         "jams" => (R::JamsList, Get),
@@ -564,6 +570,12 @@ impl Server {
                 self.ban(svc, b).await
             }
             R::BansRemove => self.unban(svc, parse_body(&req)?).await,
+            R::GraceGet => {
+                let graces = svc.config.bans.graces.iter().filter(|g| g.expires_at > now).cloned().collect();
+                Ok(Response::json(200, &GraceResponse { graces, changed: Vec::new(), dry_run: false }))
+            }
+            R::GraceAdd => self.grace(svc, &req, parse_body(&req)?).await,
+            R::GraceRemove => self.end_grace(svc, &req, parse_body(&req)?).await,
             R::BlocksGet => {
                 let blocks = self.list_blocks(now).await.into_iter().map(|t| t.block).collect();
                 Ok(Response::json(200, &BlocksResponse { blocks }))
@@ -867,6 +879,77 @@ impl Server {
         Ok(Response::json(200, &BansResponse { bans: list.bans, changed, dry_run: b.dry_run }))
     }
 
+    async fn grace(&self, svc: &Arc<Services>, req: &Request, b: GraceRequest) -> Result<Response, ApiErr> {
+        use crate::bans::{grace_net, Grace, GraceKind, MAX_GRACES, MAX_GRACE_MIN};
+        if !(1..=MAX_GRACE_MIN).contains(&b.minutes) {
+            return Err(ApiErr::bad_request("a grace lasts between 1 minute and 90 days"));
+        }
+        let now = svc.rt.now_ms();
+        let mut list = (*svc.config.bans).clone();
+        list.prune(now);
+        if list.salt.is_empty() {
+            return Err(ApiErr::unavailable("ban storage is not ready yet; retry in a minute"));
+        }
+        let value = b.value.trim();
+        let (kind, value, label) = match b.target {
+            GraceTarget::Me => (GraceKind::Ip, own_net(req)?, None),
+            GraceTarget::Ip => {
+                let net = grace_net(value).ok_or_else(|| ApiErr::bad_request(format!("`{value}` is not an IP address or a range of at most /16 (IPv6: /32)")))?;
+                (GraceKind::Ip, net, None)
+            }
+            GraceTarget::Account => {
+                let acc = self.accounts.as_ref().ok_or_else(|| ApiErr::new(501, "not_supported", "accounts are not enabled on this server"))?;
+                let (user, _) = acc.admin_devices(value).await?;
+                (GraceKind::Account, user.id, Some(format!("@{}", user.handle)))
+            }
+        };
+        let note = b.note.map(|n| n.chars().filter(|c| !c.is_control()).take(200).collect::<String>()).filter(|n| !n.trim().is_empty());
+        let old = list.graces.iter().position(|g| g.kind == kind && g.value == value).map(|i| list.graces.remove(i));
+        if list.graces.len() >= MAX_GRACES {
+            return Err(ApiErr::bad_request(format!("at most {MAX_GRACES} graces; remove old ones first")));
+        }
+        let grace = Grace {
+            // The same for a dry run and for extending it later.
+            id: crate::access::token_hash(&format!("grace|{kind:?}|{value}"))[..10].to_string(),
+            kind,
+            value,
+            label,
+            note: note.or_else(|| old.as_ref().and_then(|g| g.note.clone())),
+            created_at: old.map_or(now, |g| g.created_at),
+            expires_at: now.saturating_add(u64::from(b.minutes) * 60_000),
+        };
+        list.graces.push(grace.clone());
+        self.save_graces(list, vec![grace], b.dry_run).await
+    }
+
+    async fn end_grace(&self, svc: &Arc<Services>, req: &Request, b: EndGraceRequest) -> Result<Response, ApiErr> {
+        let mut list = (*svc.config.bans).clone();
+        list.prune(svc.rt.now_ms());
+        let t = b.target.trim();
+        let net = if t.eq_ignore_ascii_case("me") { Some(own_net(req)?) } else { crate::bans::grace_net(t) };
+        let account = match (&self.accounts, net.is_none() && t.len() < 40) {
+            (Some(a), true) => a.admin_devices(t.trim_start_matches('@')).await.ok().map(|(u, _)| u.id),
+            _ => None,
+        };
+        let (changed, kept) = std::mem::take(&mut list.graces)
+            .into_iter()
+            .partition::<Vec<_>, _>(|g| g.id == t || net.as_deref() == Some(g.value.as_str()) || account.as_deref() == Some(g.value.as_str()));
+        if changed.is_empty() {
+            return Err(ApiErr::not_found("no grace matches; list them with glyph grace list"));
+        }
+        list.graces = kept;
+        self.save_graces(list, changed, b.dry_run).await
+    }
+
+    async fn save_graces(&self, list: crate::bans::BanList, changed: Vec<crate::bans::Grace>, dry_run: bool) -> Result<Response, ApiErr> {
+        let graces = list.graces.clone();
+        if !dry_run {
+            self.host.persist_bans(&list).await.map_err(host_err)?;
+            self.update_config(|c| c.bans = Arc::new(list));
+        }
+        Ok(Response::json(200, &GraceResponse { graces, changed, dry_run }))
+    }
+
     async fn status(&self, svc: &Arc<Services>) -> StatusResponse {
         let mut providers = Vec::new();
         for id in ProviderId::ALL {
@@ -892,6 +975,14 @@ impl Server {
             capabilities: Capabilities { cache_clear: svc.cache.stats().await.is_some(), ..self.host.capabilities() },
         }
     }
+}
+
+/// The caller's own address, for `glyph grace me`.
+fn own_net(req: &Request) -> Result<String, ApiErr> {
+    req.client_ip
+        .as_deref()
+        .and_then(crate::bans::grace_net)
+        .ok_or_else(|| ApiErr::bad_request("the server cannot see your address; use `glyph grace ip <address>`"))
 }
 
 fn pair(key: &[u8], sid: &str, generation: u64, now: u64, session_expires_at: u64) -> TokenPair {

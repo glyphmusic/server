@@ -55,6 +55,10 @@ pub const TOMBSTONE_TTL: u64 = 180 * DAY;
 const CLOCK_SKEW: u64 = 5 * MIN;
 const TOUCH_EVERY: u64 = 60 * MIN;
 pub const MAX_PUSH_ITEMS: usize = 500;
+/// How long one write may hold an account's storage lease. A phone that drops
+/// the connection mid-write leaves the lease behind, and every sync of that
+/// account waits for it, so keep this short.
+pub const STORAGE_LEASE_MS: u64 = 60_000;
 pub const MAX_PUSH_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ITEM_BYTES: usize = 1024 * 1024;
 pub const MAX_OWN_COVER: usize = 512 * 1024;
@@ -142,7 +146,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn store_err(_: StoreError) -> ApiErr {
-    ApiErr::new(500, "storage_error", "account storage unavailable")
+    // Mostly a hiccup of a moment: clients ask again after this.
+    ApiErr::with_retry(500, "storage_error", "account storage unavailable", 1)
+}
+
+/// Requests that lead to a session. They have their own request budget
+/// ([`crate::Server::admit`]) next to the strict per-action limits here.
+pub(crate) fn is_sign_in(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    ["/account/login/", "/v1/account/login/", "/v1/account/passkey/", "/v1/account/password/", "/v1/account/handle/"].iter().any(|s| p.starts_with(s))
+        || p == "/v1/account/recover"
+        || p == "/v1/account/token/refresh"
+        || p == crate::site::PASSWORD_MODULE
+}
+
+/// Sign-in page calls that also work without the session they may carry.
+pub(crate) fn session_optional(path: &str) -> bool {
+    matches!(path.trim_end_matches('/'), "/v1/account/login/info" | "/v1/account/login/continue")
 }
 
 fn unauthorized() -> ApiErr {
@@ -616,7 +636,8 @@ impl Accounts {
         login.challenge = None;
         login.page_hash = Some(hash(&page_secret));
         self.store.put_login(&login).await.map_err(store_err)?;
-        let devices = self.store.devices(&user.id).await.map_err(store_err)?;
+        // Signed in from here on: a failed device list must not look like a failed sign-in.
+        let devices = self.store.devices(&user.id).await.unwrap_or_default();
         Ok(Response::json(
             200,
             &PageResult {
@@ -652,11 +673,15 @@ impl Accounts {
 
     /// Register a device for `user` and hand out its first tokens.
     async fn new_device(&self, user: &User, name: &str, platform: &str, now: u64) -> Result<Session, ApiErr> {
-        let access = self.token("ga_");
-        let refresh = self.token("gr_");
+        let new = NewSession { device_id: format!("d_{}", hex(&self.random(8))), access: self.token("ga_"), refresh: self.token("gr_") };
+        self.add_session(user, new, name, platform, now).await
+    }
+
+    async fn add_session(&self, user: &User, new: NewSession, name: &str, platform: &str, now: u64) -> Result<Session, ApiErr> {
+        let NewSession { device_id, access, refresh } = new;
         let device = Device {
             approximate_location: None,
-            id: format!("d_{}", hex(&self.random(8))),
+            id: device_id,
             user_id: user.id.clone(),
             name: clean_name(name),
             platform: clean_platform(platform),
@@ -677,6 +702,24 @@ impl Accounts {
         Ok(Session { access_token: access, refresh_token: refresh, access_expires_in_s: ACCESS_TTL / SEC, device_id: device.id, account: account_of(user) })
     }
 
+    /// The session a finished sign-in already created, while its first tokens
+    /// are still the current ones. `None` once it was refreshed or signed out.
+    async fn delivered_session(&self, user: &User, new: &NewSession, now: u64) -> Result<Option<Session>, ApiErr> {
+        let devices = self.store.devices(&user.id).await.map_err(store_err)?;
+        Ok(devices.into_iter().find(|d| d.id == new.device_id && d.access_hash == hash(&new.access) && d.access_exp > now).map(|d| Session {
+            access_token: new.access.clone(),
+            refresh_token: new.refresh.clone(),
+            access_expires_in_s: (d.access_exp - now) / SEC,
+            device_id: d.id,
+            account: account_of(user),
+        }))
+    }
+
+    /// The right password clears the failed tries counted for the handle.
+    async fn password_ok(&self, svc: &Services, handle: &str) {
+        svc.limiter.unblock_hashes(&[crate::access::token_hash(&format!("acct-pw-h:{handle}"))]).await;
+    }
+
     async fn service_full(&self, user: &User, _name: &str) -> Result<bool, ApiErr> {
         Ok(self.store.devices(&user.id).await.map_err(store_err)?.len() >= user.device_limit as usize)
     }
@@ -688,6 +731,28 @@ impl Accounts {
         }
     }
 
+}
+
+/// Id and tokens of a session that is about to be created.
+struct NewSession {
+    device_id: String,
+    access: String,
+    refresh: String,
+}
+
+impl NewSession {
+    /// Derived from the poll secret (32 random bytes only the waiting device
+    /// has; the server keeps just its hash), so asking again after a lost
+    /// answer gives the same session instead of a second device.
+    fn of_login(login_id: &str, poll_secret: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let part = |what: &str| Sha256::digest(format!("glyph-login-{what}\n{login_id}\n{poll_secret}").as_bytes());
+        Self {
+            device_id: format!("d_{}", hex(&part("device")[..8])),
+            access: format!("ga_{}", b64(&part("access"))),
+            refresh: format!("gr_{}", b64(&part("refresh"))),
+        }
+    }
 }
 
 /// App version reported by a Glyph client: `X-Glyph-App-Version` (web player)
@@ -720,6 +785,10 @@ const REMEMBER_TTL: u64 = 90 * DAY;
 /// refresh response can be retried once without stranding the device.
 const PREV_ACCESS_SCOPE: &str = "_prev_access";
 const PREV_REFRESH_SCOPE: &str = "_prev_refresh";
+/// Finished sign-ins whose answer may have been lost on the way: login id ->
+/// `poll_hash:user_id`. The same device can fetch the same session again.
+const DELIVERED_SCOPE: &str = "_delivered";
+const DELIVERED_TTL: u64 = 2 * MIN;
 pub const PREV_ACCESS_TTL: u64 = 2 * MIN;
 pub const PREV_REFRESH_TTL: u64 = 60 * SEC;
 
@@ -740,8 +809,8 @@ fn method() -> ApiErr {
     ApiErr::new(405, "method_not_allowed", "wrong HTTP method for this endpoint")
 }
 
-/// Only same-origin requests plus the Argon2 module (cdn.jsdelivr.net) and fonts.
-const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+/// Only same-origin requests (the Argon2 module too) and fonts.
+const PAGE_CSP: &str = "default-src 'none'; img-src 'self' data:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 fn page(req: &Request) -> Response {
     crate::site::render_login(req, include_str!("page.html"), PAGE_CSP)

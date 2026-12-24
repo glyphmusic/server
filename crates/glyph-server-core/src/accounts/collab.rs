@@ -820,8 +820,12 @@ impl Accounts {
     }
 
     async fn playlist_search(&self, svc: &Arc<Services>, req: &Request) -> Result<Response, ApiErr> {
-        let a = self.auth(svc, req).await?;
-        self.limit(svc, &format!("pl-search:{}", a.user.id), 60, 60).await?;
+        let viewer = self.profile_viewer(svc, req).await?;
+        let limit_key = match &viewer {
+            Some(u) => format!("pl-search:{}", u.id),
+            None => format!("pl-search-guest:{}", req.limit_ip().unwrap_or_else(|| "unknown".into())),
+        };
+        self.limit(svc, &limit_key, 60, 60).await?;
         let q = req.query.get("q").unwrap_or_default();
         if q.is_empty() || q.chars().count() > 100 {
             return Err(ApiErr::bad_request("q must be 1 to 100 characters"));
@@ -834,11 +838,14 @@ impl Accounts {
         let profiles = if (3..=22).contains(&handle.len()) && handle.bytes().any(|b| b.is_ascii_alphanumeric())
             && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            self.store.search_public_profiles(&a.user.id, handle, 10).await.map_err(store_err)?
+            self.store.search_public_profiles(viewer.as_ref().map(|u| u.id.as_str()), handle, 10).await.map_err(store_err)?
         } else {
             Vec::new()
         };
-        let rows = self.store.search_public_playlists(&a.user.id, &query, SEARCH_MAX).await.map_err(store_err)?;
+        let rows = match viewer {
+            Some(u) => self.store.search_public_playlists(&u.id, &query, SEARCH_MAX).await.map_err(store_err)?,
+            None => Vec::new(),
+        };
         let mut owners: BTreeMap<String, Option<Person>> = BTreeMap::new();
         let mut playlists = Vec::new();
         for r in rows {

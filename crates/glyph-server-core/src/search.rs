@@ -124,20 +124,24 @@ async fn bump_query_demand(svc: &Services, q: &str) -> u32 {
     cur.saturating_add(prev / 2)
 }
 
-/// Boosts popularity of tracks that match a query currently experiencing high
-/// search demand in the rolling time window.
-fn apply_demand_boost(tracks: &mut [glyph_protocol::Track], q_norm: &str, demand: u32) {
+/// A query many people search right now lifts its most popular match. Only
+/// that one: raising every song of the same name would close the gap between
+/// the hit and its covers. `found` is everything the search has so far.
+fn apply_demand_boost(tracks: &mut [glyph_protocol::Track], found: &[glyph_protocol::Track], q_norm: &str, demand: u32) {
     if demand < 3 || q_norm.is_empty() {
         return;
     }
     // Logarithmic boost: 3 searches -> +6, 10 -> +12, 30 -> +18, 100+ -> +25.
     let boost = (((demand as f32).ln() * 5.5).round() as u32).clamp(4, 25);
-    for t in tracks.iter_mut() {
+    let names_query = |t: &glyph_protocol::Track| {
         let title = plain_words(&t.title);
-        if title == q_norm || title.starts_with(q_norm) || q_norm.contains(&title) && title.len() >= 4 {
-            let base = t.popularity.unwrap_or(50);
-            t.popularity = Some(base.saturating_add(boost).min(100));
-        }
+        title == q_norm || title.starts_with(q_norm) || q_norm.contains(&title) && title.len() >= 4
+    };
+    let Some(hit) = found.iter().filter(|t| t.popularity.is_some_and(|p| p > 0) && names_query(t)).max_by_key(|t| t.popularity) else {
+        return;
+    };
+    if let Some(t) = tracks.iter_mut().find(|t| t.source == hit.source && t.id == hit.id) {
+        t.popularity = t.popularity.map(|p| p.saturating_add(boost).min(100));
     }
 }
 
@@ -256,16 +260,31 @@ pub async fn load_query_picks(
     out
 }
 
-/// Applies global satisfied-click deltas onto matching tracks' `popularity`.
+/// Applies global satisfied-click deltas onto matching tracks' `popularity`
+/// and sends the songs people picked first: apps also rank by the order.
 fn apply_pick_deltas(tracks: &mut [glyph_protocol::Track], picks: &HashMap<String, i32>) {
     if picks.is_empty() {
         return;
     }
+    let delta = |t: &glyph_protocol::Track| crate::availability::song_key_for_track(t).and_then(|sk| picks.get(&sk).copied()).unwrap_or(0);
     for t in tracks.iter_mut() {
-        let Some(sk) = crate::availability::song_key_for_track(t) else { continue };
-        let Some(&delta) = picks.get(&sk) else { continue };
-        let base = t.popularity.unwrap_or(50) as i32;
-        t.popularity = Some((base + delta).clamp(1, 100) as u32);
+        let d = delta(t);
+        // Songs of unknown popularity start in the middle when people pick
+        // them; a skipped one must not gain a popularity it never had.
+        let Some(base) = t.popularity.or((d > 0).then_some(50)) else { continue };
+        if d != 0 {
+            t.popularity = Some((base as i32 + d).clamp(1, 100) as u32);
+        }
+    }
+    tracks.sort_by_key(|t| std::cmp::Reverse(delta(t)));
+}
+
+/// Demand and click feedback for tracks about to be sent. Every copy that
+/// goes out needs it: apps replace the earlier copy of a track.
+fn apply_feedback(tracks: &mut [glyph_protocol::Track], found: &[glyph_protocol::Track], q_norm: &str, meta: &Option<(u32, HashMap<String, i32>)>) {
+    if let Some((demand, picks)) = meta {
+        apply_demand_boost(tracks, found, q_norm, *demand);
+        apply_pick_deltas(tracks, picks);
     }
 }
 
@@ -332,10 +351,11 @@ pub fn search_stream_page_with_picks(
                     // Before the end: fast rating pass (cached ratings for all,
                     // bounded 1 s lookup only for unrated tracks).
                     None if !rated => {
-                        let tracks = crate::rating::rate_unknown_for_search(&svc, &merger.seen).await;
+                        let mut tracks = crate::rating::rate_unknown_for_search(&svc, &merger.seen).await;
                         if tracks.is_empty() {
                             return Some((SearchEvent::Done, (futs, merger, true, true, meta)));
                         }
+                        apply_feedback(&mut tracks, &merger.seen, &q_norm, &meta);
                         return Some((SearchEvent::Results { provider: ProviderId::Deezer, tracks }, (futs, merger, true, false, meta)));
                     }
                     None => return Some((SearchEvent::Done, (futs, merger, true, true, meta))),
@@ -344,14 +364,7 @@ pub fn search_stream_page_with_picks(
                         if tracks.is_empty() {
                             continue;
                         }
-                        if page == 0 {
-                            if let Some((d, picks)) = &meta {
-                                if *d >= 3 {
-                                    apply_demand_boost(&mut tracks, &q_norm, *d);
-                                }
-                                apply_pick_deltas(&mut tracks, picks);
-                            }
-                        }
+                        apply_feedback(&mut tracks, &merger.seen, &q_norm, &meta);
                         return Some((SearchEvent::Results { provider, tracks }, (futs, merger, rated, false, meta)));
                     }
                     Some((provider, Err(e))) => {
@@ -495,5 +508,19 @@ mod tests {
         let picks2 = block_on(load_query_picks(None, &h.svc, "believer"));
         let sk = crate::availability::song_key_for_track(&tr).unwrap();
         assert!(picks2.get(&sk).copied().unwrap_or(0) >= 6);
+
+        // The picked song goes out first; a skipped upload without a known
+        // popularity gains none; demand lifts the hit and not its covers.
+        let mut cover = track("2", ProviderId::Deezer, "Believer", "Cover Band", 204);
+        cover.popularity = Some(40);
+        let upload = track("3", ProviderId::Audius, "Believer", "Someone", 204);
+        let mut hit = tr.clone();
+        hit.popularity = Some(80);
+        let found = vec![cover, upload.clone(), hit];
+        let mut sent = found.clone();
+        let skipped = crate::availability::song_key_for_track(&upload).unwrap();
+        let picks = HashMap::from([(sk, 10), (skipped, -10)]);
+        apply_feedback(&mut sent, &found, "believer", &Some((30, picks)));
+        assert_eq!(sent.iter().map(|t| (t.id.as_str(), t.popularity)).collect::<Vec<_>>(), [("1", Some(100)), ("2", Some(40)), ("3", None)]);
     }
 }

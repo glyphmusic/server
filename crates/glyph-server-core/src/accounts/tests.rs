@@ -387,6 +387,14 @@ fn abuse_privileges_require_live_sessions_and_revoke_immediately() {
         assert_eq!(t.s.admit(&req(&session.access_token, "another-ip"), false).await.unwrap_err().status, 429);
         let accounts = t.s.accounts.as_ref().unwrap();
         let (user, device) = accounts.abuse_identity(&t.s.services(), &req(&session.access_token, "ip")).await.unwrap();
+        // A grace follows the account to any address, past the address limit too,
+        // and helps nobody who only claims to be it.
+        let now = t.h.rt.now_ms();
+        let grace = crate::bans::Grace { id: "g".into(), kind: crate::bans::GraceKind::Account, value: user.clone(), label: None, note: None, created_at: now, expires_at: now + 60_000 };
+        t.s.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), graces: vec![grace], ..Default::default() }));
+        for _ in 0..40 { assert!(t.s.admit(&req(&session.access_token, "graced"), false).await.unwrap()); }
+        assert_eq!(t.s.admit(&req("forged", "guest"), false).await.unwrap_err().status, 429);
+        t.s.update_config(|c| c.bans = Arc::default());
         accounts.store.delete_device(&user, &device.id).await.unwrap();
         assert!(accounts.abuse_identity(&t.s.services(), &req(&session.access_token, "ip")).await.is_none());
 
@@ -416,7 +424,7 @@ fn bans_block_accounts_their_addresses_and_hardware() {
     };
     let guest = |ip: &str| Request::new(Method::Get, "/v1/lyrics", vec![], vec![], Some(ip.into()));
     let ban = |kind, value: String| Ban { id: "b".into(), kind, value, label: None, reason: None, created_at: 0, expires_at: None, origin: None };
-    let set = |bans: Vec<Ban>| t.s.update_config(|c| c.bans = Arc::new(BanList { salt: "s".into(), bans }));
+    let set = |bans: Vec<Ban>| t.s.update_config(|c| c.bans = Arc::new(BanList { salt: "s".into(), bans, ..Default::default() }));
     block_on(async {
         set(vec![]);
         // The device remembers hashes of what it used (never the address) and its app version.
@@ -568,8 +576,14 @@ fn signup_signin_handles_and_login_expiry() {
     assert_eq!(s, 400);
     let LoginPollResponse::Done { session: s2 } = poll(&t, &l) else { panic!() };
     assert_eq!(s2.account.id, s1.account.id);
-    // A finished login is gone.
-    assert_eq!(poll(&t, &l), LoginPollResponse::Expired);
+    // The answer got lost: asking again gives the same session, not a second device.
+    let LoginPollResponse::Done { session: again } = poll(&t, &l) else { panic!() };
+    assert_eq!((&again.device_id, &again.access_token, &again.refresh_token), (&s2.device_id, &s2.access_token, &s2.refresh_token));
+    // Only for the device that knows the secret, and the page is finished.
+    let (s, _) = call(&t, Method::Post, "/v1/account/login/poll", serde_json::json!({"login_id": l.login_id, "poll_secret": "nope"}), None);
+    assert_eq!(s, 401);
+    let (s, _) = call(&t, Method::Post, "/v1/account/passkey/login/options", serde_json::json!({"login_id": l.login_id}), None);
+    assert_eq!(s, 404);
 
     let (_, v) = call(&t, Method::Get, "/v1/devices", serde_json::Value::Null, Some(&s2.access_token));
     let d: DevicesResponse = serde_json::from_value(v).unwrap();
@@ -708,6 +722,52 @@ fn pairing_code_pake_and_device_limit() {
         assert_eq!((a.device_limit, a.device_limit_set), (2, None));
         assert!(block_on(acc.admin_set_limit("nobody", Some(3), &bans, 0)).is_err());
     }
+}
+
+#[test]
+fn repeated_poll_never_revives_a_session() {
+    let t = setup();
+    let (s1, _, _) = sign_up(&t, "revive");
+    let pair = || {
+        let l = start(&t, "Phone");
+        call(&t, Method::Post, "/v1/account/login/approve", serde_json::json!({"user_code": l.user_code}), Some(&s1.access_token));
+        let LoginPollResponse::Done { session } = poll(&t, &l) else { panic!("not done") };
+        (l, session)
+    };
+    // Signed out: stays signed out.
+    let (l, s) = pair();
+    assert_eq!(call(&t, Method::Post, "/v1/devices/self/signout", serde_json::Value::Null, Some(&s.access_token)).0, 200);
+    assert_eq!(poll(&t, &l), LoginPollResponse::Expired);
+    // Refreshed: the first tokens are not handed out again.
+    let (l, s) = pair();
+    assert_eq!(call(&t, Method::Post, "/v1/account/token/refresh", serde_json::json!({"refresh_token": s.refresh_token}), None).0, 200);
+    assert_eq!(poll(&t, &l), LoginPollResponse::Expired);
+    // Only for a short time.
+    let (l, _) = pair();
+    t.h.rt.advance(DELIVERED_TTL + 1);
+    assert_eq!(poll(&t, &l), LoginPollResponse::Expired);
+}
+
+#[test]
+fn browsing_never_uses_up_or_blocks_sign_in() {
+    let t = setup();
+    t.s.update_config(|c| c.rate_limit_per_min = 2);
+    // Enough refused requests for the automatic address block.
+    let mut blocked = false;
+    for _ in 0..20 {
+        blocked |= call(&t, Method::Get, "/v1/lyrics", serde_json::Value::Null, None).1["code"] == "temporarily_blocked";
+    }
+    assert!(blocked);
+    let l = start(&t, "Phone");
+    assert_eq!(poll(&t, &l), LoginPollResponse::Pending);
+    // Sign-in has a limit of its own, which never turns into a block.
+    let body = serde_json::json!({"login_id": l.login_id, "poll_secret": l.poll_secret});
+    let codes: Vec<_> = (0..30).map(|_| call(&t, Method::Post, "/v1/account/login/poll", body.clone(), None).1["code"].clone()).collect();
+    assert!(codes.iter().any(|c| c == "rate_limited") && codes.iter().all(|c| c != "temporarily_blocked"));
+    // An operator ban still counts.
+    let ban: crate::bans::Ban = serde_json::from_value(serde_json::json!({"id": "b", "kind": "ip", "value": "1.2.3.4", "created_at": 0})).unwrap();
+    t.s.update_config(|c| c.bans = Arc::new(crate::bans::BanList { salt: "s".into(), bans: vec![ban], ..Default::default() }));
+    assert_eq!(call(&t, Method::Post, "/v1/account/login/start", serde_json::json!({"device_name": "x", "platform": "windows"}), None).0, 403);
 }
 
 #[test]
@@ -873,6 +933,8 @@ fn sync_last_writer_wins_with_tombstones() {
 
     // Clocks far in the future are clamped, so they cannot pin an item forever.
     let (_, _) = push(&a, vec![item("liked", "audius:9", Some(serde_json::json!({})), now + 365 * DAY)]);
+    // Not in the same millisecond: a tie goes to the higher device id.
+    t.h.rt.advance(1);
     let (_, v) = push(&b, vec![item("liked", "audius:9", None, now + 10 * MIN)]);
     assert_eq!(v["accepted"], 1);
 
@@ -1347,9 +1409,10 @@ fn profiles_are_private_until_opened_and_show_only_what_was_picked() {
     let (s, _) = call(&t, Method::Post, "/v1/sync/push", serde_json::json!({"items": items}), Some(&owner.access_token));
     assert_eq!(s, 200);
 
-    // Signed-in only.
-    let (s, _) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, None);
-    assert_eq!(s, 401);
+    let guest = |path| call(&t, Method::Get, path, serde_json::Value::Null, None);
+    assert_eq!(guest("/v1/profiles/owner").0, 404);
+    assert_eq!(guest("/v1/profile").0, 401);
+    assert_eq!(call(&t, Method::Put, "/v1/profiles/owner/follow", serde_json::Value::Null, None).0, 401);
     // Private by default: handle only.
     let (s, v) = call(&t, Method::Get, "/v1/profiles/@Owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!(s, 200, "{v}");
@@ -1390,6 +1453,15 @@ fn profiles_are_private_until_opened_and_show_only_what_was_picked() {
     assert_eq!((s, v["stored"].as_bool()), (200, Some(true)));
     let (_, v) = call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some(&viewer.access_token));
     assert_eq!(v["private"], false);
+    let (status, public) = guest("/v1/profiles/owner");
+    assert_eq!(status, 200);
+    assert_eq!(public["own"], false);
+    assert_eq!(public["can_match"], false);
+    assert_eq!(public["playlists"], v["playlists"]);
+    assert_eq!(public["recent"], v["recent"]);
+    assert_eq!(guest("/v1/profiles/owner/playlists/p1").0, 200);
+    assert_eq!(guest("/v1/profiles/owner/playlists/p2").0, 404);
+    assert_eq!(call(&t, Method::Get, "/v1/profiles/owner", serde_json::Value::Null, Some("invalid")).0, 401);
     let pl = &v["playlists"][0];
     assert_eq!(v["playlists"].as_array().map(|a| a.len()), Some(1));
     assert_eq!((&pl["id"], &pl["name"], &pl["songs"], &pl["cover"]), (&serde_json::json!("p1"), &serde_json::json!("Shown"), &serde_json::json!(2), &serde_json::json!(cover_sha)));
@@ -2408,6 +2480,11 @@ fn collab_invite_link_accept_edit_and_leave() {
     call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"add": [collab_song("b3", "Beta 3")]}), Some(&friend.access_token));
     let (_, v) = call(&t, Method::Get, "/v1/profiles/cowner/playlists/p1", serde_json::Value::Null, Some(&stranger.access_token));
     assert_eq!((v["added_by"]["audius:b3"].as_str(), v["added_by"].get("audius:a1")), (Some("cfriend"), None), "{v}");
+    let (status, guest) = call(&t, Method::Get, "/v1/profiles/cowner/playlists/p1", serde_json::Value::Null, None);
+    assert_eq!(status, 200);
+    assert_eq!(guest["tracks"], v["tracks"]);
+    assert_eq!(guest["members"], serde_json::json!([]));
+    assert_eq!(guest["added_by"], serde_json::json!({}));
     call(&t, Method::Post, "/v1/collab/cowner/p1/edit", serde_json::json!({"remove": ["audius:b3"]}), Some(&friend.access_token));
 
     // A member renames and reorders it too; a wrong order is ignored.
@@ -2512,7 +2589,8 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     let search = |q: &str| call(&t, Method::Get, &format!("/v1/playlists/search?q={q}"), serde_json::Value::Null, Some(&viewer.access_token));
     let ids = |v: &serde_json::Value| -> Vec<String> { v["playlists"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect() };
 
-    assert_eq!(call(&t, Method::Get, "/v1/playlists/search?q=summer", serde_json::Value::Null, None).0, 401);
+    let guest = |path| call(&t, Method::Get, path, serde_json::Value::Null, None);
+    assert_eq!(guest("/v1/playlists/search?q=sowner").1["profiles"], serde_json::json!([]));
     assert_eq!(search("").0, 400);
     assert_eq!(search(&"a".repeat(101)).0, 400);
     // Private profile: nothing.
@@ -2521,6 +2599,8 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     // Public, and only p1 and p3 shown: p3 has no readable copy, p2 is not shown.
     let (s, _) = call(&t, Method::Patch, "/v1/profile", serde_json::json!({"public": true, "playlists": ["p1", "p3"]}), Some(&owner.access_token));
     assert_eq!(s, 200);
+    assert_eq!(guest("/v1/playlists/search?q=@swon").1["profiles"][0]["handle"], "sowner");
+    assert_eq!(guest("/v1/playlists/search?q=summer").1["playlists"], serde_json::json!([]));
     assert_eq!(search("@swon").1["profiles"][0]["handle"], "sowner");
     assert_eq!(search("@sowenr").1["profiles"][0]["handle"], "sowner");
     assert_eq!(ids(&search("sumer").1), vec!["p1"]);
@@ -2547,6 +2627,9 @@ fn playlist_search_finds_only_playlists_shown_on_public_profiles() {
     assert_eq!(call(&t, Method::Put, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
     assert!(ids(&search("summer").1).is_empty());
     assert_eq!(search("sowner").1["profiles"], serde_json::json!([]));
+    assert_eq!(guest("/v1/playlists/search?q=sowner").1["profiles"], serde_json::json!([]));
+    assert_eq!(guest("/v1/profiles/sowner").0, 404);
+    assert_eq!(guest("/v1/profiles/sowner/playlists/p1").0, 404);
     assert_eq!(call(&t, Method::Get, "/v1/profiles/sowner/playlists/p1", serde_json::Value::Null, Some(&viewer.access_token)).0, 404);
     assert_eq!(call(&t, Method::Delete, block, serde_json::Value::Null, Some(&owner.access_token)).0, 200);
 

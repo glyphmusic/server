@@ -37,6 +37,7 @@ const GROUPS: &[(&str, &[Row])] = &[
         ("accounts", "", true),
         ("ban", "", true),
         ("unban", "<target>", false),
+        ("grace", "me|ip|account", false),
     ]),
     ("Versions", &[
         ("update", "", true),

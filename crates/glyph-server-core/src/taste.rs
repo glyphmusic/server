@@ -91,7 +91,8 @@ fn base_song_key(title: &str, artist: &str) -> String {
 fn primary_artist_display(credit: &str) -> String {
     let mut best = credit.trim();
     for sep in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " x ", " × ", ";"] {
-        if let Some(i) = best.to_lowercase().find(sep) {
+        // ASCII only: full lowercasing changes the length of some letters ("İ").
+        if let Some(i) = best.to_ascii_lowercase().find(sep) {
             best = best[..i].trim();
         }
     }

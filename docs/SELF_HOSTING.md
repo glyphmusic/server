@@ -292,15 +292,16 @@ your instance needs other values.
 | What | Limit |
 | --- | --- |
 | Handle availability checks, salt lookups | 30 / min per IP |
-| Sign-in starts | 10 / 10 min per IP |
+| All sign-in requests together | 4x the request limit per minute and IP, counted apart from other requests; never leads to the 15-minute block |
+| Sign-in starts | 30 / 10 min per IP |
 | Sign-ups | 5 / h per IP |
-| Password sign-ins | 20 / 10 min per IP and 10 / h per handle |
-| Passkey ceremonies | 20 / 10 min per IP |
+| Password sign-ins | 20 / 10 min per IP and 10 / h per handle (the right password clears the handle's count) |
+| Passkey ceremonies | 60 / 10 min per IP |
 | Recovery-code sign-ins | 5 / 10 min per IP and 5 / h per handle |
 | Pairing approvals | 10 / min per account |
 | Adding a passkey to an account | 10 / 10 min per account |
 | Token refresh | 30 / min per IP |
-| Pending sign-in | expires after 10 min |
+| Pending sign-in | expires after 10 min; a finished one can be fetched again by the same device for 2 min |
 | Sync push | 500 items and 2 MB per request, 1 MB per item |
 | Own playlist covers | 512 KB, JPEG/PNG/WebP |
 | Cached provider covers | 2 MB, allow-listed hosts only |

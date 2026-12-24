@@ -3,6 +3,7 @@
 //! uniqueness, last-writer-wins, revision order) are part of the contract, so
 //! every implementation enforces them itself.
 
+use super::STORAGE_LEASE_MS;
 use crate::traits::MaybeSendSync;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -397,6 +398,7 @@ pub trait AccountStore: MaybeSendSync {
     /// Atomically create both mailbox rows only if neither key exists.
     async fn insert_supporter_claim(&self, tx: (&str, &str, &str, u64), code: (&str, &str, &str, u64)) -> StoreResult<bool>;
     async fn consume_entry(&self, scope: &str, key: &str, expected: &str) -> StoreResult<bool>;
+    /// Held for at most [`STORAGE_LEASE_MS`]; `consume_entry` gives it back.
     async fn reserve_storage(&self, user: &str, owner: &str, now: u64) -> StoreResult<bool>;
     async fn delete_login(&self, id: &str) -> StoreResult<()>;
 
@@ -512,7 +514,7 @@ pub trait AccountStore: MaybeSendSync {
     /// Public profiles only, excluding self and blocks in either direction. A hidden
     /// section must be returned as None even if the store still has a snapshot.
     async fn discovery_candidates(&self, viewer: &str, limit: u32) -> StoreResult<Vec<DiscoveryCandidate>>;
-    async fn search_public_profiles(&self, _viewer: &str, _query: &str, _limit: u32) -> StoreResult<Vec<ProfileHit>> {
+    async fn search_public_profiles(&self, _viewer: Option<&str>, _query: &str, _limit: u32) -> StoreResult<Vec<ProfileHit>> {
         Ok(Vec::new())
     }
 
@@ -985,7 +987,7 @@ impl AccountStore for MemStore {
         let mut m = self.m.lock().unwrap();
         let k = ("storage_write".into(), user.to_owned());
         if !m.users.contains_key(user) || m.mailbox.get(&k).is_some_and(|(_, exp)| *exp > now) { return Ok(false); }
-        m.mailbox.insert(k, (owner.into(), now + 600_000));
+        m.mailbox.insert(k, (owner.into(), now + STORAGE_LEASE_MS));
         Ok(true)
     }
     async fn delete_login(&self, id: &str) -> StoreResult<()> {
@@ -1285,11 +1287,15 @@ impl AccountStore for MemStore {
         }).collect())
     }
 
-    async fn search_public_profiles(&self, viewer: &str, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
+    async fn search_public_profiles(&self, viewer: Option<&str>, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
         let m = self.m.lock().unwrap();
         let rows = m.users.values().filter_map(|u| {
             let p = m.profiles.get(&u.id)?;
-            (p.public && !m.blocked(viewer, &u.id)).then(|| ProfileHit { handle: u.handle.clone(), avatar: p.avatar.clone() })
+            let blocked = match viewer {
+                Some(id) => m.blocked(id, &u.id),
+                None => m.user_blocks.iter().any(|(id, _)| id == &u.id),
+            };
+            (p.public && !blocked).then(|| ProfileHit { handle: u.handle.clone(), avatar: p.avatar.clone() })
         }).collect();
         Ok(rank_profiles(rows, query, limit))
     }

@@ -363,6 +363,17 @@ impl Server {
         if let Some(ban) = svc.config.bans.find(&who, now) {
             return Err(banned(ban, now));
         }
+        // Signing in has its own budget. Browsing as a guest (or someone else
+        // behind the same address) must not use it up, and an automatic block
+        // for too much browsing must not lock people out of their account.
+        // Operator bans were checked above; guessing is limited per action.
+        if !media && self.accounts.is_some() && crate::accounts::is_sign_in(&req.path)
+            && (!has_credential || crate::accounts::session_optional(&req.path))
+        {
+            let key = format!("ip:{ip}|sign-in");
+            self.admit_rules_or_track(&svc, req, "auth", &[(format!("auth:{ip_key}"), key, base.saturating_mul(4))], false, None).await?;
+            return self.check_account_access(req, false);
+        }
         // A public link may authorize ordinary audio, never account-only media.
         if let Some(owner) = req.share_owner.as_deref() {
             let who = crate::bans::Subject { account: Some(owner), ..who };
@@ -416,7 +427,10 @@ impl Server {
                 }
             } else {
                 // Fixed IP ceiling: adding or rotating an install ID never raises it.
-                self.admit_rules_or_track(&svc, req, namespace, &[(format!("{namespace}:{ip_key}"), ip_key.clone(), base.saturating_mul(8))], true, None).await?;
+                // While an account has a grace, its requests must not get the
+                // address (and everyone else behind it) blocked.
+                let penalize = !svc.config.bans.has_account_grace(now);
+                self.admit_rules_or_track(&svc, req, namespace, &[(format!("{namespace}:{ip_key}"), ip_key.clone(), base.saturating_mul(8))], penalize, None).await?;
                 if let Some(a) = &self.accounts {
                     if let Some((user, device)) = a.abuse_identity(&svc, req).await {
                         let who = crate::bans::Subject { account: Some(user.as_str()), ..who };
@@ -510,6 +524,10 @@ impl Server {
         penalize: bool,
         known_user: Option<(&str, Option<&str>)>,
     ) -> Result<(), ApiErr> {
+        let bans = &svc.config.bans;
+        if bans.graced(req.client_ip.as_deref(), known_user.map(|(u, _)| u), svc.rt.now_ms()) {
+            return Ok(());
+        }
         if let Err((is_abuse_block, retry, principal)) = svc.limiter.admit_rules_checked(rules, 60, penalize).await {
             let now = svc.rt.now_ms();
             let (uid, dev_name) = match known_user {
@@ -524,6 +542,9 @@ impl Server {
                     _ => (None, None),
                 },
             };
+            if uid.is_some() && bans.graced(None, uid.as_deref(), now) {
+                return Ok(());
+            }
             let handle = match (&self.accounts, uid.as_deref()) {
                 (Some(a), Some(u)) => a.store.user(u).await.ok().flatten().map(|x| x.handle),
                 _ => None,
@@ -589,6 +610,9 @@ impl Server {
         uid: Option<&str>,
         dev_name: Option<&str>,
     ) -> Result<(), ApiErr> {
+        if svc.config.bans.graced(req.client_ip.as_deref(), uid, svc.rt.now_ms()) {
+            return Ok(());
+        }
         if let Err(e) = youtube_quota(svc, req, who).await {
             let now = svc.rt.now_ms();
             let retry = e.body.retry_after_s.unwrap_or(3600);

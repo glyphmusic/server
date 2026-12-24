@@ -78,7 +78,7 @@ pub fn strip_variant_suffix(title: &str) -> String {
         "nightcore",
     ];
     loop {
-        let lower = s.to_lowercase();
+        let lower = s.to_ascii_lowercase();
         let mut trimmed = None;
         for suf in suffixes {
             for (open, close) in [("(", ")"), ("[", "]")] {
@@ -109,7 +109,8 @@ pub fn strip_variant_suffix(title: &str) -> String {
 }
 
 fn main_artist(artist: &str) -> &str {
-    let lower = artist.to_lowercase();
+    // ASCII only: full lowercasing changes the length of some letters ("İ").
+    let lower = artist.to_ascii_lowercase();
     let mut end = artist.len();
     for sep in [",", " & ", " and ", " feat", " ft.", " x ", " / "] {
         if let Some(i) = lower.find(sep) {

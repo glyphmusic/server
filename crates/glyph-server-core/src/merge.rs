@@ -376,6 +376,10 @@ pub fn dedupe(mut tracks: Vec<Track>) -> Vec<Track> {
     merger.seen
 }
 
+fn is_catalog(t: &Track) -> bool {
+    t.sources().iter().any(|p| matches!(p, ProviderId::Deezer | ProviderId::Spotify))
+}
+
 /// Incremental merger for the streaming search. A track keeps its identity
 /// (`source`, `id`) once emitted; later duplicates are folded into it and the
 /// updated copy is re-emitted so clients can replace it by (`source`, `id`).
@@ -386,7 +390,8 @@ pub struct Merger {
 }
 
 impl Merger {
-    /// Returns new tracks plus previously-seen tracks that gained a source.
+    /// Returns new tracks plus previously-seen tracks that gained a source, in
+    /// the order of `batch`: apps read the provider's own ranking from it.
     pub fn absorb(&mut self, batch: Vec<Track>) -> Vec<Track> {
         let mut touched: Vec<usize> = Vec::new();
         for t in batch {
@@ -405,6 +410,11 @@ impl Merger {
             });
             if let Some(i) = matched {
                 let before = self.seen[i].clone();
+                // "Believer (Lyrics)" is a video name: the catalog knows the song's.
+                if is_catalog(&t) && !is_catalog(&before) {
+                    self.seen[i].title.clone_from(&t.title);
+                    self.seen[i].artist.clone_from(&t.artist);
+                }
                 merge_into(&mut self.seen[i], &t);
                 if self.seen[i] != before && !touched.contains(&i) {
                     touched.push(i);
@@ -415,7 +425,6 @@ impl Merger {
                 touched.push(self.seen.len() - 1);
             }
         }
-        touched.sort_unstable();
         touched.into_iter().map(|i| self.seen[i].clone()).collect()
     }
 }

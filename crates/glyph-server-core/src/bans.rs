@@ -58,6 +58,39 @@ pub struct BanList {
     pub salt: String,
     #[serde(default)]
     pub bans: Vec<Ban>,
+    /// Stored with the bans: both are short lists every request looks at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graces: Vec<Grace>,
+}
+
+pub const MAX_GRACES: usize = 500;
+/// A grace always ends on its own; this is the longest one (90 days).
+pub const MAX_GRACE_MIN: u32 = 90 * 24 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraceKind {
+    /// Account id.
+    Account,
+    /// IP address or CIDR range.
+    Ip,
+}
+
+/// Lifts the automatic limits (requests per minute, temporary abuse blocks,
+/// YouTube songs per day) for testers and agents until it expires. It never
+/// overrides a ban, the sign-in requirement or the limits on sign-in attempts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Grace {
+    pub id: String,
+    pub kind: GraceKind,
+    pub value: String,
+    /// What the operator sees, e.g. `@handle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
 }
 
 /// Who is asking. Every field is optional; any match bans.
@@ -137,7 +170,33 @@ impl Ban {
     }
 }
 
+/// The network a grace covers. One IPv6 address counts as its /64, like in the
+/// rate limits. `None` = not an address, or a range so wide that it would
+/// switch the limits off for everyone.
+pub fn grace_net(s: &str) -> Option<String> {
+    let s = s.trim();
+    let net = if s.contains('/') { parse_net(s)? } else { parse_net(&crate::server::limit_key_ip(s))? };
+    let prefix = net.split_once('/').and_then(|(_, p)| p.parse::<u8>().ok());
+    prefix.map_or(true, |p| p >= if net.contains(':') { 32 } else { 16 }).then_some(net)
+}
+
 impl BanList {
+    /// A live grace covers this address or account.
+    pub fn graced(&self, ip: Option<&str>, account: Option<&str>, now: u64) -> bool {
+        if self.graces.is_empty() {
+            return false;
+        }
+        let ip = ip.and_then(|i| i.trim().parse::<IpAddr>().ok()).map(|i| i.to_canonical());
+        self.graces.iter().filter(|g| g.expires_at > now).any(|g| match g.kind {
+            GraceKind::Account => account == Some(g.value.as_str()),
+            GraceKind::Ip => ip.is_some_and(|ip| net_contains(&g.value, ip)),
+        })
+    }
+
+    pub fn has_account_grace(&self, now: u64) -> bool {
+        self.graces.iter().any(|g| g.kind == GraceKind::Account && g.expires_at > now)
+    }
+
     /// The first live ban that matches `who`.
     pub fn find(&self, who: &Subject, now: u64) -> Option<&Ban> {
         if self.bans.is_empty() {
@@ -157,11 +216,12 @@ impl BanList {
         })
     }
 
-    /// Drops expired bans; true when something was removed.
+    /// Drops expired bans and graces; true when something was removed.
     pub fn prune(&mut self, now: u64) -> bool {
-        let before = self.bans.len();
+        let before = (self.bans.len(), self.graces.len());
         self.bans.retain(|b| b.live(now));
-        self.bans.len() != before
+        self.graces.retain(|g| g.expires_at > now);
+        (self.bans.len(), self.graces.len()) != before
     }
 }
 
@@ -180,7 +240,7 @@ mod tests {
         assert_eq!(parse_net("203.0.113.7/32").as_deref(), Some("203.0.113.7"));
         assert_eq!(parse_net("2001:db8::1/32").as_deref(), Some("2001:db8::/32"));
         assert!(parse_net("203.0.113.7/33").is_none() && parse_net("example.com").is_none());
-        let list = BanList { salt: "s".into(), bans: vec![ban(BanKind::Ip, "203.0.113.0/24")] };
+        let list = BanList { salt: "s".into(), bans: vec![ban(BanKind::Ip, "203.0.113.0/24")], ..Default::default() };
         let at = |ip| list.find(&Subject { ip: Some(ip), ..Default::default() }, 0).is_some();
         assert!(at("203.0.113.200"));
         assert!(!at("203.0.114.1"));
@@ -195,6 +255,7 @@ mod tests {
                 ban(BanKind::Install, &install_hash("install-0001").unwrap()),
                 Ban { expires_at: Some(10), ..ban(BanKind::Account, "u_1") },
             ],
+            ..Default::default()
         };
         let find = |w: Subject, now| list.find(&w, now).map(|b| b.kind);
         assert_eq!(find(Subject { ip: Some("198.51.100.4"), ..Default::default() }, 0), Some(BanKind::IpHash));

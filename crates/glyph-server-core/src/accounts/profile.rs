@@ -1,8 +1,7 @@
-//! Profiles: a picture and a banner per account, and a page other signed-in
-//! users open by handle. Nothing shows until the owner makes the profile
-//! public; then only the playlists they picked and, if they want, the songs
-//! they played last. Everything goes away with the account (`delete_user`
-//! and the `users/{id}/` blob prefix).
+//! Guests can open public profiles by handle, including the playlists
+//! and listening activity the owner chose to show. Accounts with outgoing
+//! blocks require an identified viewer. Everything goes away with the account
+//! (`delete_user` and the `users/{id}/` blob prefix).
 //!
 //! - `GET|PATCH /v1/profile`: own settings ([`ProfileSettings`], [`ProfilePatch`]).
 //! - `PUT|DELETE /v1/profile/avatar|banner`: the image as the raw body.
@@ -382,6 +381,15 @@ impl Accounts {
         Ok(items.into_iter().find(|i| !i.deleted).and_then(|i| i.value).and_then(|v| serde_json::from_str(&v).ok()))
     }
 
+    /// A rejected credential must never downgrade to anonymous access.
+    pub(super) async fn profile_viewer(&self, svc: &Services, req: &Request) -> Result<Option<User>, ApiErr> {
+        if req.header("authorization").is_some() {
+            Ok(Some(self.auth(svc, req).await?.user))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(super) async fn profile_route(&self, svc: &Services, req: &Request, path: &str) -> Result<Response, ApiErr> {
         let m = req.method;
         if let Some(rest) = path.strip_prefix("/v1/profiles/") {
@@ -411,22 +419,13 @@ impl Accounts {
             if m != Method::Get {
                 return Err(method());
             }
-            if is_profile_image_path(rest) {
-                let viewer = if req.header("authorization").is_some() {
-                    Some(self.auth(svc, req).await?.user)
-                } else {
-                    None
-                };
-                let limit_key = match &viewer {
-                    Some(u) => format!("prof-view:{}", u.id),
-                    None => format!("prof-img:{}", req.limit_ip().unwrap_or_else(|| "unknown".into())),
-                };
-                self.limit(svc, &limit_key, 240, 60).await?;
-                return self.view(svc, viewer.as_ref(), rest, svc.rt.now_ms()).await;
-            }
-            let a = self.auth(svc, req).await?;
-            self.limit(svc, &format!("prof-view:{}", a.user.id), 240, 60).await?;
-            return self.view(svc, Some(&a.user), rest, svc.rt.now_ms()).await;
+            let viewer = self.profile_viewer(svc, req).await?;
+            let limit_key = match &viewer {
+                Some(u) => format!("prof-view:{}", u.id),
+                None => format!("prof-guest:{}", req.limit_ip().unwrap_or_else(|| "unknown".into())),
+            };
+            self.limit(svc, &limit_key, 240, 60).await?;
+            return self.view(svc, viewer.as_ref(), rest, svc.rt.now_ms()).await;
         }
         let a = self.auth(svc, req).await?;
         if path == "/v1/profile/activity" && m == Method::Get {
@@ -742,7 +741,7 @@ impl Accounts {
         if !own {
             let denied = match viewer {
                 Some(v) => self.store.blocked_pair(&v.id, &user.id).await.map_err(store_err)?,
-                // Anonymous image links cannot identify a blocked viewer.
+                // Guests cannot be distinguished from blocked viewers.
                 None => self.store.has_blocks(&user.id).await.map_err(store_err)?,
             };
             if denied {
@@ -750,6 +749,10 @@ impl Accounts {
             }
         }
         let p = self.profile_of(&user.id).await?;
+        // Preserve existing image links by hash, including private avatars.
+        if viewer.is_none() && !p.public && !is_profile_image_path(rest) {
+            return Err(gone());
+        }
         let open = p.public || own;
         match (parts.next(), parts.next()) {
             (None, _) => {
@@ -787,7 +790,7 @@ impl Accounts {
                 let badge_info = self.badge_views(&badges, &badge_list);
                 let supporter_tier = self.supporter_tier(&user.id, &p, now_ms).await;
                 let (followers, following, follows, follows_back) = self.store.user_follow_stats(&user.id, viewer.map(|v| v.id.as_str())).await.map_err(store_err)?;
-                let allowed = !own && can_match(&p, follows, follows_back);
+                let allowed = viewer.is_some() && !own && can_match(&p, follows, follows_back);
                 let (requested, mut mutual_friends) = match viewer.filter(|_| !own) {
                     Some(v) => (
                         self.store.follow_requested(&v.id, &user.id).await.map_err(store_err)?,
@@ -840,7 +843,13 @@ impl Accounts {
                 let mut members = Vec::new();
                 let mut handles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
                 handles.insert(user.id.clone(), user.handle.clone());
-                for (mid, _) in self.store.collab_members(&user.id, id).await.map_err(store_err)? {
+                // Sharing the songs does not make other contributors' identities public.
+                let collaborators = if viewer.is_some() {
+                    self.store.collab_members(&user.id, id).await.map_err(store_err)?
+                } else {
+                    Vec::new()
+                };
+                for (mid, _) in collaborators {
                     if let Some(m) = self.person(&mid).await? {
                         handles.insert(m.id.clone(), m.handle.clone());
                         members.push(serde_json::json!({ "handle": m.handle, "avatar": m.avatar }));
@@ -852,7 +861,7 @@ impl Accounts {
                     .map(|t| t.iter().filter_map(|t| Some(format!("{}:{}", t["source"].as_str()?, t["id"].as_str()?))).collect())
                     .unwrap_or_default();
                 let mut added_by = serde_json::Map::new();
-                if let Some(by) = v["track_added_by"].as_object() {
+                if let Some(by) = v["track_added_by"].as_object().filter(|_| viewer.is_some()) {
                     for (tid, uid) in by {
                         let Some(uid) = uid.as_str() else { continue };
                         if !present.contains(tid) || uid == user.id {

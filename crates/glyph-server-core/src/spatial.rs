@@ -102,7 +102,8 @@ fn core_title(title: &str) -> &str {
 
 /// The first named artist ("A, B & C feat. D" -> "A").
 fn main_artist(artist: &str) -> &str {
-    let lower = artist.to_lowercase();
+    // ASCII only: full lowercasing changes the length of some letters ("İ").
+    let lower = artist.to_ascii_lowercase();
     let mut end = artist.len();
     for sep in [",", " & ", " and ", " feat", " ft.", " x ", " / "] {
         if let Some(i) = lower.find(sep) {
@@ -391,6 +392,7 @@ mod tests {
         assert_eq!(core_title("Song (feat. X) - Remastered"), "Song");
         assert_eq!(main_artist("A, B & C"), "A");
         assert_eq!(main_artist("Daft Punk feat. Pharrell"), "Daft Punk");
+        assert_eq!(main_artist("İİ,é"), "İİ");
     }
 
     #[test]

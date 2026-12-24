@@ -10,7 +10,7 @@ use glyph_server_core::accounts::store::{
     AccountStats, AccountStore, BlobStore, CheckVotes, Device, DiscoveryCandidate, FollowActivity, FollowRequest, Invite, Item, Login, Passkey, Profile, ProfileHit, PublicPlaylist, rank_profiles, rank_public, Share, StoreError,
     StoreResult, TasteMatch, User, UserSummary, Voter,
 };
-use glyph_server_core::accounts::Entropy;
+use glyph_server_core::accounts::{Entropy, STORAGE_LEASE_MS};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use worker::wasm_bindgen::JsValue;
@@ -39,10 +39,16 @@ impl D1Store {
 
 // Bound D1 transfer and edit-distance work. Prefer exact and literal hits,
 // then candidates sharing pieces of the longest word, even after a typo.
-fn search_candidates(column: &str, query: &str, viewer: &str) -> (String, Vec<JsValue>) {
+fn search_candidates(column: &str, query: &str, viewer: Option<&str>) -> (String, Vec<JsValue>) {
     let word = query.split(|c: char| !c.is_alphanumeric()).max_by_key(|w| w.chars().count()).unwrap_or("");
     let chars: Vec<char> = word.chars().collect();
-    let mut args = vec![s(query), s(viewer)];
+    let mut args = vec![s(query)];
+    let visible = if let Some(viewer) = viewer {
+        args.push(s(viewer));
+        "NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?2 AND other = f.user_id)"
+    } else {
+        "NOT EXISTS (SELECT 1 FROM user_blocks WHERE blocker_id = f.user_id)"
+    };
     let mut scores = Vec::new();
     if chars.len() >= 3 {
         let parts = if chars.len() >= 7 { 5 } else { 3 };
@@ -53,7 +59,7 @@ fn search_candidates(column: &str, query: &str, viewer: &str) -> (String, Vec<Js
         }
     }
     let score = if scores.is_empty() { "0".into() } else { scores.join(" + ") };
-    let sql = format!("NOT EXISTS (SELECT 1 FROM blocked_pairs WHERE viewer = ?2 AND other = f.user_id)
+    let sql = format!("{visible}
         AND (instr({column}, ?1) > 0 OR ({score}) > 0)
         ORDER BY CASE WHEN {column} = ?1 THEN 10 WHEN instr({column}, ?1) = 1 THEN 9
         WHEN instr({column}, ?1) > 0 THEN 8 ELSE ({score}) END DESC");
@@ -114,10 +120,32 @@ impl D1Store {
         Ok(r.meta().map_err(err)?.and_then(|m| m.changes).unwrap_or(0))
     }
 
+    /// Sign-in and session rows: small, and replaced or expired soon. They use
+    /// the room the pressure guard always keeps free, so signing in takes one
+    /// query instead of five, and a hiccup of D1 is tried again. Only for
+    /// statements that may run twice.
+    async fn run_session(&self, sql: &str, args: &[JsValue]) -> StoreResult<usize> {
+        self.clear_cache();
+        for wait_ms in [150u64, 500, 0] {
+            match self.stmt(sql, args)?.run().await {
+                Ok(r) => return Ok(changes(&r)),
+                Err(e) if wait_ms > 0 && transient(&e) => worker::Delay::from(std::time::Duration::from_millis(wait_ms)).await,
+                Err(e) => return Err(err(e)),
+            }
+        }
+        Err(StoreError("d1 failed".into()))
+    }
+
     async fn batch(&self, stmts: Vec<D1PreparedStatement>) -> StoreResult<Vec<worker::D1Result>> {
         self.clear_cache();
         super::storage::guarded(&self.db, 32*1024*1024, self.db.batch(stmts)).await.map_err(err)
     }
+}
+
+/// Worth asking again: not a rule of the schema, a broken statement or a used-up quota.
+fn transient(e: &worker::Error) -> bool {
+    let m = e.to_string().to_ascii_lowercase();
+    !["constraint", "syntax", "no such", "type_error", "limit exceeded"].iter().any(|s| m.contains(s))
 }
 
 fn changes(r: &worker::D1Result) -> usize {
@@ -473,10 +501,8 @@ impl AccountStore for D1Store {
     }
 
     async fn put_login(&self, l: &Login) -> StoreResult<()> {
-        self.batch(vec![
-            // Expired sign-ins are cleaned up on the way.
-            self.stmt("DELETE FROM logins WHERE expires < ?1", &[n(l.expires.saturating_sub(glyph_server_core::accounts::LOGIN_TTL))])?,
-            self.stmt(
+        // Expired sign-ins are removed by the scheduled run (`storage::maintain`).
+        self.run_session(
                 "INSERT OR REPLACE INTO logins (id, poll_hash, user_code, device_name, platform, challenge, pending_handle, pending_user_id, user_id, page_hash, expires, link)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
                  WHERE (?9 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?9))
@@ -495,8 +521,7 @@ impl AccountStore for D1Store {
                     n(l.expires),
                     n(l.link as u64),
                 ],
-            )?,
-        ])
+            )
         .await
         .map(|_| ())
     }
@@ -510,7 +535,7 @@ impl AccountStore for D1Store {
     }
 
     async fn claim_login(&self, login: &Login) -> StoreResult<bool> {
-        self.run("DELETE FROM logins WHERE id=?1 AND poll_hash=?2 AND user_id=?3",
+        self.run_session("DELETE FROM logins WHERE id=?1 AND poll_hash=?2 AND user_id=?3",
             &[s(&login.id), s(&login.poll_hash), opt(&login.user_id)]).await.map(|n| n == 1)
     }
     async fn insert_supporter_claim(&self, tx: (&str, &str, &str, u64), code: (&str, &str, &str, u64)) -> StoreResult<bool> {
@@ -527,10 +552,10 @@ impl AccountStore for D1Store {
         self.run("INSERT INTO mcp_mailbox(scope,key,value,expires)
                   SELECT 'storage_write',?1,?2,?3 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?1)
                   ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value, expires=excluded.expires
-                  WHERE mcp_mailbox.expires <= ?4", &[s(user), s(owner), n(now + 600_000), n(now)]).await.map(|n| n == 1)
+                  WHERE mcp_mailbox.expires <= ?4", &[s(user), s(owner), n(now + STORAGE_LEASE_MS), n(now)]).await.map(|n| n == 1)
     }
     async fn delete_login(&self, id: &str) -> StoreResult<()> {
-        self.run("DELETE FROM logins WHERE id = ?1", &[s(id)]).await.map(|_| ())
+        self.run_session("DELETE FROM logins WHERE id = ?1", &[s(id)]).await.map(|_| ())
     }
 
     async fn devices(&self, user_id: &str) -> StoreResult<Vec<Device>> {
@@ -567,7 +592,7 @@ impl AccountStore for D1Store {
     }
 
     async fn put_device(&self, d: &Device) -> StoreResult<()> {
-        self.run(
+        self.run_session(
             &format!("UPDATE devices SET ({DEVICE_COLS}) = (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) WHERE id=?1 AND user_id=?2"),
             &[
                 s(&d.id),
@@ -595,7 +620,7 @@ impl AccountStore for D1Store {
         // One statement: the count and the insert cannot interleave with another sign-in.
         // All service labels count; no limit is a limit nobody reaches.
         let limit = limit.map_or(1_000_000, u64::from);
-        self.run(
+        let added = self.run_session(
             &format!(
                 "INSERT INTO devices ({DEVICE_COLS}) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
                  WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2)
@@ -620,8 +645,18 @@ impl AccountStore for D1Store {
                 n(limit),
             ],
         )
-        .await
-        .map(|c| c == 1)
+        .await;
+        if matches!(added, Ok(1)) {
+            return Ok(true);
+        }
+        // A first try may have been stored although its answer got lost.
+        #[derive(Deserialize)]
+        struct Row {
+            #[allow(dead_code)]
+            id: String,
+        }
+        let stored = self.first::<Row>("SELECT id FROM devices WHERE id = ?1 AND access_hash = ?2", &[s(&d.id), s(&d.access_hash)]).await?.is_some();
+        if stored { Ok(true) } else { added.map(|_| false) }
     }
 
     async fn touch_device(&self, id: &str, last_seen: u64, approximate_location: Option<&str>) -> StoreResult<()> {
@@ -1124,7 +1159,7 @@ impl AccountStore for D1Store {
         ).await
     }
 
-    async fn search_public_profiles(&self, viewer: &str, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
+    async fn search_public_profiles(&self, viewer: Option<&str>, query: &str, limit: u32) -> StoreResult<Vec<ProfileHit>> {
         let (search, args) = search_candidates("u.handle", query, viewer);
         let rows = self.all::<ProfileHit>(&format!(
             "SELECT u.handle, f.avatar FROM profiles f JOIN users u ON u.id = f.user_id
@@ -1145,7 +1180,7 @@ impl AccountStore for D1Store {
             updated_at: u64,
             saves: u64,
         }
-        let (search, args) = search_candidates("p.name_lc", query_lc, viewer);
+        let (search, args) = search_candidates("p.name_lc", query_lc, Some(viewer));
         let rows = self.all::<Row>(&format!(
             "SELECT p.owner_id, p.playlist_id, p.name, p.songs, p.cover, p.created_at, p.updated_at,
                     (SELECT count(*) FROM playlist_saves WHERE source = 'glyph:' || p.owner_id || ':' || p.playlist_id) AS saves
@@ -1197,12 +1232,10 @@ impl AccountStore for D1Store {
     }
 
     async fn mcp_put(&self, scope: &str, key: &str, value: &str, expires: u64) -> StoreResult<()> {
-        self.run(
-            "INSERT OR REPLACE INTO mcp_mailbox (scope, key, value, expires) VALUES (?1, ?2, ?3, ?4)",
-            &[s(scope), s(key), s(value), n(expires)],
-        )
-        .await
-        .map(|_| ())
+        let sql = "INSERT OR REPLACE INTO mcp_mailbox (scope, key, value, expires) VALUES (?1, ?2, ?3, ?4)";
+        let args = [s(scope), s(key), s(value), n(expires)];
+        // Session marks are a few bytes; relay messages can be large.
+        if value.len() <= 256 { self.run_session(sql, &args).await } else { self.run(sql, &args).await }.map(|_| ())
     }
 
     async fn mcp_get(&self, scope: &str, key: &str, now: u64) -> StoreResult<Option<String>> {
@@ -1439,7 +1472,8 @@ impl AccountStore for D1Store {
             self.stmt("INSERT OR IGNORE INTO user_follows (follower_id, followee_id, created_at)
                 SELECT requester_id, target_id, ?3 FROM user_follow_requests
                 WHERE target_id = ?1 AND (?2 = '' OR requester_id = ?2)", &args)?,
-            self.stmt("DELETE FROM user_follow_requests WHERE target_id = ?1 AND (?2 = '' OR requester_id = ?2)", &args)?,
+            // D1 refuses a statement with more values than it uses.
+            self.stmt("DELETE FROM user_follow_requests WHERE target_id = ?1 AND (?2 = '' OR requester_id = ?2)", &args[..2])?,
         ]).await?;
         Ok(())
     }
