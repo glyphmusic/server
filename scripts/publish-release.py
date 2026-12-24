@@ -12,6 +12,8 @@ from pathlib import Path
 def expected_assets(kind, version):
     targets = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
                'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc']
+    if kind == 'server':  # no macOS for now, see .github/workflows/ci.yml
+        targets = [target for target in targets if 'darwin' not in target]
     prefix = {'server': 'glyph-server', 'apps': 'glyph', 'rdlp': 'r-dlp'}[kind]
     names = {f'{prefix}-{version}-{target}.{"zip" if "windows" in target else "tar.gz"}'
              for target in targets}

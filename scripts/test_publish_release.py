@@ -60,7 +60,7 @@ class PublicationTests(unittest.TestCase):
                 digest = hashlib.sha256(name.encode()).hexdigest()
                 (root / (name + '.sha256')).write_text(f'{digest} *{name}\n')
             text = publisher.manifest(root, names)
-            self.assertEqual(len(text.splitlines()), 6)
+            self.assertEqual(len(text.splitlines()), 4)
             for name in names:
                 self.assertIn(f'  {name}\n', text)
             changed = next(iter(names))

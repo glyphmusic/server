@@ -7,6 +7,8 @@ const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const pkg = require('../package.json');
 const MAX = 128 * 1024 * 1024;
+// Newest release with macOS builds, named when this one has none.
+const LAST_MACOS = '0.19.1';
 // Glyph release key (minisign); the same list as glyph_protocol::release.
 const RELEASE_KEYS = ['RWQ2xWZMYa2l251YUhrekvWRC+kaD698lXz0itKGjvNYAauLRTWCzg9o'];
 const ED25519_SPKI = Buffer.from('302a300506032b6570032100','hex');
@@ -113,8 +115,12 @@ async function install({keys = RELEASE_KEYS} = {}) {
   if (fs.existsSync(file) && verify(file)) return file;
   const name = `glyph-server-${pkg.version}-${target()}.${process.platform === 'win32' ? 'zip' : 'tar.gz'}`;
   const base = `https://github.com/glyphmusic/server/releases/download/v${pkg.version}`;
-  const [archive, manifest, signature] = await Promise.all([download(`${base}/${name}`),download(`${base}/SHA256SUMS.txt`,65536),download(`${base}/SHA256SUMS.txt.minisig`,4096)]);
+  const [manifest, signature] = await Promise.all([download(`${base}/SHA256SUMS.txt`,65536),download(`${base}/SHA256SUMS.txt.minisig`,4096)]);
   verifySignature(manifest,signature,keys,`glyph-release repo=glyphmusic/server tag=v${pkg.version}`);
+  if (process.platform === 'darwin' && !manifest.toString().includes(name)) {
+    throw new Error(`Glyph ${pkg.version} is not available for macOS yet. Install the last version that is: npm install -g glyph-server@${LAST_MACOS}`);
+  }
+  const archive = await download(`${base}/${name}`);
   const hash = crypto.createHash('sha256').update(archive).digest('hex');
   if (hash !== checksum(manifest.toString(),name)) throw new Error('SHA-256 mismatch; installation aborted');
   const binary = unpack(archive,process.platform === 'win32',['glyph','glyph.exe','glyph-server','glyph-server.exe']);

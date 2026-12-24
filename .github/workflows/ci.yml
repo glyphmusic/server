@@ -27,7 +27,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # No macOS for now: GitHub had no free runner for hours. To bring it
+        # back, add macos-latest here, the two darwin targets in
+        # release-build.yml and scripts/publish-release.py, and the check
+        # "native (macos-latest)" to the branch rule of main.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

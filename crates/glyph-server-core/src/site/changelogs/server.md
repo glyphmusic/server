@@ -1,5 +1,6 @@
 ## 0.20.0 - 2026-12-24
 
+- There is no macOS build of this version yet. Servers on a Mac stay on 0.19.1 (`npm install -g glyph-server@0.19.1`) or run 0.20.0 with Docker.
 - Signing in no longer fails because of other traffic. It has its own request budget, so browsing as a guest, or other people on the same network, cannot use it up or block it.
 - A finished sign-in is no longer lost when the answer does not reach the app: the app can fetch it again for two minutes. Short database hiccups are tried again, and signing in needs far fewer database queries.
 - The right password clears earlier wrong tries, and more sign-ins can be started from one network.
