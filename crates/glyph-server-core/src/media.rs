@@ -94,6 +94,11 @@ pub fn valid_command(args: &[String]) -> bool {
     }
 }
 
+/// The search text of a [`valid_command`] search (`None`: another command).
+pub fn search_text(args: &[String]) -> Option<&str> {
+    args.last()?.strip_prefix("ytsearch10:")
+}
+
 /// Resolved YouTube audio URLs are reused until shortly before they expire,
 /// so replays, seeks and other users skip the yt-dlp run (several seconds).
 const URL_MARGIN_S: u64 = 20 * 60;

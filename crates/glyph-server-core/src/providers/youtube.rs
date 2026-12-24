@@ -1,6 +1,8 @@
 //! YouTube search: YouTube's own web search endpoint first (one HTTP request,
 //! a few hundred ms), the `yt-dlp` binary as the fallback (no API key, no
 //! quota; a flat search, then one follow-up call for the durations).
+//! A Worker asks its companion first: YouTube lets most requests from
+//! Cloudflare's network hang until they time out.
 //! Playback is only ever the official IFrame embed (`embed_id` = video id),
 //! so nothing is downloaded.
 
@@ -12,6 +14,10 @@ const MAX_RESULTS: usize = 10;
 /// A flat search is fast; the detail call extracts ten pages.
 const FLAT_TIMEOUT_MS: u64 = 8_000;
 const DETAIL_TIMEOUT_MS: u64 = 12_000;
+/// The companion's own web search; yt-dlp still fits into [`FLAT_TIMEOUT_MS`] after it.
+const WEB_LINES_TIMEOUT_MS: u64 = 3_000;
+/// How long a Worker waits for its companion before it also asks YouTube itself.
+const COMPANION_HEAD_START_MS: u64 = 1_500;
 
 /// One `--dump-json` line, as lenient as the tool's output gets.
 #[derive(Deserialize)]
@@ -586,21 +592,40 @@ fn parse_length(s: &str) -> Option<u64> {
     (total > 0).then_some(total * 1000)
 }
 
-/// Candidates from a web search response (live streams, premieres and
-/// broken entries left out).
-pub(crate) fn parse_native(v: &serde_json::Value) -> Vec<Candidate> {
+/// One video of a web search response.
+struct WebVideo {
+    id: String,
+    title: String,
+    channel: String,
+    duration_ms: u64,
+}
+
+fn web_thumb(id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+}
+
+/// The videos of a web search response, each once (live streams, premieres
+/// and broken entries left out).
+fn web_videos(v: &serde_json::Value) -> Vec<WebVideo> {
     let mut found = Vec::new();
     video_renderers(v, &mut found);
-    let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for r in found {
-        let Some(id) = r["videoId"].as_str().filter(|id| crate::media::valid_video_id(id)) else { continue };
-        let Some(raw_title) = text_of(&r["title"]) else { continue };
-        let Some(ms) = text_of(&r["lengthText"]).and_then(|s| parse_length(&s)) else { continue };
-        if !seen.insert(id.to_string()) {
-            continue;
-        }
-        let channel = text_of(&r["ownerText"]).or_else(|| text_of(&r["longBylineText"])).unwrap_or_default();
+    found
+        .into_iter()
+        .filter_map(|r| {
+            let id = r["videoId"].as_str().filter(|id| crate::media::valid_video_id(id))?;
+            let title = text_of(&r["title"])?;
+            let duration_ms = text_of(&r["lengthText"]).and_then(|s| parse_length(&s))?;
+            let channel = text_of(&r["ownerText"]).or_else(|| text_of(&r["longBylineText"])).unwrap_or_default();
+            seen.insert(id.to_string()).then(|| WebVideo { id: id.to_string(), title, channel, duration_ms })
+        })
+        .collect()
+}
+
+/// Candidates from a web search response.
+pub(crate) fn parse_native(v: &serde_json::Value) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for WebVideo { id, title: raw_title, channel, duration_ms } in web_videos(v) {
         let is_topic = channel.ends_with(" - Topic");
         let mut artist = channel.trim_end_matches(" - Topic").trim_end_matches("VEVO").trim().to_string();
         let mut title = raw_title.clone();
@@ -621,11 +646,11 @@ pub(crate) fn parse_native(v: &serde_json::Value) -> Vec<Candidate> {
         if low.contains("official audio") {
             bonus += 0.10;
         }
-        let mut t = new_track(id, ProviderId::YouTube, &title, &artist);
-        t.duration_ms = Some(ms);
-        t.cover_url = Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+        let mut t = new_track(&id, ProviderId::YouTube, &title, &artist);
+        t.duration_ms = Some(duration_ms);
+        t.cover_url = Some(web_thumb(&id));
         t.permalink = Some(format!("https://www.youtube.com/watch?v={id}"));
-        out.push(Candidate { track: t, bonus, playback: Some(playback(id)) });
+        out.push(Candidate { track: t, bonus, playback: Some(playback(&id)) });
         if out.len() >= MAX_RESULTS {
             break;
         }
@@ -634,7 +659,7 @@ pub(crate) fn parse_native(v: &serde_json::Value) -> Vec<Candidate> {
 }
 
 /// One request to YouTube's web search (videos only).
-async fn native_search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
+async fn web_search(svc: &Services, q: &str) -> PResult<serde_json::Value> {
     let body = serde_json::json!({
         "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
         "query": q,
@@ -651,25 +676,82 @@ async fn native_search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
         ],
         body: Some(body.to_string().into_bytes()),
     };
-    let v: serde_json::Value = fetch_json(svc, req).await?;
+    fetch_json(svc, req).await
+}
+
+async fn native_search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
+    let v = web_search(svc, q).await?;
     let out = parse_native(&v);
-    if out.is_empty() {
-        // A valid YouTube search payload with 0 results (e.g. an unindexed ISRC)
-        // is a genuine miss; do not burn seconds spawning yt-dlp for it.
-        if v.get("contents").is_some() {
-            return Ok(out);
-        }
+    // A valid YouTube search payload with 0 results (e.g. an unindexed ISRC)
+    // is a genuine miss; do not burn seconds spawning yt-dlp for it.
+    if out.is_empty() && v.get("contents").is_none() {
         return Err(ProviderError::Parse);
     }
     Ok(out)
 }
 
+/// The companion's answer to a Worker's `ytsearch10:` command without
+/// yt-dlp: the same JSON lines from YouTube's web search, in a fraction of
+/// the time. `None` (blocked, slow, no video in a format known here): run
+/// yt-dlp, whose parser is updated on its own.
+pub async fn web_search_lines(svc: &Services, q: &str) -> Option<String> {
+    let v = with_timeout(&*svc.rt, WEB_LINES_TIMEOUT_MS, web_search(svc, q)).await?.ok()?;
+    let lines: String = web_videos(&v)
+        .into_iter()
+        .take(MAX_RESULTS)
+        .map(|w| {
+            let line = serde_json::json!({
+                "id": w.id, "title": w.title, "channel": w.channel,
+                "duration": w.duration_ms as f64 / 1000.0, "thumbnail": web_thumb(&w.id),
+            });
+            format!("{line}\n")
+        })
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// `companion` first, `own` (this server's web search) once the companion
+/// failed or needs longer than its head start. Any answer of the companion
+/// counts; an own one without hits only once the companion failed.
+async fn companion_first<T>(
+    svc: &Services,
+    companion: impl std::future::Future<Output = PResult<Vec<T>>>,
+    own: impl std::future::Future<Output = PResult<Vec<T>>>,
+) -> PResult<Vec<T>> {
+    use futures::future::{select, Either};
+    let mut companion = Box::pin(companion);
+    let own = Box::pin(own);
+    match with_timeout(&*svc.rt, COMPANION_HEAD_START_MS, companion.as_mut()).await {
+        Some(Err(e)) => return own.await.map_err(|_| e),
+        Some(hits) => return hits,
+        None => {}
+    }
+    match select(companion, own).await {
+        Either::Left((Err(e), own)) => own.await.map_err(|_| e),
+        Either::Left((hits, _)) => hits,
+        Either::Right((Ok(hits), _)) if !hits.is_empty() => Ok(hits),
+        Either::Right((own, companion)) => match companion.await {
+            Err(e) => own.map_err(|_| e),
+            hits => hits,
+        },
+    }
+}
+
 pub async fn search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
+    let own = async { with_timeout(&*svc.rt, 4_000, native_search(svc, q)).await.unwrap_or(Err(ProviderError::Timeout)) };
+    if svc.config.ytdlp_is_remote() {
+        return companion_first(svc, command_search(svc, q), own).await;
+    }
     // Seconds faster than starting yt-dlp; yt-dlp stays the fallback (also
     // when YouTube answers the web request with a bot check).
-    if let Some(Ok(hits)) = with_timeout(&*svc.rt, 4_000, native_search(svc, q)).await {
+    if let Ok(hits) = own.await {
         return Ok(hits);
     }
+    command_search(svc, q).await
+}
+
+/// Search through the yt-dlp command (on a Worker: the companion).
+async fn command_search(svc: &Services, q: &str) -> PResult<Vec<Candidate>> {
     let bin = svc.config.ytdlp_path.clone().ok_or(ProviderError::NotConfigured)?;
 
     let mut args = base_args();
@@ -814,32 +896,18 @@ fn video_rank(item: &glyph_protocol::VideoCandidate, artist: &str, title: &str) 
 }
 
 fn parse_native_videos(v: &serde_json::Value) -> Vec<glyph_protocol::VideoCandidate> {
-    let mut found = Vec::new();
-    video_renderers(v, &mut found);
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for r in found {
-        let Some(id) = r["videoId"].as_str().filter(|id| crate::media::valid_video_id(id)) else { continue };
-        let Some(raw_title) = text_of(&r["title"]) else { continue };
-        let Some(ms) = text_of(&r["lengthText"]).and_then(|s| parse_length(&s)) else { continue };
-        if !seen.insert(id.to_string()) {
-            continue;
-        }
-        let channel = text_of(&r["ownerText"]).or_else(|| text_of(&r["longBylineText"])).unwrap_or_default();
-        let kind = classify_video(&raw_title, &channel);
-        out.push(glyph_protocol::VideoCandidate {
-            id: id.to_string(),
-            title: raw_title,
-            channel,
-            duration_ms: Some(ms),
-            thumbnail: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
-            kind,
-        });
-        if out.len() >= MAX_RESULTS {
-            break;
-        }
-    }
-    out
+    web_videos(v)
+        .into_iter()
+        .take(MAX_RESULTS)
+        .map(|w| glyph_protocol::VideoCandidate {
+            kind: classify_video(&w.title, &w.channel),
+            thumbnail: Some(web_thumb(&w.id)),
+            duration_ms: Some(w.duration_ms),
+            id: w.id,
+            title: w.title,
+            channel: w.channel,
+        })
+        .collect()
 }
 
 /// Search YouTube for watchable music videos, preferring real music videos over
@@ -850,56 +918,49 @@ pub async fn search_videos(
     artist: &str,
     title: &str,
 ) -> PResult<Vec<glyph_protocol::VideoCandidate>> {
-    let body = serde_json::json!({
-        "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
-        "query": query,
-        "params": "EgIQAQ==",
-    });
-    let req = crate::traits::HttpRequest {
-        method: crate::traits::Method::Post,
-        url: SEARCH_URL.into(),
-        headers: vec![
-            ("content-type".into(), "application/json".into()),
-            ("x-youtube-client-name".into(), "1".into()),
-            ("x-youtube-client-version".into(), WEB_CLIENT_VERSION.into()),
-            ("origin".into(), "https://www.youtube.com".into()),
-        ],
-        body: Some(body.to_string().into_bytes()),
+    let own = async {
+        let v = with_timeout(&*svc.rt, 5_000, web_search(svc, query)).await.unwrap_or(Err(ProviderError::Timeout))?;
+        Ok(parse_native_videos(&v))
     };
-    let mut results = match with_timeout(&*svc.rt, 5_000, fetch_json::<serde_json::Value>(svc, req)).await {
-        Some(Ok(v)) => parse_native_videos(&v),
-        _ => Vec::new(),
-    };
-    if results.is_empty() {
-        if let Some(bin) = svc.config.ytdlp_path.clone() {
-            let mut args = base_args();
-            args.push("--dump-json".into());
-            args.push("--flat-playlist".into());
-            args.push(format!("ytsearch{MAX_RESULTS}:{query}"));
-            if let Ok(flat) = run(svc, &bin, &args, FLAT_TIMEOUT_MS).await {
-                let mut seen = std::collections::HashSet::new();
-                for e in flat {
-                    if !crate::media::valid_video_id(&e.id) || e.title.is_empty() || !seen.insert(e.id.clone()) {
-                        continue;
-                    }
-                    if e.live_status.as_deref().is_some_and(|s| s != "not_live") || e.availability.as_deref() == Some("private") {
-                        continue;
-                    }
-                    let channel = e.channel.filter(|s| !s.is_empty()).or(e.uploader).unwrap_or_default();
-                    let kind = classify_video(&e.title, &channel);
-                    results.push(glyph_protocol::VideoCandidate {
-                        thumbnail: Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", e.id)),
-                        duration_ms: e.duration.filter(|d| *d > 0.0).map(|d| (d * 1000.0) as u64),
-                        id: e.id,
-                        title: e.title,
-                        channel,
-                        kind,
-                    });
-                }
-            }
+    let mut results = if svc.config.ytdlp_is_remote() {
+        companion_first(svc, command_search_videos(svc, query), own).await.unwrap_or_default()
+    } else {
+        match own.await {
+            Ok(hits) if !hits.is_empty() => hits,
+            _ => command_search_videos(svc, query).await.unwrap_or_default(),
         }
-    }
+    };
     results.sort_by(|a, b| video_rank(b, artist, title).cmp(&video_rank(a, artist, title)));
+    Ok(results)
+}
+
+/// Music videos through the yt-dlp command (on a Worker: the companion).
+async fn command_search_videos(svc: &Services, query: &str) -> PResult<Vec<glyph_protocol::VideoCandidate>> {
+    let bin = svc.config.ytdlp_path.clone().ok_or(ProviderError::NotConfigured)?;
+    let mut args = base_args();
+    args.push("--dump-json".into());
+    args.push("--flat-playlist".into());
+    args.push(format!("ytsearch{MAX_RESULTS}:{query}"));
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for e in run(svc, &bin, &args, FLAT_TIMEOUT_MS).await? {
+        if !crate::media::valid_video_id(&e.id) || e.title.is_empty() || !seen.insert(e.id.clone()) {
+            continue;
+        }
+        if e.live_status.as_deref().is_some_and(|s| s != "not_live") || e.availability.as_deref() == Some("private") {
+            continue;
+        }
+        let channel = e.channel.filter(|s| !s.is_empty()).or(e.uploader).unwrap_or_default();
+        let kind = classify_video(&e.title, &channel);
+        results.push(glyph_protocol::VideoCandidate {
+            thumbnail: Some(web_thumb(&e.id)),
+            duration_ms: e.duration.filter(|d| *d > 0.0).map(|d| (d * 1000.0) as u64),
+            id: e.id,
+            title: e.title,
+            channel,
+            kind,
+        });
+    }
     Ok(results)
 }
 
@@ -908,6 +969,7 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use futures::executor::block_on;
+    use std::sync::Arc;
 
     #[test]
     fn parses_native_and_nullable_channel_searches() {
@@ -989,6 +1051,59 @@ mod tests {
         let hits = block_on(search(&h.svc, "RUA1D2622252")).unwrap();
         assert!(hits.is_empty());
         assert_eq!(h.cmds.call_count("ytsearch10:"), 0);
+    }
+
+    #[test]
+    fn worker_asks_its_companion_first_and_youtube_as_backup() {
+        const WEB: &str = r#"{"contents":[{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"simpleText":"Rick Astley - Never Gonna Give You Up"},"ownerText":{"runs":[{"text":"Rick Astley"}]},"lengthText":{"simpleText":"3:33"}}}]}"#;
+        let worker = || {
+            let mut h = harness_with_ytdlp(all_secrets());
+            Arc::get_mut(&mut h.svc).unwrap().config.ytdlp_path = Some(crate::config::REMOTE_YTDLP.into());
+            h
+        };
+        // The companion's lines read like the web search itself.
+        let h = harness_with_ytdlp(all_secrets());
+        h.http.on("youtubei/v1/search", 200, WEB);
+        let lines = block_on(web_search_lines(&h.svc, "rick")).unwrap();
+        let web = block_on(search(&h.svc, "rick")).unwrap();
+        assert_eq!(h.cmds.call_count("ytsearch10:"), 0);
+
+        let h = worker();
+        h.cmds.on("ytsearch10:rick", &lines);
+        assert_eq!(block_on(search(&h.svc, "rick")).unwrap(), web);
+        assert_eq!(h.http.call_count("youtubei"), 0, "no request that YouTube lets hang");
+
+        // Companion out: YouTube is asked from here.
+        let h = worker();
+        *h.cmds.failed.lock().unwrap() = Some("ytsearch10:".into());
+        h.http.on("youtubei/v1/search", 200, WEB);
+        assert_eq!(block_on(search(&h.svc, "rick")).unwrap(), web);
+
+        // Both out: the companion's error, a network one, never pauses YouTube.
+        let h = worker();
+        *h.cmds.failed.lock().unwrap() = Some("ytsearch10:".into());
+        assert_eq!(block_on(search(&h.svc, "rick")).unwrap_err(), ProviderError::Network);
+
+        // Slow companion: own hits win, an own miss waits for it and stays a miss if it fails.
+        h.rt.instant_sleep.store(true, std::sync::atomic::Ordering::SeqCst);
+        let slow = |answer: PResult<Vec<u8>>| {
+            let (mut polls, mut answer) = (0, Some(answer));
+            std::future::poll_fn(move |cx| {
+                polls += 1;
+                cx.waker().wake_by_ref();
+                if polls < 4 { std::task::Poll::Pending } else { std::task::Poll::Ready(answer.take().unwrap()) }
+            })
+        };
+        let first = |companion, own| block_on(companion_first(&h.svc, slow(companion), std::future::ready(own)));
+        assert_eq!(first(Ok(vec![1]), Ok(vec![2])), Ok(vec![2]));
+        assert_eq!(first(Ok(vec![1]), Ok(vec![])), Ok(vec![1]));
+        assert_eq!(first(Err(ProviderError::Network), Ok(vec![])), Ok(vec![]));
+        assert_eq!(first(Err(ProviderError::Network), Err(ProviderError::Parse)), Err(ProviderError::Network));
+
+        // A page without a video known here is left to yt-dlp.
+        let h = harness_with_ytdlp(all_secrets());
+        h.http.on("youtubei/v1/search", 200, r#"{"contents":[{"lockupViewModel":{}}]}"#);
+        assert!(block_on(web_search_lines(&h.svc, "rick")).is_none());
     }
 
     #[test]

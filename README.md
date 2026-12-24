@@ -115,9 +115,9 @@ is skipped for 10 minutes.
 
 ### Quotas
 
-* **YouTube search uses yt-dlp, no key and no quota.** The server runs
-  `yt-dlp --dump-json` locally, so nothing is downloaded: only ids, titles,
-  channels, durations and thumbnails are read. Worker audio uses the private
+* **YouTube search needs no key and has no quota.** The server asks YouTube's
+  web search and runs `yt-dlp --dump-json` when that fails. Nothing is
+  downloaded: only ids, titles, channels, durations and thumbnails are read. Worker audio uses the private
   companion and is streamed through the Worker. Install yt-dlp (`pip install -U yt-dlp`, a package
   manager, or a release binary from https://github.com/yt-dlp/yt-dlp); point
   `ytdlp_path` in `server.toml` at it if it is not in `PATH`. Without yt-dlp

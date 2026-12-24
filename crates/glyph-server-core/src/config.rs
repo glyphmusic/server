@@ -27,6 +27,9 @@ impl std::fmt::Debug for Secrets {
     }
 }
 
+/// [`Config::ytdlp_path`] on a Worker: the companion runs the commands.
+pub const REMOTE_YTDLP: &str = "remote";
+
 /// Key names accepted by the admin API / `server.toml` / Worker secrets
 /// (the latter in upper case), with the provider each belongs to.
 pub const KEY_NAMES: [(&str, ProviderId); 7] = [
@@ -312,6 +315,11 @@ impl Config {
             cloudflare_plan: CloudflarePlan::Auto,
             cloudflare: None,
         }
+    }
+
+    /// yt-dlp runs on the companion, not on this machine (Cloudflare Worker).
+    pub fn ytdlp_is_remote(&self) -> bool {
+        self.ytdlp_path.as_deref() == Some(REMOTE_YTDLP)
     }
 
     pub fn provider_enabled(&self, id: ProviderId) -> bool {

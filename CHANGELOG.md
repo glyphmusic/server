@@ -1,3 +1,7 @@
+## Unreleased
+
+- Search is much faster on Cloudflare servers with a companion. Songs from YouTube used to arrive only after about six seconds, because the server first waited for an answer that YouTube often does not give to Cloudflare. It now asks the companion right away, and the companion searches YouTube with one request instead of starting yt-dlp. Searching for a song's music videos gets faster the same way. Update the companion too for the full effect.
+
 ## 0.19.1 - 2026-12-22
 
 - Song, artist and playlist radios stay with the music they started from. Artists you like in general only show up when they are related to that music, so a pop radio no longer gets phonk in between.

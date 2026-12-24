@@ -918,6 +918,13 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
     }
     let Ok(command) = serde_json::from_slice::<CommandRequest>(body) else { return plain(StatusCode::BAD_REQUEST, "invalid command") };
     if !valid_command(&command.args) { return plain(StatusCode::BAD_REQUEST, "command denied"); }
+    // A search is one web request; starting yt-dlp for it takes seconds.
+    if let Some(q) = glyph_server_core::media::search_text(&command.args) {
+        if let Some(stdout) = glyph_server_core::providers::youtube::web_search_lines(&svc, q).await {
+            let body = serde_json::to_vec(&CommandResponse { stdout }).unwrap();
+            return Response::builder().header("content-type", "application/json").header("cache-control", "no-store").body(Body::from(body)).unwrap();
+        }
+    }
     let Some(bin) = svc.config.ytdlp_path.as_deref() else { return plain(StatusCode::SERVICE_UNAVAILABLE, "yt-dlp missing") };
     match svc.cmds.run(bin, &command.args, 20_000).await {
         Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => {

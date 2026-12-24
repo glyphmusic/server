@@ -294,7 +294,7 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
         // `remote companion off`: YouTube search is off, audio answers 503.
         _ if !config.companion_enabled => Arc::new(NoCommands),
         (Some(url), Some(creds)) if url.starts_with("https://") => {
-            config.ytdlp_path = Some("remote".into());
+            config.ytdlp_path = Some(glyph_server_core::config::REMOTE_YTDLP.into());
             // Remote extraction includes the network round trip and metadata lookup.
             Arc::new(RemoteCommands { url, creds })
         }
