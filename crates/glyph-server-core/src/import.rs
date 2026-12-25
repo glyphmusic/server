@@ -1,7 +1,10 @@
 //! `POST /v1/import/spotify`: read the track list of a *public* playlist
-//! (Spotify, Deezer, YouTube, SoundCloud link or a Last.fm profile) with the
-//! server's keys, so the app needs none. Metadata only; resolving happens
+//! (Spotify, Deezer, YouTube, Apple Music, SoundCloud link or a Last.fm profile)
+//! with the server's keys, or without any (`keyless`, up to 100 songs), so the
+//! app needs none. Metadata only; resolving happens
 //! per track via `/v1/resolve`. Private libraries are read by the app itself.
+
+mod keyless;
 
 use crate::error::ApiErr;
 use crate::providers::{self, build_url, fetch_json, new_track, spotify, ProviderError};
@@ -64,6 +67,17 @@ pub struct PageResponse {
     /// (Spotify, Deezer, Last.fm), letting clients fetch remaining pages in parallel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total: Option<usize>,
+    /// Address of the list's own picture (web player; the apps look it up
+    /// themselves). Only on the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+}
+
+/// Lists without an own picture get one made of their songs, or show their
+/// first video: Glyph draws its own from the songs, so those are left out.
+/// Spotify's editorial pictures are named in 300 px: the same one in 640 px.
+pub(crate) fn own_cover(url: Option<&str>) -> Option<String> {
+    url.filter(|u| u.starts_with("https://") && !u.contains("//mosaic.scdn.co/") && !u.contains("ytimg.com/vi")).map(|u| u.replace("/ab67706f00000002", "/ab67706f00000003"))
 }
 
 impl PageRequest {
@@ -82,7 +96,14 @@ pub async fn page(svc: &Services, req: &PageRequest) -> Result<PageResponse, Api
     let canonical = canonical_url(&req.url).ok_or_else(|| ApiErr::bad_request("unsupported import link"))?;
     let key = format!("import-native-page-v3:{}:{}:{}", req.max_tracks, canonical, req.offset);
     if let Some(page) = crate::cache::get_json::<PageResponse>(&*svc.cache, &key).await { return Ok(page); }
-    let page = provider_page(svc, req).await?;
+    let page = match provider_page(svc, req).await {
+        // Spotify refuses most lists to server keys: the public page still has them.
+        Err(err) if req.offset == 0 && err.status != 400 => match parse_url(&req.url) {
+            Some(Target::Spotify(id)) if svc.config.secrets.spotify_client_id.is_some() => keyless::spotify(svc, &id).await.map_err(|_| err)?,
+            _ => return Err(err),
+        },
+        other => other?,
+    };
     crate::cache::put_json(&*svc.cache, &key, &page, 600).await;
     Ok(page)
 }
@@ -100,24 +121,41 @@ async fn provider_page(svc: &Services, req: &PageRequest) -> Result<PageResponse
         Ok(())
     }
     let target = parse_url(&req.url).ok_or_else(|| ApiErr::bad_request("unsupported import link"))?;
+    let secrets = &svc.config.secrets;
+    let keyless = match &target {
+        Target::Spotify(_) => secrets.spotify_client_id.is_none() || secrets.spotify_client_secret.is_none(),
+        Target::YouTube(_) => secrets.youtube_api_key.is_none(),
+        Target::Apple(_) => true,
+        _ => false,
+    };
+    if keyless {
+        if req.offset > 0 { return Err(keyless::first_page_only()); }
+        match &target {
+            Target::Spotify(id) => return keyless::spotify(svc, id).await,
+            Target::YouTube(id) => return keyless::youtube(svc, id).await,
+            Target::Apple(path) => return keyless::apple(svc, path).await,
+            _ => {}
+        }
+    }
     let canonical = canonical_url(&req.url).ok_or_else(|| ApiErr::bad_request("unsupported import link"))?;
-    let meta_key = format!("import-meta-v1:{canonical}");
+    let meta_key = format!("import-meta-v2:{canonical}");
     let offset = req.offset.to_string();
     let limit = (req.max_tracks - req.offset).min(IMPORT_PAGE_SIZE);
     let count = limit.to_string();
-    let (name, source, tracks, more, known_total) = match target {
+    let (name, source, tracks, more, known_total, cover) = match target {
         Target::Spotify(id) => {
             let tok = spotify::token(svc).await.map_err(map_err)?;
             let (k, v) = spotify::auth(&tok);
             let base = format!("https://api.spotify.com/v1/playlists/{id}");
-            let (name, meta_total) = match crate::cache::get_json::<(String, Option<u64>)>(&*svc.cache, &meta_key).await {
+            let (name, meta_total, cover) = match crate::cache::get_json::<(String, Option<u64>, Option<String>)>(&*svc.cache, &meta_key).await {
                 Some(cached) => cached,
                 None => {
-                    let meta = read(svc, HttpRequest::get(build_url(&base, &[("fields", "name,items(total)")])).header(k, v.clone())).await?;
+                    let meta = read(svc, HttpRequest::get(build_url(&base, &[("fields", "name,images,items(total)")])).header(k, v.clone())).await?;
                     let name = meta["name"].as_str().unwrap_or("Spotify playlist").to_string();
                     let total = meta["items"]["total"].as_u64().or_else(|| meta["tracks"]["total"].as_u64());
-                    crate::cache::put_json(&*svc.cache, &meta_key, &(name.clone(), total), 600).await;
-                    (name, total)
+                    let cover = own_cover(meta["images"][0]["url"].as_str());
+                    crate::cache::put_json(&*svc.cache, &meta_key, &(name.clone(), total, cover.clone()), 600).await;
+                    (name, total, cover)
                 }
             };
             check_size(meta_total, req.max_tracks)?;
@@ -162,22 +200,23 @@ async fn provider_page(svc: &Services, req: &PageRequest) -> Result<PageResponse
                 }
                 more
             };
-            (name, ProviderId::Spotify, tracks, more, total.map(|t| t as usize))
+            (name, ProviderId::Spotify, tracks, more, total.map(|t| t as usize), cover)
         }
         Target::Deezer(id) | Target::DeezerUser(id) => {
             let favorites = matches!(parse_url(&req.url), Some(Target::DeezerUser(_)));
             let base = if favorites { format!("https://api.deezer.com/user/{id}") } else { format!("https://api.deezer.com/playlist/{id}") };
-            let (name, meta_total) = if favorites {
-                (format!("Deezer favorites ({id})"), None)
+            let (name, meta_total, cover) = if favorites {
+                (format!("Deezer favorites ({id})"), None, None)
             } else {
-                match crate::cache::get_json::<(String, Option<u64>)>(&*svc.cache, &meta_key).await {
+                match crate::cache::get_json::<(String, Option<u64>, Option<String>)>(&*svc.cache, &meta_key).await {
                     Some(cached) => cached,
                     None => {
                         let meta = read(svc, HttpRequest::get(base.clone())).await?;
                         let title = meta["title"].as_str().unwrap_or("Deezer playlist").to_string();
                         let total = meta["nb_tracks"].as_u64();
-                        crate::cache::put_json(&*svc.cache, &meta_key, &(title.clone(), total), 600).await;
-                        (title, total)
+                        let cover = own_cover(meta["picture_big"].as_str());
+                        crate::cache::put_json(&*svc.cache, &meta_key, &(title.clone(), total, cover.clone()), 600).await;
+                        (title, total, cover)
                     }
                 }
             };
@@ -187,7 +226,7 @@ async fn provider_page(svc: &Services, req: &PageRequest) -> Result<PageResponse
             check_size(page_total, req.max_tracks)?;
             let rows = page["data"].as_array().ok_or_else(|| ApiErr::unavailable("invalid Deezer page"))?;
             let tracks = rows.iter().filter_map(|t| serde_json::from_value::<providers::deezer::DzTrack>(t.clone()).ok()).map(|t| providers::deezer::to_candidate(t).track).collect();
-            (name, ProviderId::Deezer, tracks, page["next"].as_str().is_some(), page_total.or(meta_total).map(|t| t as usize))
+            (name, ProviderId::Deezer, tracks, page["next"].as_str().is_some(), page_total.or(meta_total).map(|t| t as usize), cover)
         }
         Target::LastFm(user) => {
             let key = svc.config.secrets.lastfm_api_key.as_deref().ok_or_else(|| map_err(ProviderError::NotConfigured))?;
@@ -204,7 +243,7 @@ async fn provider_page(svc: &Services, req: &PageRequest) -> Result<PageResponse
                 Some(new_track(format!("{artist}|{title}"), ProviderId::LastFm, title, artist))
             }).collect();
             let pages = list["@attr"]["totalPages"].as_str().and_then(|n| n.parse::<usize>().ok()).unwrap_or(1);
-            (format!("{user} (Last.fm loved)"), ProviderId::LastFm, tracks, req.offset / IMPORT_PAGE_SIZE + 1 < pages, total.map(|t| t as usize))
+            (format!("{user} (Last.fm loved)"), ProviderId::LastFm, tracks, req.offset / IMPORT_PAGE_SIZE + 1 < pages, total.map(|t| t as usize), None)
         }
         Target::YouTube(id) => {
             let key = svc.config.secrets.youtube_api_key.as_deref().ok_or_else(|| map_err(ProviderError::NotConfigured))?;
@@ -212,7 +251,7 @@ async fn provider_page(svc: &Services, req: &PageRequest) -> Result<PageResponse
             let mut token = if req.offset == 0 { None } else {
                 Some(crate::cache::get_json::<String>(&*svc.cache, &cursor_key(req.offset)).await.ok_or_else(|| ApiErr::new(409, "import_expired", "import cursor expired; restart the import"))?)
             };
-            let (name, meta_total) = match crate::cache::get_json::<(String, Option<u64>)>(&*svc.cache, &meta_key).await {
+            let (name, meta_total, cover) = match crate::cache::get_json::<(String, Option<u64>, Option<String>)>(&*svc.cache, &meta_key).await {
                 Some(cached) => cached,
                 None => {
                     let meta = read(svc, HttpRequest::get(build_url("https://www.googleapis.com/youtube/v3/playlists", &[("part", "snippet,contentDetails"), ("id", &id), ("key", key)]))).await?;
@@ -220,8 +259,10 @@ async fn provider_page(svc: &Services, req: &PageRequest) -> Result<PageResponse
                     if !item.is_object() { return Err(ApiErr::not_found("playlist not found or not public")); }
                     let name = item["snippet"]["title"].as_str().unwrap_or("YouTube playlist").to_string();
                     let total = item["contentDetails"]["itemCount"].as_u64();
-                    crate::cache::put_json(&*svc.cache, &meta_key, &(name.clone(), total), 600).await;
-                    (name, total)
+                    let pictures = &item["snippet"]["thumbnails"];
+                    let cover = own_cover(["maxres", "standard", "high"].iter().find_map(|size| pictures[size]["url"].as_str()));
+                    crate::cache::put_json(&*svc.cache, &meta_key, &(name.clone(), total, cover.clone()), 600).await;
+                    (name, total, cover)
                 }
             };
             check_size(meta_total, req.max_tracks)?;
@@ -249,14 +290,15 @@ async fn provider_page(svc: &Services, req: &PageRequest) -> Result<PageResponse
             }
             if let Some(t) = &token { crate::cache::put_json(&*svc.cache, &cursor_key(req.offset + IMPORT_PAGE_SIZE), t, 600).await; }
             // YouTube uses opaque pageToken cursors, so omit `total` to keep clients sequential.
-            (name, ProviderId::YouTube, tracks, token.is_some(), None)
+            (name, ProviderId::YouTube, tracks, token.is_some(), None, cover)
         }
+        Target::Apple(path) => return keyless::apple(svc, &path).await,
         Target::SoundCloud(segs) => return providers::soundcloud::import_page(svc, &req.url, &segs, req.offset, req.max_tracks).await.map_err(map_err),
     };
     if tracks.len() > limit || (more && req.offset + IMPORT_PAGE_SIZE >= req.max_tracks) {
         return Err(ApiErr::bad_request(format!("playlists may contain at most {} songs", req.max_tracks)));
     }
-    Ok(PageResponse { list: ImportResponse { name, source, tracks }, next_offset: more.then_some(req.offset + IMPORT_PAGE_SIZE), total: known_total })
+    Ok(PageResponse { list: ImportResponse { name, source, tracks }, next_offset: more.then_some(req.offset + IMPORT_PAGE_SIZE), total: known_total, cover: cover.filter(|_| req.offset == 0) })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +308,8 @@ pub enum Target {
     DeezerUser(String),
     LastFm(String),
     YouTube(String),
+    /// music.apple.com: `<country>/<playlist|album>/<id>`.
+    Apple(String),
     /// soundcloud.com link: path segments (set, likes, tracks, one song).
     SoundCloud(Vec<String>),
 }
@@ -304,6 +348,19 @@ pub fn parse_url(raw: &str) -> Option<Target> {
             let first = segs.first()?;
             (!SOUNDCLOUD_RESERVED.contains(&first.as_str()) && segs.len() <= 3 && segs.iter().all(|s| valid_id(s))).then_some(Target::SoundCloud(segs))
         }
+        "music.apple.com" => {
+            let segs: Vec<&str> = segs.iter().copied().filter(|s| !s.is_empty()).collect();
+            let (country, kind, id) = match segs.as_slice() {
+                [country, kind, id] | [country, kind, _, id] => (*country, *kind, *id),
+                _ => return None,
+            };
+            let ok = country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic()) && match kind {
+                "playlist" => id.strip_prefix("pl.").is_some_and(valid_id),
+                "album" => !id.is_empty() && id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit()),
+                _ => false,
+            };
+            ok.then(|| Target::Apple(format!("{}/{kind}/{id}", country.to_ascii_lowercase())))
+        }
         "last.fm" | "lastfm.de" | "lastfm.com" => after("user").filter(|i| valid_id(i)).map(|i| Target::LastFm(i.into())),
         "youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be" => u
             .query_pairs()
@@ -324,6 +381,7 @@ pub fn canonical_url(raw: &str) -> Option<String> {
         Target::DeezerUser(id) => format!("https://www.deezer.com/profile/{id}"),
         Target::LastFm(user) => format!("https://www.last.fm/user/{user}"),
         Target::YouTube(id) => format!("https://www.youtube.com/playlist?list={id}"),
+        Target::Apple(path) => format!("https://music.apple.com/{path}"),
         Target::SoundCloud(segs) => format!("https://soundcloud.com/{}", segs.join("/")),
     })
 }

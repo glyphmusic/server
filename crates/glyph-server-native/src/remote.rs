@@ -98,6 +98,16 @@ pub enum RemoteCmd {
         #[command(subcommand)]
         cmd: GraceCmd,
     },
+    /// Send a message to every Glyph app (shown there as a dialog)
+    Announce {
+        #[command(subcommand)]
+        cmd: AnnounceCmd,
+    },
+    /// Change the short links and the links the apps show, without a deploy
+    Links {
+        #[command(subcommand)]
+        cmd: LinksCmd,
+    },
     /// Recent server log lines
     Logs(LogArgs),
     /// Check for or install a server update
@@ -342,6 +352,59 @@ pub struct GraceOpts {
     /// Who or what this is for, shown in the list
     #[arg(long)]
     note: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LinksCmd {
+    /// Every link and where it goes
+    List,
+    /// Add a link or change one (only what you pass changes)
+    Set {
+        /// `discord` for glyph.my/discord
+        name: String,
+        /// Address it opens (https://...)
+        #[arg(long)]
+        to: Option<String>,
+        /// Text in the app (Settings > About); a new link needs it to show up there
+        #[arg(long)]
+        label: Option<String>,
+        /// Name of a Glyph icon, e.g. discord
+        #[arg(long)]
+        icon: Option<String>,
+        /// Place in the app's list, from 1
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=50))]
+        position: Option<u8>,
+    },
+    /// Do not show a link in the app (its address keeps working)
+    Hide { name: String },
+    /// Show a hidden link again
+    Show { name: String },
+    /// Undo every change of a link (removes one you added)
+    Reset { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AnnounceCmd {
+    /// Send a message. Without --keep only the apps open right now get it
+    Send {
+        text: String,
+        /// Heading of the dialog
+        #[arg(long, default_value = "")]
+        title: String,
+        /// Also show it to everyone who opens Glyph later and has not seen it
+        #[arg(long)]
+        keep: bool,
+        /// Days a kept message is shown (1-365)
+        #[arg(long, default_value_t = 30, requires = "keep", value_parser = clap::value_parser!(u32).range(1..=365))]
+        days: u32,
+    },
+    /// Kept messages people still get when they open Glyph
+    List,
+    /// Stop showing a kept message
+    Remove {
+        /// Id from the list
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1021,6 +1084,8 @@ pub async fn run(a: RemoteArgs, o: Opts) -> Result<(), CliError> {
             Ok(())
         }
         RemoteCmd::Grace { cmd } => grace(a.server, cmd, o).await,
+        RemoteCmd::Announce { cmd } => announce(a.server, cmd, o).await,
+        RemoteCmd::Links { cmd } => links(a.server, cmd, o).await,
         RemoteCmd::Logs(LogArgs { lines, follow }) => {
             let mut c = Client::connect(a.server.clone()).await?;
             let mut r: LogsResponse = c.get(&format!("logs?n={}", lines.clamp(1, 1000))).await?;
@@ -1208,6 +1273,78 @@ async fn ban(server: Option<String>, cmd: BanCmd, o: Opts) -> Result<(), CliErro
     req.dry_run = false;
     let r: BansResponse = c.post("bans", &req).await?;
     emit(o, &r, || println!("{} {}", ui::good("Banned."), ui::hint("Applies everywhere within a minute. Undo: `glyph unban <id>`")));
+    Ok(())
+}
+
+async fn links(server: Option<String>, cmd: LinksCmd, o: Opts) -> Result<(), CliError> {
+    let (what, req) = match cmd {
+        LinksCmd::List => ("", None),
+        LinksCmd::Set { name, to, label, icon, position } => {
+            if to.is_none() && label.is_none() && icon.is_none() && position.is_none() {
+                return Err("nothing to change: pass --to, --label, --icon or --position".to_string().into());
+            }
+            ("change", Some(LinkRequest { name, to, label, icon, position, ..Default::default() }))
+        }
+        LinksCmd::Hide { name } => ("hide", Some(LinkRequest { name, hidden: Some(true), ..Default::default() })),
+        LinksCmd::Show { name } => ("show", Some(LinkRequest { name, hidden: Some(false), ..Default::default() })),
+        LinksCmd::Reset { name } => ("reset", Some(LinkRequest { name, reset: true, ..Default::default() })),
+    };
+    let c = Client::connect(server).await?;
+    let changed = req.is_some();
+    let r: LinksResponse = match req {
+        None => c.get("links").await?,
+        Some(req) => {
+            if !confirm(o, &format!("{what} the link {}", req.name), " Everyone sees it.")? {
+                return Ok(());
+            }
+            c.put("links", &req).await?
+        }
+    };
+    emit(o, &r, || {
+        for l in &r.links {
+            let place = if l.in_app { l.label.as_deref().unwrap_or_default() } else { "not in the app" };
+            let mark = if l.changed { " (changed)" } else { "" };
+            println!("  {}  {}  {}", ui::accent(&l.name), l.to, ui::muted(format!("{} · {place}{mark}", l.path)));
+        }
+        if changed {
+            println!("{} {}", ui::good("Done."), ui::muted("Apps and browsers show it within about 5 minutes."));
+        }
+    });
+    Ok(())
+}
+
+async fn announce(server: Option<String>, cmd: AnnounceCmd, o: Opts) -> Result<(), CliError> {
+    let c = Client::connect(server).await?;
+    let r: AnnouncementsResponse = match cmd {
+        AnnounceCmd::List => c.get("announcements").await?,
+        AnnounceCmd::Remove { id } => {
+            if !confirm(o, "stop showing this message", "")? {
+                return Ok(());
+            }
+            c.post("announcements/remove", &RemoveAnnouncementRequest { id }).await?
+        }
+        AnnounceCmd::Send { text, title, keep, days } => {
+            if !o.json {
+                println!("{}\n{text}", ui::title(&title));
+            }
+            let reach = if keep { " Everyone who opens Glyph later sees it too." } else { " Only apps that are open right now get it." };
+            if !confirm(o, "send this message to every app", reach)? {
+                return Ok(());
+            }
+            c.post("announcements", &AnnounceRequest { title, text, keep, days: keep.then_some(days) }).await?
+        }
+    };
+    emit(o, &r, || {
+        if let Some(n) = r.sent {
+            println!("{} {n} open apps got it.", ui::good("Sent."));
+        }
+        if r.announcements.is_empty() {
+            println!("No message is kept for later.");
+        }
+        for a in &r.announcements {
+            println!("  {} until {}  {}", ui::accent(&a.id), a.until.get(..10).unwrap_or(&a.until), if a.title.is_empty() { &a.text } else { &a.title });
+        }
+    });
     Ok(())
 }
 

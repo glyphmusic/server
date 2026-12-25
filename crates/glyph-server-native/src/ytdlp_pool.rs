@@ -10,6 +10,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -138,6 +139,49 @@ fn has_capability(ready: &serde_json::Value, cap: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(cap)))
 }
 
+/// When YouTube last asked r-dlp to prove that it is no bot. That is about
+/// this network, not about one video.
+static BOT_CHECK_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+pub fn bot_checked_within(time: Duration) -> bool {
+    BOT_CHECK_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < time)
+}
+
+/// Videos YouTube says it does not have (deleted, private, age or country
+/// limit), and whether the second route failed as well.
+static GONE: std::sync::Mutex<Option<HashMap<String, (Instant, bool)>>> = std::sync::Mutex::new(None);
+const GONE_FOR: Duration = Duration::from_secs(600);
+
+fn note_refusal(id: &str, error: &str) {
+    let e = error.to_ascii_lowercase();
+    if e.contains("not a bot") {
+        *BOT_CHECK_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        return;
+    }
+    let gone = ["video is not available", "video is unavailable", "not available in your country",
+        "not made this video available in your country", "private video", "video is private",
+        "has been removed", "confirm your age"];
+    if gone.iter().any(|text| e.contains(text)) {
+        let mut guard = GONE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.retain(|_, (at, _)| at.elapsed() < GONE_FOR);
+        map.entry(id.to_string()).or_insert((Instant::now(), false));
+    }
+}
+
+/// Every route failed: with a clear "not available" from YouTube the video is
+/// not asked for again for ten minutes.
+pub fn confirm_gone(id: &str) {
+    if let Some(entry) = GONE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get_mut(id)) {
+        *entry = (Instant::now(), true);
+    }
+}
+
+pub fn is_gone(id: &str) -> bool {
+    GONE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(id))
+        .is_some_and(|(at, confirmed)| *confirmed && at.elapsed() < GONE_FOR)
+}
+
 fn parse_audio_response(id: &str, response: &serde_json::Value) -> Result<Vec<u8>, CommandError> {
     if response.get("id").and_then(|v| v.as_str()) != Some(id) {
         return Err(CommandError::Failed);
@@ -145,6 +189,7 @@ fn parse_audio_response(id: &str, response: &serde_json::Value) -> Result<Vec<u8
     if let Some(err) = response.get("error").and_then(|v| v.as_str()) {
         let code = response.get("code").and_then(|v| v.as_str()).unwrap_or("unknown");
         tracing::warn!(%id, code, error = err, "r-dlp audio lookup failed");
+        note_refusal(id, err);
         return Err(CommandError::Failed);
     }
     let url = response
@@ -167,6 +212,7 @@ fn parse_surround_response(id: &str, response: &serde_json::Value) -> Result<u8,
     if let Some(err) = response.get("error").and_then(|v| v.as_str()) {
         let code = response.get("code").and_then(|v| v.as_str()).unwrap_or("unknown");
         tracing::warn!(%id, code, error = err, "r-dlp surround lookup failed");
+        note_refusal(id, err);
         return Err(CommandError::Failed);
     }
     let channels = response
@@ -185,6 +231,7 @@ fn parse_video_response(id: &str, response: &serde_json::Value) -> Result<Resolv
     if let Some(err) = response.get("error").and_then(|v| v.as_str()) {
         let code = response.get("code").and_then(|v| v.as_str()).unwrap_or("unknown");
         tracing::warn!(%id, code, error = err, "r-dlp video lookup failed");
+        note_refusal(id, err);
         return Err(CommandError::Failed);
     }
     if response.get("height").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {

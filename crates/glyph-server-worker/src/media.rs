@@ -19,6 +19,8 @@ fn companion_error(upstream: &Response) -> Result<Response> {
             Some(codes::GX_CMP_009) => (502, codes::GX_CMP_009, "YouTube denied media access"),
             Some(codes::GX_CMP_010) => (502, codes::GX_CMP_010, "Invalid YouTube media range"),
             Some(codes::GX_CMP_005) => (502, codes::GX_CMP_005, "YouTube media lookup failed"),
+            // Cloudflare's own error page: the Companion is not reachable.
+            None if matches!(status, 502 | 520..=530) => return companion_offline(),
             _ => (502, codes::GX_SRV_021, "Media transfer failed"),
         },
     };

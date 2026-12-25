@@ -245,6 +245,7 @@ fn build_server(env: &Env, saved: Option<Limits>, bans: Arc<BanList>, ctx: Optio
     config.supporter.github_sponsors_webhook_secret = secret(env, "GITHUB_SPONSORS_WEBHOOK_SECRET");
     config.supporter.resend_api_key = secret(env, "RESEND_API_KEY");
     config.supporter.resend_from = secret(env, "RESEND_FROM");
+    config.status_token = secret(env, "STATUS_ADMIN_TOKEN").map(|t| glyph_server_core::config::StatusToken(t.trim().to_string()));
     if let Some(n) = secret(env, "RATE_LIMIT_PER_MIN").and_then(|v| v.parse().ok()) {
         config.rate_limit_per_min = n;
     }
@@ -415,6 +416,8 @@ impl glyph_server_core::CommandRunner for RemoteCommands {
             let request = worker::Request::new_with_init(&url, &init).ok()?;
             let mut resp = Fetch::Request(request).send().await.ok()?;
             let status = resp.status_code();
+            // Cloudflare's own errors: the companion is not reachable, so read the list here.
+            if status == 502 || (520..=530).contains(&status) { return None; }
             if status != 200 {
                 let message = resp.text().await.ok().filter(|s| s.len() <= 2048 && !s.trim_start().starts_with('<'))
                     // The companion answers `{"code", "error"}`; people only need the text.

@@ -795,3 +795,100 @@ pub fn upsert_block(list: &mut Vec<TrackedBlock>, mut entry: TrackedBlock, now: 
         list.truncate(MAX_ACTIVE_BLOCKS);
     }
 }
+
+/// `POST /admin/v1/announcements`: a message every app shows as a dialog.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnnounceRequest {
+    #[serde(default)]
+    pub title: String,
+    pub text: String,
+    /// Also show it to people who open Glyph later and have not seen it.
+    /// Without it only the apps that are open right now get it.
+    #[serde(default)]
+    pub keep: bool,
+    /// How long a kept message is shown (1-365, default 30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveAnnouncementRequest {
+    pub id: String,
+}
+
+/// A kept message. Times are ISO 8601.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Announcement {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub text: String,
+    pub at: String,
+    pub until: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnouncementsResponse {
+    /// Open apps (and status pages) that got the message just sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<u32>,
+    /// Messages still shown to people who have not seen them, newest first.
+    pub announcements: Vec<Announcement>,
+}
+
+/// Runtime change of one short link (`glyph.my/<name>`). Unset fields keep the
+/// built-in value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkChange {
+    /// Where the link goes (`https://...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Text in the app; a new link without one is not listed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Place in the app's list, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u8>,
+    /// Not listed in the app; the address keeps working.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// `PUT /admin/v1/links`: changes the fields that are set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    /// Drop every runtime change of this link (removes an added one).
+    #[serde(default)]
+    pub reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkRow {
+    pub name: String,
+    pub path: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Listed in the app under Settings > About.
+    pub in_app: bool,
+    pub built_in: bool,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinksResponse {
+    pub links: Vec<LinkRow>,
+}

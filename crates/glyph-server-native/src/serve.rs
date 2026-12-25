@@ -40,6 +40,8 @@ pub fn build_server(s: &Settings, logs: Arc<LogBuffer>) -> Server {
     config.proxy_audio = s.proxy_audio;
     config.server_bearer_hash = s.server_bearer_hash.clone();
     config.service_domain = s.service_domain.clone();
+    config.status_token = std::env::var("STATUS_ADMIN_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        .map(glyph_server_core::config::StatusToken);
     glyph_server_core::site::set_service_domain(&s.service_domain);
     config.import_max_pages = s.import_max_pages;
     config.playlist_max_tracks = s.playlist_max_tracks;
@@ -388,7 +390,18 @@ async fn handle(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<Socke
         |"/internal/update/check"|"/internal/update/apply"|"/internal/r-dlp/check"|"/internal/r-dlp/apply")
         || path_only.starts_with("/internal/audio/")
         || path_only.starts_with("/internal/video/") {
-        return companion(&st.server, &path_only, &target, &headers, method, &body).await;
+        let started = std::time::Instant::now();
+        let resp = companion(&st.server, &path_only, &target, &headers, method, &body).await;
+        // Kind of request only: no video, song, address or account. `ms` is
+        // the time to the first byte.
+        let route = path_only.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+        let (status, ms) = (resp.status().as_u16(), started.elapsed().as_millis() as u64);
+        if status >= 500 {
+            tracing::warn!("companion {method_s} {route} -> {status} in {ms} ms");
+        } else {
+            tracing::info!("companion {method_s} {route} -> {status} in {ms} ms");
+        }
+        return resp;
     }
     let probe = Request::new(method, &target, headers.clone(), vec![], Some(ip.clone())).with_transport(secure, local);
     if let Err(resp) = st.server.check_access(&probe) {
@@ -897,6 +910,11 @@ async fn companion(server: &Server, path: &str, target: &str, headers: &[(String
         struct SurroundReq { id: String }
         let Ok(req) = serde_json::from_slice::<SurroundReq>(body) else { return plain(StatusCode::BAD_REQUEST, "invalid surround request") };
         if !glyph_server_core::media::valid_video_id(&req.id) { return plain(StatusCode::BAD_REQUEST, "invalid video id"); }
+        // Nice to have, never worth annoying YouTube further. 502: the Worker
+        // takes any other error as "ask with yt-dlp instead".
+        if youtube::direct_denied() || crate::ytdlp_pool::is_gone(&req.id) {
+            return plain(StatusCode::BAD_GATEWAY, "surround check paused");
+        }
         return match svc.cmds.surround(&req.id).await {
             Some(Ok(channels)) => Response::builder().header("content-type", "application/json").header("cache-control", "no-store")
                 .body(Body::from(serde_json::json!({"channels": channels}).to_string())).unwrap(),

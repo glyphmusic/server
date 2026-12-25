@@ -454,12 +454,8 @@ pub(super) async fn dispatch(
             }
             let resp = match svc.cmds.import_page(&r).await {
                 Some(result) => result?,
-                None => {
-                    #[cfg(target_arch = "wasm32")]
-                    return Err(ApiErr::with_gx(503, "provider_unavailable", glyph_errors::codes::GX_CMP_006, "import companion unavailable; retry later or import locally"));
-                    #[cfg(not(target_arch = "wasm32"))]
-                    crate::import::page(svc, &r).await?
-                }
+                // No companion (or it is down): read the list here.
+                None => crate::import::page(svc, &r).await?,
             };
             cache::put_json(&*svc.cache, &key, &resp, 600).await;
             response(resp)

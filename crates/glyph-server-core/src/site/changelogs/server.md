@@ -1,3 +1,18 @@
+## 0.20.1 - 2026-12-25
+
+- There is still no macOS build. Servers on a Mac stay on 0.19.1 or run this version with Docker.
+- Playlist import works without a Spotify or YouTube key. The server reads public Spotify, YouTube and Apple Music lists with up to 100 songs, and says when a list is longer so that the app reads it itself.
+- Playlist import also names the cover of the list, so the web player can bring it along.
+- Songs start much faster while YouTube turns down the Companion's network: after the first refusal of a fresh link, all songs use WARP right away for five minutes. Before, every song collected its own refusals first, which took up to a minute and a half.
+- When YouTube asks the Companion to prove that it is no bot, song lookups go through WARP right away too, and the 5.1 checks pause for five minutes.
+- Videos that YouTube no longer has (deleted, private, age or country limit) are not looked up again for ten minutes.
+- The Companion logs every request with its kind, status and time to the first byte, so errors and slow answers can be counted. No videos, addresses or accounts are in these lines.
+- When the Companion is not reachable, apps are told exactly that (GX-SRV-009) instead of "media transfer failed".
+- Playlist import keeps working on Cloudflare servers while the companion cannot be reached.
+- `glyph.my/discord` opens the Glyph Discord server, and the apps show it under Settings > About.
+- New: `glyph links` changes, adds or hides the short links (`glyph.my/x`, ...) and the links the apps show under Settings > About while the server runs, without a deploy. The built-in list stays the default.
+- New: send a message to every Glyph app, shown there as a dialog. From the app (Server > Messages) or with `glyph announce send "Text"`. It goes to every app that is open right now; with `--keep` people who open Glyph later and have not seen it get it too. Needs the secret `STATUS_ADMIN_TOKEN`.
+
 ## 0.20.0 - 2026-12-24
 
 - There is no macOS build of this version yet. Servers on a Mac stay on 0.19.1 (`npm install -g glyph-server@0.19.1`) or run 0.20.0 with Docker.
