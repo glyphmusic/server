@@ -141,6 +141,17 @@ impl std::fmt::Debug for SupporterConfig {
     }
 }
 
+/// Owner token of the status service (`STATUS_ADMIN_TOKEN`), which sends
+/// messages to every open app. Never printed in Debug.
+#[derive(Clone)]
+pub struct StatusToken(pub String);
+
+impl std::fmt::Debug for StatusToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<set>")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// SHA-256 of the optional self-hosted server bearer (never an account token).
@@ -204,6 +215,8 @@ pub struct Config {
     pub latest_app_version: Option<String>,
     /// Buy Me a Coffee webhook and Resend email settings for supporter codes.
     pub supporter: SupporterConfig,
+    /// `None` = messages to every app are not available on this server.
+    pub status_token: Option<StatusToken>,
     /// Cloudflare plan chosen by the operator (`auto` follows the check).
     pub cloudflare_plan: CloudflarePlan,
     /// Set only on Cloudflare Workers: what the daily self check found
@@ -312,6 +325,7 @@ impl Config {
             stable_app_version: None,
             latest_app_version: None,
             supporter: SupporterConfig::default(),
+            status_token: None,
             cloudflare_plan: CloudflarePlan::Auto,
             cloudflare: None,
         }

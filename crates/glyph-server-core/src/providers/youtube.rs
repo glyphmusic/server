@@ -592,6 +592,78 @@ fn parse_length(s: &str) -> Option<u64> {
     (total > 0).then_some(total * 1000)
 }
 
+/// The first page of a public playlist (no key).
+pub(crate) async fn browse_playlist(svc: &Services, id: &str) -> PResult<serde_json::Value> {
+    fetch_json(svc, innertube_post(BROWSE_URL, serde_json::json!({
+        "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
+        "browseId": format!("VL{id}"),
+    }))).await
+}
+
+#[derive(Default)]
+pub(crate) struct PlaylistPage {
+    pub name: Option<String>,
+    pub tracks: Vec<Track>,
+    /// "182 videos" in the header.
+    pub total: Option<usize>,
+    pub has_more: bool,
+}
+
+/// Songs of a playlist page: new `lockupViewModel` and old `playlistVideoRenderer` rows.
+pub(crate) fn parse_playlist(v: &serde_json::Value) -> PlaylistPage {
+    use serde_json::Value;
+    fn length(v: &Value) -> Option<u64> {
+        match v {
+            Value::Object(o) => o.get("text").and_then(|t| t.as_str()).filter(|t| t.contains(':')).and_then(parse_length)
+                .or_else(|| o.values().find_map(length)),
+            Value::Array(a) => a.iter().find_map(length),
+            _ => None,
+        }
+    }
+    fn add(out: &mut PlaylistPage, id: Option<&str>, title: Option<String>, channel: &str, duration_ms: Option<u64>) {
+        let (Some(id), Some(title)) = (id.filter(|id| crate::media::valid_video_id(id)), title) else { return };
+        if out.tracks.iter().any(|t| t.id == id) { return; }
+        let mut track = new_track(id, ProviderId::YouTube, &title, channel.trim_end_matches(" - Topic"));
+        track.duration_ms = duration_ms;
+        track.permalink = Some(format!("https://www.youtube.com/watch?v={id}"));
+        out.tracks.push(track);
+    }
+    fn walk(v: &Value, out: &mut PlaylistPage) {
+        match v {
+            Value::Object(o) => {
+                if let Some(l) = o.get("lockupViewModel") {
+                    if l["contentType"] == "LOCKUP_CONTENT_TYPE_VIDEO" {
+                        let md = &l["metadata"]["lockupMetadataViewModel"];
+                        let by = md["metadata"]["contentMetadataViewModel"]["metadataRows"][0]["metadataParts"][0]["text"]["content"].as_str().unwrap_or("");
+                        // "Shakira and 2 more": the first name.
+                        let by = by.rsplit_once(" and ").filter(|(_, rest)| rest.ends_with(" more")).map_or(by, |(first, _)| first);
+                        add(out, l["contentId"].as_str(), md["title"]["content"].as_str().map(str::to_string), by, length(&l["contentImage"]));
+                    }
+                    return;
+                }
+                if let Some(r) = o.get("playlistVideoRenderer") {
+                    let ms = r["lengthSeconds"].as_str().and_then(|s| s.parse::<u64>().ok()).map(|s| s * 1000);
+                    add(out, r["videoId"].as_str(), text_of(&r["title"]), &text_of(&r["shortBylineText"]).unwrap_or_default(), ms);
+                    return;
+                }
+                out.has_more |= o.contains_key("continuationCommand");
+                o.values().for_each(|x| walk(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::String(s) if out.total.is_none() => {
+                out.total = s.strip_suffix(" videos").or_else(|| s.strip_suffix(" video")).and_then(|n| n.replace(',', "").parse().ok());
+            }
+            _ => {}
+        }
+    }
+    let mut out = PlaylistPage::default();
+    walk(&v["header"], &mut out);
+    out.has_more = false;
+    walk(&v["contents"], &mut out);
+    out.name = v["metadata"]["playlistMetadataRenderer"]["title"].as_str().or(v["header"]["pageHeaderRenderer"]["pageTitle"].as_str()).map(str::to_string);
+    out
+}
+
 /// One video of a web search response.
 struct WebVideo {
     id: String,

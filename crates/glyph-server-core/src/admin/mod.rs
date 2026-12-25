@@ -5,6 +5,7 @@
 //! refresh), per-IP login rate limit and lockout, HTTPS (or loopback) only,
 //! keys are only ever shown as `****abcd`.
 
+mod announce;
 pub mod auth;
 pub mod host;
 pub mod keytest;
@@ -77,6 +78,11 @@ enum R {
     BadgePut,
     BadgeDelete,
     BadgeImagePut,
+    AnnouncementsList,
+    AnnouncementSend,
+    AnnouncementRemove,
+    LinksGet,
+    LinksPut,
 }
 
 impl R {
@@ -97,6 +103,7 @@ impl R {
                 | R::RdlpApply
                 | R::AccountRole
                 | R::AccountDelete
+                | R::LinksPut
         )
     }
 }
@@ -148,6 +155,11 @@ fn route(sub: &str, m: Method) -> Result<R, ApiErr> {
         "app-releases" => (R::AppReleases, Get),
         "supporters" => (R::SupportersGet, Get),
         "supporters/goal" => (R::SupportersGoalPut, Put),
+        "announcements" if m == Post => (R::AnnouncementSend, Post),
+        "announcements" => (R::AnnouncementsList, Get),
+        "announcements/remove" => (R::AnnouncementRemove, Post),
+        "links" if m == Put => (R::LinksPut, Put),
+        "links" => (R::LinksGet, Get),
         "badges" => (R::BadgesList, Get),
         s if s.strip_prefix("badges/").is_some_and(|r| r.ends_with("/icon") || r.ends_with("/frame")) => (R::BadgeImagePut, Put),
         s if s.strip_prefix("badges/").is_some_and(|r| r.ends_with("/delete")) => (R::BadgeDelete, Post),
@@ -622,6 +634,16 @@ impl Server {
                     }
                 };
                 Ok(Response::json(200, &list))
+            }
+            R::AnnouncementsList => Ok(Response::json(200, &announce::list(svc).await?)),
+            R::AnnouncementSend => Ok(Response::json(200, &announce::send(svc, &parse_body(&req)?).await?)),
+            R::AnnouncementRemove => Ok(Response::json(200, &announce::remove(svc, &parse_body(&req)?).await?)),
+            R::LinksGet | R::LinksPut => {
+                let Some(a) = &self.accounts else {
+                    return Err(ApiErr::new(503, "accounts_disabled", "accounts are disabled on this server"));
+                };
+                let links = if route == R::LinksPut { a.admin_set_link(parse_body(&req)?, now).await? } else { a.admin_links(now).await? };
+                Ok(Response::json(200, &links))
             }
             R::SupportersGet => {
                 let Some(a) = &self.accounts else {

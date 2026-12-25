@@ -265,6 +265,18 @@ enum Cmd {
         #[arg(long, global = true)] server: Option<String>,
         #[command(subcommand)] cmd: remote::GraceCmd,
     },
+    /// Send a message to every Glyph app (shown there as a dialog)
+    Announce {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: remote::AnnounceCmd,
+    },
+    /// Change the short links and the links the apps show, without a deploy
+    Links {
+        /// Server to manage (default: the selected server)
+        #[arg(long, global = true)] server: Option<String>,
+        #[command(subcommand)] cmd: remote::LinksCmd,
+    },
     /// Show or change limits
     Limits {
         /// Server to manage (default: the selected server)
@@ -543,6 +555,8 @@ fn main() {
         Some(Cmd::Ban { server, cmd }) => remote(server, remote::RemoteCmd::Ban { cmd }),
         Some(Cmd::Unban { server, target }) => remote(server, remote::RemoteCmd::Unban { target }),
         Some(Cmd::Grace { server, cmd }) => remote(server, remote::RemoteCmd::Grace { cmd }),
+        Some(Cmd::Announce { server, cmd }) => remote(server, remote::RemoteCmd::Announce { cmd }),
+        Some(Cmd::Links { server, cmd }) => remote(server, remote::RemoteCmd::Links { cmd }),
         Some(Cmd::Limits { server, args }) => remote(server, remote::RemoteCmd::Limits(args)),
         Some(Cmd::Keys { server, cmd }) => remote(server, remote::RemoteCmd::Keys { cmd }),
         Some(Cmd::Cache { server, cmd }) => remote(server, remote::RemoteCmd::Cache { cmd }),

@@ -294,9 +294,16 @@ impl Server {
             if let Some(to) = crate::site::moved_page(&req, svc.config.share_origin.as_deref()) {
                 return Response { status: 301, headers: vec![("location".into(), to), ("cache-control".into(), "public, max-age=3600".into())], body: Body::Bytes(Vec::new()) };
             }
+            if let Some(r) = self.link(&svc, &req).await {
+                return r;
+            }
             return crate::site::handle(&req).unwrap_or_else(Response::error);
         }
         let Some((route, method)) = route(&req.path) else {
+            // A short link added while the server runs.
+            if let Some(r) = self.link(&svc, &req).await {
+                return r;
+            }
             return Response::error(ApiErr::not_found("unknown endpoint"));
         };
         if req.method == Method::Options {
@@ -342,6 +349,16 @@ impl Server {
             },
             Err(e) => Response::error(e),
         }
+    }
+
+    /// Short links and the app's link list with the owner's runtime changes.
+    /// `None` = not a short link (or no storage: the built-in ones apply).
+    async fn link(&self, svc: &Services, req: &Request) -> Option<Response> {
+        let path = req.path.trim_end_matches('/');
+        if req.method != Method::Get || (path != "/links.json" && crate::site::go::name(path).is_none()) {
+            return None;
+        }
+        self.accounts.as_ref()?.link(path, svc.rt.now_ms()).await
     }
 
     /// Shared by metadata and host-owned media routes. No client trust flags.

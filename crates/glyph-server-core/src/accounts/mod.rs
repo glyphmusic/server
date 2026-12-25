@@ -16,6 +16,7 @@ pub mod profile;
 pub mod playback;
 pub mod services;
 pub mod store;
+mod links;
 pub mod supporter;
 pub mod webauthn;
 

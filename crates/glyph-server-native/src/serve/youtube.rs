@@ -9,6 +9,31 @@ const CHUNK: u64 = 1024 * 1024;
 // Match r-dlp to avoid an extra redirect on the Google video edge.
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
+/// YouTube turned down a link it had only just issued: that is this network,
+/// not the song. For a while every song goes through WARP at once instead of
+/// collecting its own refusals first.
+const DIRECT_PAUSE: Duration = Duration::from_secs(300);
+static DIRECT_DENIED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn note_direct_denied() {
+    if proxy().is_none() {
+        return;
+    }
+    let mut at = DIRECT_DENIED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_none_or(|t| t.elapsed() >= DIRECT_PAUSE) {
+        tracing::warn!("YouTube denies this network, using WARP first for five minutes");
+    }
+    *at = Some(std::time::Instant::now());
+}
+
+/// YouTube refuses this network: its links (403) or its lookups ("confirm
+/// you're not a bot").
+pub(super) fn direct_denied() -> bool {
+    proxy().is_some()
+        && (crate::ytdlp_pool::bot_checked_within(DIRECT_PAUSE)
+            || DIRECT_DENIED_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < DIRECT_PAUSE))
+}
+
 fn proxy() -> Option<&'static str> {
     static PROXY: OnceLock<Option<String>> = OnceLock::new();
     if !companion_mode() {
@@ -119,6 +144,14 @@ impl Source {
     }
 
     async fn warp(&mut self) -> Option<()> {
+        let found = self.warp_lookup().await;
+        if found.is_none() && proxy().is_some() {
+            tracing::warn!(id = %self.id, "no YouTube media through WARP");
+        }
+        found
+    }
+
+    async fn warp_lookup(&mut self) -> Option<()> {
         let proxy = proxy()?;
         self.tried_warp = true;
         let gate = youtube_gate(&self.id);
@@ -192,7 +225,14 @@ impl Source {
                 return Ok(());
             }
         }
-        if self.direct(false).await.is_err() && self.warp().await.is_none() {
+        if crate::ytdlp_pool::is_gone(&self.id) {
+            return Err(Failure::Lookup);
+        }
+        if direct_denied() && self.warp().await.is_some() {
+            return Ok(());
+        }
+        if self.direct(false).await.is_err() && (self.tried_warp || self.warp().await.is_none()) {
+            crate::ytdlp_pool::confirm_gone(&self.id);
             return Err(Failure::Lookup);
         }
         Ok(())
@@ -210,6 +250,14 @@ impl Source {
         }
         if self.warp {
             self.svc.cache.put(&self.warp_key(), vec![], 1).await;
+        }
+        if !self.warp && matches!(failure, Failure::Denied) {
+            if self.refreshed {
+                note_direct_denied();
+            }
+            if direct_denied() && !self.tried_warp && self.warp().await.is_some() {
+                return Ok(());
+            }
         }
         if !self.refreshed && self.direct(true).await.is_ok() {
             return Ok(());

@@ -707,6 +707,24 @@ fn admin_accounts_use_the_dashboard_but_not_owner_routes() {
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/accounts/bob/revoke", "{}", alice)).0, 403);
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/bans", r#"{"target":"account","value":"bob"}"#, alice)).0, 403);
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/accounts/carol/revoke", "{}", alice)).0, 200);
+    // Links on the main domain: only the owner changes them, and at once.
+    let link = r#"{"name":"reddit","to":"https://example.com/r","label":"Reddit"}"#;
+    let page = |path: &str| block_on(t.server.handle(req(Method::Get, path, "", None)));
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/links", link, None)).0, 401);
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/links", link, alice)).0, 403);
+    assert_eq!(page("/reddit").status, 404);
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/links", link, owner)).0, 200);
+    let moved = page("/reddit");
+    assert!(moved.status == 302 && moved.headers.iter().any(|(k, v)| k == "location" && v == "https://example.com/r"));
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/links", r#"{"name":"tiktok","hidden":true}"#, owner)).0, 200);
+    let (_, list, text) = call(&t, req(Method::Get, "/links.json", "", None));
+    assert!(list["about"].is_array() && text.contains("/reddit") && !text.contains("tiktok"));
+    for bad in [r#"{"name":"evil","to":"javascript:alert(1)"}"#, r#"{"name":"updates/music","to":"https://example.com"}"#, r#"{"name":"v1","to":"https://example.com"}"#, r#"{"name":"privacy","to":"https://example.com"}"#] {
+        assert_eq!(call(&t, req(Method::Put, "/admin/v1/links", bad, owner)).0, 400, "{bad}");
+    }
+    assert_eq!(call(&t, req(Method::Put, "/admin/v1/links", r#"{"name":"reddit","reset":true}"#, owner)).0, 200);
+    assert_eq!(page("/reddit").status, 404);
+
     // Logout of an account caller is a no-op that does not break the owner.
     assert_eq!(call(&t, req(Method::Post, "/admin/v1/logout", "{}", alice)).0, 200);
     assert_eq!(call(&t, req(Method::Get, "/admin/v1/me", "", owner)).0, 200);

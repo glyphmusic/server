@@ -136,6 +136,8 @@ YOUTUBE_DAILY_BUDGET_UNITS = "9000"
 #   SPOTIFY_CLIENT_ID
 #   SPOTIFY_CLIENT_SECRET
 #   LASTFM_API_KEY
+# Messages to every app (Server > Messages): the status Worker's ADMIN_TOKEN
+#   STATUS_ADMIN_TOKEN
 # Optional native yt-dlp companion (Worker stays the app's only server):
 #   YTDLP_SERVICE_URL   HTTPS base URL, no trailing /internal path
 #   YTDLP_SERVICE_TOKEN Shared random secret, at least 32 characters

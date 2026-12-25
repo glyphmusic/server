@@ -32,6 +32,7 @@ const GROUPS: &[(&str, &[Row])] = &[
         ("keys", "", false),
         ("cache", "", false),
         ("mcp", "on|off", false),
+        ("links", "list|set|hide", false),
     ]),
     ("People", &[
         ("accounts", "", true),
